@@ -234,6 +234,7 @@ public class ProcessScanner : IProcessScanner
                         if (item.IsGameProcess)
                         {
                             ScanOpenFileHandles(proc, item);
+                            ScanExternalHandlesTargetingGameProcess(item, wmiMeta);
                             if (inspectMemoryStrings)
                             {
                                 ScanProcessMemoryStrings(proc, item);
@@ -281,23 +282,32 @@ public class ProcessScanner : IProcessScanner
                     string name = mod.ModuleName;
 
                     bool isSystem = path.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase) ||
-                                    path.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase);
+                                    path.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase) ||
+                                    path.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), StringComparison.OrdinalIgnoreCase);
+
+                    string? jvmBinDir = !string.IsNullOrEmpty(item.ExecutablePath) ? Path.GetDirectoryName(item.ExecutablePath) : null;
+                    bool isJavaRuntime = !string.IsNullOrEmpty(jvmBinDir) &&
+                                         path.StartsWith(jvmBinDir, StringComparison.OrdinalIgnoreCase);
 
                     string tempPath = Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar);
                     bool isTemp = path.StartsWith(tempPath, StringComparison.OrdinalIgnoreCase) ||
                                   path.Contains(@"\AppData\Local\Temp\", StringComparison.OrdinalIgnoreCase);
 
+                    ulong baseAddrRaw = 0;
                     string? baseAddressHex = null;
-                    try { baseAddressHex = "0x" + mod.BaseAddress.ToInt64().ToString("x"); } catch { }
+                    try { baseAddrRaw = (ulong)mod.BaseAddress.ToInt64(); baseAddressHex = "0x" + baseAddrRaw.ToString("x"); } catch { }
 
                     var modInfo = new LoadedModuleInfo
                     {
                         ModuleName = name,
                         FilePath = path,
                         BaseAddressHex = baseAddressHex,
+                        BaseAddressRaw = baseAddrRaw,
+                        ModuleMemorySize = mod.ModuleMemorySize,
                         CollectionTimeUtc = DateTimeOffset.UtcNow,
                         ModuleEnumerationStatus = ModuleEnumerationStatus.Complete,
                         IsStandardSystemModule = isSystem,
+                        IsJavaRuntimeModule = isJavaRuntime,
                         IsSuspiciousLocation = isTemp
                     };
 
@@ -318,26 +328,49 @@ public class ProcessScanner : IProcessScanner
                         }
                         catch { /* Ignored */ }
 
-                        if (isTemp)
+                        // Perform strict Java native library extraction provenance check for temp / launcher instance natives
+                        bool isInstanceNativesDir =
+                            path.Contains(@"\bin\natives", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\natives\", StringComparison.OrdinalIgnoreCase);
+
+                        if (isTemp || isInstanceNativesDir)
+                        {
+                            var (isNativeLib, explanation) = CheckJavaNativeProvenance(path, name);
+                            modInfo.IsRecognizedJavaNativeLibrary = isNativeLib;
+                            modInfo.ProvenanceAssessment = explanation;
+                        }
+                        else if (isSystem || isJavaRuntime)
+                        {
+                            modInfo.ProvenanceAssessment = isJavaRuntime ? "Java runtime binary" : "Standard Windows system library";
+                        }
+
+                        // Inspect non-system, non-runtime, unsigned/user-dir DLLs inside javaw.exe for JNI/JVMTI/OpenGL cheat hooks
+                        bool shouldInspectNativePe = item.IsGameProcess && !isSystem && !isJavaRuntime && !modInfo.IsTrustedSignature;
+                        if (isTemp || shouldInspectNativePe)
                         {
                             modInfo.Sha256 = TryComputeFileSha256(path);
+                        }
+
+                        if (shouldInspectNativePe && !modInfo.IsRecognizedJavaNativeLibrary)
+                        {
+                            var pe = PeBinaryAnalyzer.AnalyzeFile(path);
+                            if (pe.IsValidPe)
+                            {
+                                modInfo.JvmAttachOrHookImports.AddRange(pe.JvmAttachImports);
+                                modInfo.JvmAttachOrHookImports.AddRange(pe.InjectionImports);
+                                modInfo.NativeHookStrings.AddRange(pe.NativeHookStrings);
+                                modInfo.MatchedPeCheatStrings.AddRange(pe.MatchedCheatStrings);
+                                if (pe.JvmAttachImports.Count > 0 || pe.NativeHookStrings.Count > 0 || pe.MatchedCheatStrings.Count > 0)
+                                {
+                                    modInfo.ProvenanceAssessment =
+                                        $"Unsigned non-runtime DLL in Minecraft process contains native hook/JNI or cheat indicators: {string.Join(", ", pe.JvmAttachImports.Concat(pe.NativeHookStrings).Concat(pe.MatchedCheatStrings).Distinct())}.";
+                                }
+                            }
                         }
                     }
 
                     var modInstId = new ModuleInstanceId(procInstanceId, baseAddressHex ?? "0x0", modInfo.FileSizeBytes ?? 0, modInfo.Sha256);
                     modInfo.ModuleInstanceId = modInstId.ToString();
-
-                    // Perform strict Java native library extraction provenance check
-                    if (isTemp)
-                    {
-                        var (isNativeLib, explanation) = CheckJavaNativeProvenance(path, name);
-                        modInfo.IsRecognizedJavaNativeLibrary = isNativeLib;
-                        modInfo.ProvenanceAssessment = explanation;
-                    }
-                    else if (isSystem)
-                    {
-                        modInfo.ProvenanceAssessment = "Standard Windows system library";
-                    }
 
                     modules.Add(modInfo);
                 }
@@ -426,24 +459,28 @@ public class ProcessScanner : IProcessScanner
             bool hasJinputMetadata = desc.Contains("JInput", StringComparison.OrdinalIgnoreCase) ||
                                      product.Contains("JInput", StringComparison.OrdinalIgnoreCase);
 
-            if (hasJnaMetadata || hasLwjglMetadata || hasOpenAlMetadata || hasJinputMetadata)
+            bool hasGlfwMetadata = desc.Contains("GLFW", StringComparison.OrdinalIgnoreCase) ||
+                                   product.Contains("GLFW", StringComparison.OrdinalIgnoreCase) ||
+                                   company.Contains("GLFW", StringComparison.OrdinalIgnoreCase);
+
+            if (hasJnaMetadata || hasLwjglMetadata || hasOpenAlMetadata || hasJinputMetadata || hasGlfwMetadata)
             {
                 return (true, $"Verified legitimate Java native library extraction ({product} / {desc})");
             }
 
             var peResult = PeExportParser.ParseExports(filePath);
 
-            // Unsigned DLL in temp exporting JNI_OnLoad without authentic publisher metadata
-            // is a known indicator of native JVM attachment/injection, NOT a legitimate library
-            if (peResult.HasJniOnLoad)
-            {
-                return (false, "Unsigned native DLL in temporary directory exporting JNI attachment points (JNI_OnLoad) without verified publisher metadata (potential injection artifact)");
-            }
-
             // Inspect PE Export table for recognized JNA / LWJGL export symbols combined with naming pattern
             if (peResult.HasRecognizedJavaExports && matchesNamingPattern)
             {
                 return (true, $"Pattern-matched Java native library ({cleanName}) with verified PE export symbol ({peResult.MatchedJavaSymbol})");
+            }
+
+            // Unsigned DLL in temp/natives exporting bare JNI_OnLoad without JNA/LWJGL JNI bindings
+            // or authentic publisher metadata is a known native JVM attachment indicator
+            if (peResult.HasJniOnLoad)
+            {
+                return (false, "Unsigned native DLL exporting bare JNI attachment entrypoint (JNI_OnLoad) without verified publisher or LWJGL/JNA metadata (potential injection artifact)");
             }
 
             if (matchesNamingPattern)
@@ -619,11 +656,16 @@ public class ProcessScanner : IProcessScanner
     private static extern int VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, uint dwLength);
 
     private const int PROCESS_QUERY_INFORMATION = 0x0400;
+    private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const int PROCESS_VM_READ = 0x0010;
     private const int PROCESS_DUP_HANDLE = 0x0040;
     private const uint MEM_COMMIT = 0x1000;
     private const uint MEM_PRIVATE = 0x20000;
     private const uint MEM_MAPPED = 0x40000;
+    private const uint MEM_IMAGE = 0x1000000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int GetProcessId(IntPtr Process);
     private const uint PAGE_READONLY = 0x02;
     private const uint PAGE_READWRITE = 0x04;
     private const uint PAGE_WRITECOPY = 0x08;
@@ -1069,10 +1111,16 @@ public class ProcessScanner : IProcessScanner
             return;
         }
 
-        const long MaxTotalBytes = 128L * 1024 * 1024;
+        const long MaxTotalBytes = 256L * 1024 * 1024;
         const int MaxRegionBytes = 16 * 1024 * 1024;
         const int ChunkSize = 256 * 1024;
         const int OverlapSize = 128;
+
+        // Collect address ranges of unsigned / non-runtime DLLs loaded into javaw.exe (MEM_IMAGE)
+        var nonTrustedModuleRanges = item.LoadedModules
+            .Where(m => m.BaseAddressRaw > 0 && m.ModuleMemorySize > 0 && !m.IsStandardSystemModule && !m.IsJavaRuntimeModule && !m.IsTrustedSignature)
+            .Select(m => (Start: m.BaseAddressRaw, End: m.BaseAddressRaw + (ulong)m.ModuleMemorySize))
+            .ToList();
 
         long totalScanned = 0;
         var sw = Stopwatch.StartNew();
@@ -1086,8 +1134,8 @@ public class ProcessScanner : IProcessScanner
 
             while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 &&
                    totalScanned < MaxTotalBytes &&
-                   sw.ElapsedMilliseconds < 2500 &&
-                   item.MemoryCheatStringHits.Count < 25)
+                   sw.ElapsedMilliseconds < 3500 &&
+                   item.MemoryCheatStringHits.Count < 30)
             {
                 ulong regionBase = (ulong)mbi.BaseAddress;
                 long regionSize = (long)mbi.RegionSize;
@@ -1099,8 +1147,11 @@ public class ProcessScanner : IProcessScanner
                     (mbi.Protect & PAGE_GUARD) == 0 &&
                     ((mbi.Protect & 0xFF) is PAGE_READONLY or PAGE_READWRITE or PAGE_WRITECOPY or PAGE_EXECUTE_READ or PAGE_EXECUTE_READWRITE or PAGE_EXECUTE_WRITECOPY);
 
+                bool isTargetImage = mbi.Type == MEM_IMAGE &&
+                    nonTrustedModuleRanges.Any(r => regionBase >= r.Start && regionBase < r.End);
+
                 if (mbi.State != MEM_COMMIT ||
-                    (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED) ||
+                    (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED && !isTargetImage) ||
                     !readableProtect ||
                     regionSize <= 0 ||
                     regionSize > MaxRegionBytes)
@@ -1109,7 +1160,7 @@ public class ProcessScanner : IProcessScanner
                 }
 
                 long offset = 0;
-                while (offset < regionSize && totalScanned < MaxTotalBytes && sw.ElapsedMilliseconds < 2500 && item.MemoryCheatStringHits.Count < 25)
+                while (offset < regionSize && totalScanned < MaxTotalBytes && sw.ElapsedMilliseconds < 3500 && item.MemoryCheatStringHits.Count < 30)
                 {
                     int toRead = (int)Math.Min(ChunkSize, regionSize - offset);
                     if (!ReadProcessMemory(hProcess, (IntPtr)(regionBase + (ulong)offset), chunkBuf, toRead, out IntPtr bytesReadPtr))
@@ -1231,7 +1282,34 @@ public class ProcessScanner : IProcessScanner
                         byte[] sample = new byte[64];
                         if (ReadProcessMemory(hProcess, mbi.BaseAddress, sample, sample.Length, out var bytesRead) && (long)bytesRead >= 2)
                         {
-                            if (sample[0] == 0x4D && sample[1] == 0x5A) // 'M', 'Z'
+                            bool hasMz = sample[0] == 0x4D && sample[1] == 0x5A;
+                            string? erasedHeaderEvidence = null;
+
+                            // Detect PE-header-erased manual-mapped native injectors containing C++ JNI / MinHook / ImGui markers
+                            if (!hasMz && (long)mbi.RegionSize <= 8 * 1024 * 1024 && (long)mbi.RegionSize >= 16384)
+                            {
+                                int probeLen = (int)Math.Min(128 * 1024, (long)mbi.RegionSize);
+                                byte[] execProbe = new byte[probeLen];
+                                if (ReadProcessMemory(hProcess, mbi.BaseAddress, execProbe, probeLen, out var execRead) && (long)execRead >= 1024)
+                                {
+                                    string asciiText = Encoding.ASCII.GetString(execProbe, 0, (int)(long)execRead);
+                                    bool hasJniHook = asciiText.Contains("JNI_GetCreatedJavaVMs", StringComparison.Ordinal) ||
+                                                      asciiText.Contains("RetransformClasses", StringComparison.Ordinal) ||
+                                                      asciiText.Contains("RedefineClasses", StringComparison.Ordinal) ||
+                                                      asciiText.Contains("MH_CreateHook", StringComparison.Ordinal);
+                                    string? cheatTok = CheatDetectionDatabase.HighSpecificityMemoryIndicators.FirstOrDefault(tok =>
+                                        asciiText.Contains(tok, StringComparison.OrdinalIgnoreCase));
+
+                                    if (hasJniHook || cheatTok != null)
+                                    {
+                                        erasedHeaderEvidence = cheatTok != null
+                                            ? $"cheat token '{cheatTok}'"
+                                            : "native JNI/JVMTI hook markers in PE-header-stripped RX/RWX page";
+                                    }
+                                }
+                            }
+
+                            if (hasMz || erasedHeaderEvidence != null)
                             {
                                 injectionCount++;
                                 string baseAddrHex = $"0x{(ulong)mbi.BaseAddress:X}";
@@ -1239,16 +1317,20 @@ public class ProcessScanner : IProcessScanner
 
                                 var modInfo = new LoadedModuleInfo
                                 {
-                                    ModuleName = $"[Manual Mapped PE: {baseAddrHex}]",
+                                    ModuleName = hasMz ? $"[Manual Mapped PE: {baseAddrHex}]" : $"[Unbacked Hook Region: {baseAddrHex}]",
                                     FilePath = $"<VirtualMemory:{baseAddrHex}>",
                                     BaseAddressHex = baseAddrHex,
+                                    BaseAddressRaw = (ulong)mbi.BaseAddress,
+                                    ModuleMemorySize = sizeBytes,
                                     FileSizeBytes = sizeBytes,
                                     CollectionTimeUtc = DateTimeOffset.UtcNow,
                                     ModuleEnumerationStatus = ModuleEnumerationStatus.Complete,
                                     IsStandardSystemModule = false,
                                     IsSuspiciousLocation = true,
                                     IsRecognizedJavaNativeLibrary = false,
-                                    ProvenanceAssessment = $"Unbacked private executable memory region ({sizeBytes / 1024} KB) containing PE DOS header (MZ). Known reflective DLL injection indicator."
+                                    ProvenanceAssessment = hasMz
+                                        ? $"Unbacked private executable memory region ({sizeBytes / 1024} KB) containing PE DOS header (MZ). Known reflective DLL injection indicator."
+                                        : $"Unbacked private executable memory region ({sizeBytes / 1024} KB) containing {erasedHeaderEvidence}. Potential header-stripped manual-mapped DLL."
                                 };
 
                                 var modInstId = new ModuleInstanceId(item.ProcessInstanceId ?? $"proc:local:{proc.Id}", baseAddrHex, sizeBytes, "reflective-pe");
@@ -1272,6 +1354,159 @@ public class ProcessScanner : IProcessScanner
         finally
         {
             CloseHandle(hProcess);
+        }
+    }
+
+    private static void ScanExternalHandlesTargetingGameProcess(
+        DiscoveredProcess gameProc,
+        Dictionary<int, (string? CommandLine, int? ParentProcessId, string? ExecutablePath)> wmiMeta)
+    {
+        if (!OperatingSystem.IsWindows() || !gameProc.IsGameProcess)
+            return;
+
+        IntPtr hSelfTarget = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, gameProc.ProcessId);
+        if (hSelfTarget == IntPtr.Zero)
+            return;
+
+        int bufferSize = 1024 * 1024;
+        IntPtr buffer = IntPtr.Zero;
+        IntPtr typeBuf = Marshal.AllocHGlobal(256);
+
+        try
+        {
+            if (NtQueryObject(hSelfTarget, 2 /* ObjectTypeInformation */, typeBuf, 256, out _) != 0)
+                return;
+
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                buffer = Marshal.AllocHGlobal(bufferSize);
+                int status = NtQuerySystemInformation(64 /* SystemExtendedHandleInformation */, buffer, bufferSize, out _);
+                if (status == 0) break;
+
+                Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
+                if ((uint)status == 0xC0000004 && bufferSize <= 32 * 1024 * 1024)
+                {
+                    bufferSize *= 2;
+                    continue;
+                }
+                return;
+            }
+
+            if (buffer == IntPtr.Zero) return;
+
+            long count = IntPtr.Size == 8 ? Marshal.ReadInt64(buffer) : Marshal.ReadInt32(buffer);
+            int entryOffset = IntPtr.Size == 8 ? 16 : 8;
+            int entrySize = Marshal.SizeOf<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>();
+            int selfPid = Environment.ProcessId;
+            IntPtr selfProc = GetCurrentProcess();
+
+            // Determine exact kernel ObjectTypeIndex for Process objects from our own handle to gameProc
+            ushort? processTypeIndex = null;
+            for (long i = 0; i < count; i++)
+            {
+                var e = Marshal.PtrToStructure<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>(buffer + entryOffset + (int)(i * entrySize));
+                if (e.UniqueProcessId.ToInt64() == selfPid && e.HandleValue == hSelfTarget)
+                {
+                    processTypeIndex = e.ObjectTypeIndex;
+                    break;
+                }
+            }
+            if (!processTypeIndex.HasValue) return;
+
+            var sw = Stopwatch.StartNew();
+            var skipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "svchost", "csrss", "lsass", "services", "wininit", "dwm", "explorer", "SearchHost",
+                "RuntimeBroker", "conhost", "MsMpEng", "SecurityHealthService", "audiodg",
+                "Discord", "obs64", "Medal", "nvcontainer", "amdrsserv", "sklauncher", "javaw", "java"
+            };
+            var sourceProcHandles = new Dictionary<int, IntPtr>();
+            var recordedPids = new HashSet<int>();
+
+            try
+            {
+                for (long i = 0; i < count && sw.ElapsedMilliseconds < 900 && gameProc.ExternalHandleAccessors.Count < 15; i++)
+                {
+                    var entry = Marshal.PtrToStructure<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>(buffer + entryOffset + (int)(i * entrySize));
+                    if (entry.ObjectTypeIndex != processTypeIndex.Value) continue;
+
+                    int sourcePid = (int)entry.UniqueProcessId.ToInt64();
+                    if (sourcePid <= 4 || sourcePid == selfPid || sourcePid == gameProc.ProcessId || recordedPids.Contains(sourcePid))
+                        continue;
+
+                    // Focus on VM Read/Write/Operation/CreateThread rights (external cheats/injectors)
+                    bool hasRead = (entry.GrantedAccess & 0x0010) != 0;
+                    bool hasWriteOrThread = (entry.GrantedAccess & 0x002A) != 0; // VM_WRITE (0x20) | VM_OPERATION (0x08) | CREATE_THREAD (0x02)
+                    if (!hasRead && !hasWriteOrThread) continue;
+
+                    if (!sourceProcHandles.TryGetValue(sourcePid, out IntPtr hSource))
+                    {
+                        hSource = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, sourcePid);
+                        sourceProcHandles[sourcePid] = hSource;
+                    }
+                    if (hSource == IntPtr.Zero) continue;
+
+                    if (!DuplicateHandle(hSource, entry.HandleValue, selfProc, out IntPtr dupHandle, PROCESS_QUERY_LIMITED_INFORMATION, false, 0))
+                        continue;
+
+                    try
+                    {
+                        int targetPid = GetProcessId(dupHandle);
+                        if (targetPid != gameProc.ProcessId) continue;
+
+                        recordedPids.Add(sourcePid);
+                        wmiMeta.TryGetValue(sourcePid, out var srcMeta);
+                        string? srcPath = srcMeta.ExecutablePath;
+                        string srcName = !string.IsNullOrWhiteSpace(srcPath) ? Path.GetFileNameWithoutExtension(srcPath) : $"pid_{sourcePid}";
+                        if (skipNames.Contains(srcName)) continue;
+
+                        if (string.IsNullOrWhiteSpace(srcPath))
+                        {
+                            try { srcPath = System.Diagnostics.Process.GetProcessById(sourcePid).MainModule?.FileName; } catch { }
+                        }
+
+                        bool isTrusted = false;
+                        string? srcSha = null;
+                        if (!string.IsNullOrWhiteSpace(srcPath) && File.Exists(srcPath))
+                        {
+                            var trust = AuthenticodeTrustValidator.VerifyFileTrust(srcPath);
+                            isTrusted = trust.IsTrusted;
+                            if (isTrusted && (srcPath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase) ||
+                                              srcPath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase)))
+                            {
+                                continue;
+                            }
+                            srcSha = TryComputeFileSha256(srcPath);
+                        }
+
+                        gameProc.ExternalHandleAccessors.Add(new ExternalProcessHandleAccess(
+                            sourcePid,
+                            srcName,
+                            srcPath,
+                            srcSha,
+                            isTrusted,
+                            entry.GrantedAccess,
+                            hasWriteOrThread));
+                    }
+                    finally
+                    {
+                        CloseHandle(dupHandle);
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var h in sourceProcHandles.Values)
+                    if (h != IntPtr.Zero) CloseHandle(h);
+            }
+        }
+        catch { /* Non-fatal */ }
+        finally
+        {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            Marshal.FreeHGlobal(typeBuf);
+            CloseHandle(hSelfTarget);
         }
     }
 

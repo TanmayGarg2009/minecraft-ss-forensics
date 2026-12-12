@@ -31,6 +31,7 @@ public class PeAnalysisResult
     public List<string> AntiDebugOrHollowImports { get; set; } = new();
     public List<string> InputMacroImports { get; set; } = new();
     public List<string> JvmAttachImports { get; set; } = new();
+    public List<string> NativeHookStrings { get; set; } = new();
     public List<string> MatchedCheatStrings { get; set; } = new();
     public string? Error { get; set; }
 
@@ -354,6 +355,13 @@ public static class PeBinaryAnalyzer
         return sb.ToString();
     }
 
+    private static readonly string[] HookMarkerTokens =
+    {
+        "JNI_GetCreatedJavaVMs", "RetransformClasses", "RedefineClasses",
+        "AddToBootstrapClassLoaderSearch", "GetAllLoadedClasses",
+        "wglSwapBuffers", "MH_CreateHook", "MinHook"
+    };
+
     private static void ScanStrings(FileStream fs, PeAnalysisResult result)
     {
         fs.Position = 0;
@@ -362,6 +370,22 @@ public static class PeBinaryAnalyzer
         long readTotal = 0;
         var ascii = new StringBuilder(64);
         var wide = new StringBuilder(64);
+
+        static void CheckString(string token, PeAnalysisResult res)
+        {
+            string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(token);
+            if (hit != null && !res.MatchedCheatStrings.Contains(hit, StringComparer.OrdinalIgnoreCase))
+                res.MatchedCheatStrings.Add(hit);
+
+            foreach (var hook in HookMarkerTokens)
+            {
+                if (token.Contains(hook, StringComparison.OrdinalIgnoreCase) &&
+                    !res.NativeHookStrings.Contains(hook, StringComparer.OrdinalIgnoreCase))
+                {
+                    res.NativeHookStrings.Add(hook);
+                }
+            }
+        }
 
         while (readTotal < limit && result.MatchedCheatStrings.Count < 20)
         {
@@ -380,11 +404,7 @@ public static class PeBinaryAnalyzer
                 else
                 {
                     if (ascii.Length >= 8)
-                    {
-                        string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(ascii.ToString());
-                        if (hit != null && !result.MatchedCheatStrings.Contains(hit, StringComparer.OrdinalIgnoreCase))
-                            result.MatchedCheatStrings.Add(hit);
-                    }
+                        CheckString(ascii.ToString(), result);
                     ascii.Clear();
                 }
             }
@@ -401,11 +421,7 @@ public static class PeBinaryAnalyzer
                 else
                 {
                     if (wide.Length >= 8)
-                    {
-                        string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(wide.ToString());
-                        if (hit != null && !result.MatchedCheatStrings.Contains(hit, StringComparer.OrdinalIgnoreCase))
-                            result.MatchedCheatStrings.Add(hit);
-                    }
+                        CheckString(wide.ToString(), result);
                     wide.Clear();
                 }
             }

@@ -26,6 +26,9 @@ public class RegistryScanner
         {
             ScanUserAssist(records, findings);
             ScanPcaSvc(records, findings);
+            ScanMuiCacheAndAppCompatLayers(records, findings);
+            ScanWordWheelAndRunMru(records, findings);
+            ScanRecentShortcuts(records, findings);
             ScanRunKeys(records);
             ScanRecentDocs(records);
         }
@@ -251,6 +254,201 @@ public class RegistryScanner
             }
         }
         catch { /* Non-fatal */ }
+    }
+
+    private void ScanMuiCacheAndAppCompatLayers(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        string[] paths =
+        {
+            @"Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache",
+            @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+        };
+
+        foreach (string regPath in paths)
+        {
+            try
+            {
+                using var key = Registry.CurrentUser.OpenSubKey(regPath);
+                if (key == null) continue;
+
+                foreach (string valName in key.GetValueNames())
+                {
+                    string displayVal = key.GetValue(valName)?.ToString() ?? string.Empty;
+                    string exePath = valName.Split(new[] { ".FriendlyAppName", ".ApplicationCompany" }, StringSplitOptions.None)[0];
+                    var sig = CheatDetectionDatabase.MatchFileName(exePath) ?? CheatDetectionDatabase.MatchFileName(displayVal);
+                    string? memInd = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(exePath + " " + displayVal);
+
+                    if (sig != null || memInd != null)
+                    {
+                        string cheatLabel = sig?.Name ?? memInd!;
+                        records.Add(new RegistryEvidenceItem
+                        {
+                            KeyPath = $@"HKCU\{regPath}",
+                            ValueName = exePath,
+                            ValueData = displayVal,
+                            Significance = $"Windows shell/appcompat cache retains trace matching '{cheatLabel}'"
+                        });
+
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "REG-MUICACHE-CHEAT",
+                            DetectionName = $"Windows Shell/AppCompat Execution Trace: {cheatLabel}",
+                            FindingTitle = $"Windows Shell/AppCompat Execution Trace: {cheatLabel}",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                            EvidenceSource = regPath.Contains("MuiCache", StringComparison.OrdinalIgnoreCase) ? "Registry (MuiCache)" : "Registry (AppCompatFlags)",
+                            FilePath = exePath,
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows registry shell cache retains entry '{exePath}' ('{displayVal}') matching '{cheatLabel}'. These keys often survive binary deletion/self-destruct.",
+                            AlternativeLegitimateExplanations = "Historical execution or installer preview prior to current game session.",
+                            WhatIsProven = "Registry shell cache recorded prior path/app description matching known cheat signature.",
+                            WhatIsNotProven = "Does not prove current-session execution or match-time injection without runtime correlation.",
+                            RecommendedReview = "Correlate with Prefetch/BAM timestamps and file existence."
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    private void ScanWordWheelAndRunMru(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            using var wwKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\WordWheelQuery");
+            if (wwKey != null)
+            {
+                foreach (string valName in wwKey.GetValueNames())
+                {
+                    if (valName == "MRUListEx") continue;
+                    if (wwKey.GetValue(valName) is byte[] raw && raw.Length >= 4)
+                    {
+                        string query = Encoding.Unicode.GetString(raw).TrimEnd('\0');
+                        var sig = CheatDetectionDatabase.MatchFileName(query);
+                        string? memInd = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(query);
+                        if (sig != null || memInd != null)
+                        {
+                            string matched = sig?.Name ?? memInd!;
+                            records.Add(new RegistryEvidenceItem
+                            {
+                                KeyPath = @"HKCU\...\Explorer\WordWheelQuery",
+                                ValueName = valName,
+                                ValueData = query,
+                                Significance = $"Windows Explorer search query matched '{matched}'"
+                            });
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "REG-EXPLORER-SEARCH-TRACE",
+                                DetectionName = $"Windows File Search Query Trace: {matched}",
+                                FindingTitle = $"Windows File Search Query Trace: {matched}",
+                                Category = FindingCategory.RegistryArtifact,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Low,
+                                EvidenceStrength = EvidenceStrength.Weak,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                EvidenceSource = "Registry (WordWheelQuery)",
+                                IsInScanWindow = false,
+                                Interpretation = $"Windows Explorer search history contains query '{query}' matching '{matched}'.",
+                                AlternativeLegitimateExplanations = "Staff inspection or accidental text lookup.",
+                                WhatIsProven = "Explorer recorded the listed local search string.",
+                                WhatIsNotProven = "Searching a term does not prove file possession or execution."
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var runMru = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU");
+            if (runMru != null)
+            {
+                foreach (string valName in runMru.GetValueNames())
+                {
+                    if (valName == "MRUList") continue;
+                    string cmd = runMru.GetValue(valName)?.ToString() ?? string.Empty;
+                    var sig = CheatDetectionDatabase.MatchFileName(cmd);
+                    string? memInd = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(cmd);
+                    if (sig != null || memInd != null)
+                    {
+                        string matched = sig?.Name ?? memInd!;
+                        records.Add(new RegistryEvidenceItem
+                        {
+                            KeyPath = @"HKCU\...\Explorer\RunMRU",
+                            ValueName = valName,
+                            ValueData = cmd,
+                            Significance = $"Win+R RunMRU entry matched '{matched}'"
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void ScanRecentShortcuts(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            string recentDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Recent");
+            if (!Directory.Exists(recentDir)) return;
+
+            var lnkFiles = new DirectoryInfo(recentDir)
+                .GetFiles("*.lnk", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Take(120);
+
+            foreach (var lnk in lnkFiles)
+            {
+                string baseName = Path.GetFileNameWithoutExtension(lnk.Name);
+                var sig = CheatDetectionDatabase.MatchFileName(baseName);
+                if (sig != null)
+                {
+                    records.Add(new RegistryEvidenceItem
+                    {
+                        KeyPath = recentDir,
+                        ValueName = lnk.Name,
+                        ValueData = $"Accessed: {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC",
+                        Significance = $"Recent Windows shortcut matches known cheat artifact '{sig.Name}'"
+                    });
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "FILE-RECENT-LNK-CHEAT",
+                        DetectionName = $"Windows Recent Shortcut References Cheat Name: {baseName}",
+                        FindingTitle = $"Windows Recent Shortcut References Cheat Name: {baseName}",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.StrongIndicator,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = "WindowsRecentShortcuts",
+                        FilePath = lnk.FullName,
+                        ObservedTimestamp = lnk.LastWriteTimeUtc,
+                        IsInScanWindow = false,
+                        Interpretation = $"Windows Recent shortcut '{lnk.Name}' (last accessed {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC) matches '{sig.Name}'. Shortcuts often survive when target cheat files are deleted.",
+                        AlternativeLegitimateExplanations = "Archived file opened outside Minecraft or inspected manually.",
+                        WhatIsProven = $"Windows created/updated Recent shortcut '{lnk.Name}' at {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                        WhatIsNotProven = "Shortcut existence alone does not prove active injection into Minecraft."
+                    });
+                }
+            }
+        }
+        catch { }
     }
 
     private static string Rot13(string input)

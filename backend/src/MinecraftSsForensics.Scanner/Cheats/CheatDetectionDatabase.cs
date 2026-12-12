@@ -565,10 +565,13 @@ public static class CheatDetectionDatabase
     /// </summary>
     public static readonly string[] HighSpecificityMemoryIndicators =
     {
-        "com/vape/", "vape.gg", "d1.vape.gg", "online.vape.gg", "vapeclient.v4",
+        "com/vape/", "vape.gg", "d1.vape.gg", "online.vape.gg", "vapeclient.v4", "vape_v4", "vapelite", "vape_lite",
+        "drip.gg", "driplite", "drip_lite", "dripclient",
         "doomsdayclient", "net/wurstclient", "meteorclient",
         "liquidbounce", "rusherhack", "futureclient", "aristois", "prestigeclient",
-        "dev/zprestige", "prestige.mixins.json", "prestige-refmap.json", "api.prestigeclient.vip",
+        "dev/zprestige", "prestige.mixins.json", "prestige-engine.mixins.json", "prestige-client.accesswidener", "prestige-refmap.json", "api.prestigeclient.vip",
+        "phantomclient", "phantom-refmap.json", "me/dec/phantom",
+        "argonclient", "argon.mixins.json", "boze.dev", "mioclient", "entropy.club", "entropyclient", "dreamclient",
         "pikainjection.xyz", "api.198macros.com", "net/onyx/", "net/mommymarlow/marlowclient",
         "medusa/ware/module", "net/aspw/client", "me/afterdarkness/moloch", "me/darki/konas",
         "slinky.gg", "slinky_library.dll", "slinky_init()", "slinkyhook",
@@ -576,12 +579,13 @@ public static class CheatDetectionDatabase
         "cocaineclicker", "dopeclicker", "fox clicker", "vroomclicker", "mangoclicker",
         "ozix autoclicker", "luvsy autoclicker", "rappi clicker", "vega clicker", "wok clicker",
         "sukki clicker", "tylow c#", "pluto solutions - injector", "hasherezade process ghosting",
+        "xenos64", "extreme injector", "koid.exe", "itami.exe", "whiteout.exe",
         "walksycrystaloptimizermod", "autocrystalplaceclock", "reoffhand_totem", "legittridentfly",
         "fakescoreboard", "tunnelbasefinder", "rtpbasefinder", "auctionsniper", "autoboneorder",
         "silenthomesetter", "legittotem", "autodoublehand", "autoshielddisabler",
         "jdwp.virtualmachine.allmodules", "killaura", "crystalaura", "anchormacro",
         "autohitcrystal", "silentrotations", "grimbypass", "vulcanbypass",
-        "phantom-refmap.json", "cheat-refmap.json"
+        "cheat-refmap.json"
     };
 
     /// <summary>
@@ -589,7 +593,7 @@ public static class CheatDetectionDatabase
     /// </summary>
     public static readonly string[] KnownCheatNamedPipeTokens =
     {
-        "vapeclient", "slinky", "doomsday", "prestige", "novoware", "dreamclient", "whiteout"
+        "vapeclient", "vape_", "slinky", "doomsday", "prestige", "novoware", "dreamclient", "whiteout", "driplite", "entropy", "phantomclient"
     };
 
     /// <summary>

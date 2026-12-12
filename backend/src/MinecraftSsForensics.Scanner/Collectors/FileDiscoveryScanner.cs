@@ -83,6 +83,9 @@ public class FileDiscoveryScanner
         // Check Recycle Bin across all fixed drives
         ScanRecycleBin(items, findings);
 
+        // Check well-known orphaned cheat client configuration folders (non-execution historical remnants)
+        ScanOrphanedCheatConfigDirectories(findings);
+
         return items;
     }
 
@@ -368,12 +371,25 @@ public class FileDiscoveryScanner
 
                             if (!(trust?.IsTrusted ?? false))
                             {
+                                bool hasStrongInjectionImport =
+                                    pe.JvmAttachImports.Count > 0 ||
+                                    pe.InjectionImports.Count >= 2 ||
+                                    pe.InjectionImports.Any(i =>
+                                        i.Contains("Write", StringComparison.OrdinalIgnoreCase) ||
+                                        i.Contains("CreateRemoteThread", StringComparison.OrdinalIgnoreCase) ||
+                                        i.Contains("VirtualAllocEx", StringComparison.OrdinalIgnoreCase) ||
+                                        i.Contains("NtMapViewOfSection", StringComparison.OrdinalIgnoreCase));
+
                                 bool hasGenuineHollowingApi = pe.AntiDebugOrHollowImports.Any(i =>
                                     i.Contains("SetThreadContext", StringComparison.OrdinalIgnoreCase) ||
                                     i.Contains("UnmapViewOfSection", StringComparison.OrdinalIgnoreCase) ||
                                     i.Contains("QueueUserAPC", StringComparison.OrdinalIgnoreCase));
-                                if (pe.InjectionImports.Count > 0 || pe.JvmAttachImports.Count > 0 ||
-                                    (hasGenuineHollowingApi && pe.HasHighEntropyPacking))
+
+                                bool looksLikeBenignHardwareOrSetupInstaller =
+                                    pe.InjectionImports.Count == 0 &&
+                                    pe.JvmAttachImports.Count == 0;
+
+                                if (hasStrongInjectionImport || (hasGenuineHollowingApi && pe.HasHighEntropyPacking && !looksLikeBenignHardwareOrSetupInstaller))
                                 {
                                     TryHashFile();
                                     findings.Add(new FindingRecord
@@ -916,6 +932,88 @@ public class FileDiscoveryScanner
             if (findHandle != IntPtr.Zero && findHandle != new IntPtr(-1))
                 _ = FindClose(findHandle);
         }
+    }
+
+    private static void ScanOrphanedCheatConfigDirectories(List<FindingRecord> findings)
+    {
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            var candidates = new (string Path, string ClientName)[]
+            {
+                (Path.Combine(appData, ".vape"), "Vape Client"),
+                (Path.Combine(appData, ".vapev4"), "Vape V4"),
+                (Path.Combine(appData, ".drip"), "Drip / Drip Lite"),
+                (Path.Combine(appData, ".slinky"), "Slinky Ghost Client"),
+                (Path.Combine(appData, "boze"), "Boze Client"),
+                (Path.Combine(appData, "rusherhack"), "RusherHack"),
+                (Path.Combine(appData, ".minecraft", "Future"), "Future Client"),
+                (Path.Combine(appData, ".minecraft", "rusherhack"), "RusherHack"),
+                (Path.Combine(appData, ".minecraft", "boze"), "Boze Client"),
+                (Path.Combine(appData, ".minecraft", "meteor-client"), "Meteor Client"),
+                (Path.Combine(appData, ".minecraft", "Wurst"), "Wurst Client"),
+                (Path.Combine(appData, ".minecraft", "Aristois"), "Aristois"),
+                (Path.Combine(appData, ".minecraft", "LiquidBounce"), "LiquidBounce"),
+                (Path.Combine(appData, ".minecraft", "prestige"), "Prestige Client"),
+                (Path.Combine(appData, ".minecraft", "config", "prestige"), "Prestige Client"),
+                (Path.Combine(appData, ".minecraft", "config", "doomsday"), "Doomsday Client"),
+                (Path.Combine(localAppData, "Vape"), "Vape Client"),
+                (Path.Combine(userProfile, ".vape"), "Vape Client"),
+                (Path.Combine(userProfile, ".slinky"), "Slinky Ghost Client")
+            };
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (dirPath, clientName) in candidates)
+            {
+                if (string.IsNullOrWhiteSpace(dirPath) || !Directory.Exists(dirPath) || !seen.Add(dirPath))
+                    continue;
+
+                int fileCount = 0;
+                DateTime? latestWriteUtc = null;
+                try
+                {
+                    foreach (var fp in Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories).Take(50))
+                    {
+                        fileCount++;
+                        var wt = File.GetLastWriteTimeUtc(fp);
+                        if (!latestWriteUtc.HasValue || wt > latestWriteUtc.Value)
+                            latestWriteUtc = wt;
+                    }
+                }
+                catch { }
+
+                if (fileCount == 0) continue;
+
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "FILE-ORPHANED-CHEAT-CONFIG",
+                    DetectionName = $"Cheat Client Config Directory Remnant: {clientName}",
+                    FindingTitle = $"Cheat Client Config Directory Remnant: {clientName}",
+                    Category = FindingCategory.CheatArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.StrongIndicator,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                    EvidenceSource = "FileSystem:OrphanedCheatConfig",
+                    FilePath = dirPath,
+                    ObservedTimestamp = latestWriteUtc ?? Directory.GetLastWriteTimeUtc(dirPath),
+                    IsInScanWindow = false,
+                    Interpretation = $"Persistent configuration directory for '{clientName}' exists at '{dirPath}' containing {fileCount} file(s) (latest write: {(latestWriteUtc ?? Directory.GetLastWriteTimeUtc(dirPath)):yyyy-MM-dd HH:mm:ss} UTC).",
+                    TechnicalExplanation = "Self-destructing or uninstalled clients frequently delete their primary executable/JAR while leaving profile settings directories behind.",
+                    AlternativeLegitimateExplanations = "Historical remnant from a previous OS/mod test or older singleplayer experiment.",
+                    WhatIsProven = $"Directory '{dirPath}' with {fileCount} configuration file(s) exists on disk.",
+                    WhatIsNotProven = "Config remnants alone prove historical configuration presence, NOT active execution during the current session.",
+                    RecommendedReview = "Inspect file timestamps against active match start times and process/memory findings."
+                });
+            }
+        }
+        catch { }
     }
 
     private enum StreamInfoLevels

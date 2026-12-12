@@ -980,8 +980,101 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             }
                         });
 
-                        // Suspicious temp DLLs that are NOT legitimate Java native libraries
-                        if (mod.IsSuspiciousLocation && !mod.IsRecognizedJavaNativeLibrary && !mod.IsSigned)
+                        // 1. Unbacked executable memory regions (Reflective / manual-mapped PE or header-stripped native hook region)
+                        if (mod.FilePath.StartsWith("<VirtualMemory:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasStrippedHookToken = mod.ProvenanceAssessment.Contains("cheat token", StringComparison.OrdinalIgnoreCase) ||
+                                                        mod.ProvenanceAssessment.Contains("JNI/JVMTI", StringComparison.OrdinalIgnoreCase);
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "PROC-MANUAL-MAPPED-PE",
+                                DetectionName = mod.ModuleName.Contains("Manual Mapped", StringComparison.OrdinalIgnoreCase)
+                                    ? $"Unbacked Manual-Mapped PE in {proc.ProcessName}: {mod.BaseAddressHex}"
+                                    : $"Header-Stripped Native Hook Region in {proc.ProcessName}: {mod.BaseAddressHex}",
+                                FindingTitle = mod.ModuleName.Contains("Manual Mapped", StringComparison.OrdinalIgnoreCase)
+                                    ? $"Unbacked Manual-Mapped PE in {proc.ProcessName}: {mod.BaseAddressHex}"
+                                    : $"Header-Stripped Native Hook Region in {proc.ProcessName}: {mod.BaseAddressHex}",
+                                Category = FindingCategory.ProcessInjection,
+                                EvidenceCategory = EvidenceCategory.Injected,
+                                Classification = mod.ProvenanceAssessment.Contains("cheat token", StringComparison.OrdinalIgnoreCase)
+                                    ? FindingClassification.StrongIndicator
+                                    : FindingClassification.Suspicious,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                                ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                                SoftwareStateDescription = mod.ProvenanceAssessment,
+                                EvidenceSource = "VirtualQueryEx+ReadProcessMemory",
+                                FilePath = mod.FilePath,
+                                FileSizeBytes = mod.FileSizeBytes,
+                                ProcessId = proc.ProcessId,
+                                ProcessName = proc.ProcessName,
+                                IsInScanWindow = true,
+                                EvidenceClusterId = $"CLUSTER-MMAP-{mod.BaseAddressHex ?? "0x0"}",
+                                Interpretation = $"Running {proc.ProcessName} (PID {proc.ProcessId}) contains private executable virtual memory region '{mod.BaseAddressHex}' ({mod.FileSizeBytes / 1024} KB): {mod.ProvenanceAssessment}",
+                                TechnicalExplanation = "Standard signed DLLs and HotSpot JVM JIT code cache pages do not contain private MZ headers or JNI/MinHook import/export stubs in unbacked executable allocations.",
+                                WhyItMatters = "Reflective DLL injectors and ghost clients map native code manually via VirtualAllocEx/WriteProcessMemory to bypass EnumProcessModules and GetModuleHandle.",
+                                AlternativeLegitimateExplanations = hasStrippedHookToken
+                                    ? "Rare custom native profiler/JIT instrumentation."
+                                    : "Rare custom native overlay allocating executable buffers with MZ signatures.",
+                                WhatIsProven = $"Unbacked private executable allocation was observed inside PID {proc.ProcessId} at {mod.BaseAddressHex}.",
+                                WhatIsNotProven = "Does not establish which client features were toggled during a match without symbol/file corroboration.",
+                                RecommendedReview = "Correlate base address, external handle accessors, and staging PE binaries."
+                            });
+                        }
+                        // 2. Loaded non-system, non-JVM, unsigned DLL exhibiting JNI/JVMTI attach or native hook indicators
+                        else if ((mod.MatchedPeCheatStrings.Count > 0 || mod.JvmAttachOrHookImports.Count > 0 || mod.NativeHookStrings.Count > 0) &&
+                                 !mod.IsStandardSystemModule && !mod.IsJavaRuntimeModule && !mod.IsTrustedSignature && !mod.IsRecognizedJavaNativeLibrary)
+                        {
+                            var indicatorParts = new List<string>();
+                            if (mod.MatchedPeCheatStrings.Count > 0)
+                                indicatorParts.Add($"cheat tokens [{string.Join(", ", mod.MatchedPeCheatStrings)}]");
+                            if (mod.JvmAttachOrHookImports.Count > 0)
+                                indicatorParts.Add($"JVM/JVMTI imports [{string.Join(", ", mod.JvmAttachOrHookImports)}]");
+                            if (mod.NativeHookStrings.Count > 0)
+                                indicatorParts.Add($"native hook strings [{string.Join(", ", mod.NativeHookStrings)}]");
+
+                            bool hasCheatTokens = mod.MatchedPeCheatStrings.Count > 0;
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "PROC-INJECTED-JNI-DLL",
+                                DetectionName = hasCheatTokens
+                                    ? $"Cheat-Linked Unsigned DLL Loaded in {proc.ProcessName}: {mod.ModuleName}"
+                                    : $"Unsigned JNI/Hook DLL Loaded in {proc.ProcessName}: {mod.ModuleName}",
+                                FindingTitle = hasCheatTokens
+                                    ? $"Cheat-Linked Unsigned DLL Loaded in {proc.ProcessName}: {mod.ModuleName}"
+                                    : $"Unsigned JNI/Hook DLL Loaded in {proc.ProcessName}: {mod.ModuleName}",
+                                Category = FindingCategory.ProcessInjection,
+                                EvidenceCategory = EvidenceCategory.Injected,
+                                Classification = hasCheatTokens ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                                Severity = hasCheatTokens ? Severity.Critical : Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                                ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                                SoftwareStateDescription = $"Unsigned non-runtime DLL loaded into javaw.exe with {string.Join("; ", indicatorParts)}.",
+                                EvidenceSource = "ProcessModules+PeBinaryAnalyzer",
+                                FilePath = mod.FilePath,
+                                FileSha256 = mod.Sha256,
+                                FileSizeBytes = mod.FileSizeBytes,
+                                ProcessId = proc.ProcessId,
+                                ProcessName = proc.ProcessName,
+                                IsInScanWindow = true,
+                                EvidenceClusterId = "CLUSTER-MOD-" + mod.ModuleName.ToLowerInvariant(),
+                                Interpretation = $"Running {proc.ProcessName} (PID {proc.ProcessId}) has loaded unsigned non-JVM module '{mod.ModuleName}' containing {string.Join("; ", indicatorParts)}.",
+                                TechnicalExplanation = "Injectable clients commonly load an unsigned native C++ DLL into javaw.exe via LoadLibrary/VirtualAllocEx and call JNI_GetCreatedJavaVMs or JVMTI RedefineClasses/RetransformClasses + OpenGL wglSwapBuffers/MinHook.",
+                                WhyItMatters = "JNI/JVMTI hook APIs allow native DLLs to transform live Minecraft bytecode and render in-game ImGui overlays completely outside the mods/ directory.",
+                                AlternativeLegitimateExplanations = "Custom unsigned native overlay, graphics hook, or local developer native mod agent.",
+                                WhatIsProven = $"Unsigned DLL '{mod.FilePath}' (SHA-256: {mod.Sha256 ?? "unavailable"}) was mapped in PID {proc.ProcessId} and exposes listed JNI/hook/cheat markers.",
+                                WhatIsNotProven = "Does not establish specific match timestamps unless correlated with gameplay logs or config remnants.",
+                                RecommendedReview = "Inspect DLL file provenance (:Zone.Identifier, Prefetch/Downloads) and reverse-engineer exports if unrecognized."
+                            });
+                        }
+                        // 3. Suspicious temp DLLs that are NOT legitimate Java native libraries
+                        else if (mod.IsSuspiciousLocation && !mod.IsRecognizedJavaNativeLibrary && !mod.IsSigned)
                         {
                             report.Findings.Add(new FindingRecord
                             {
@@ -999,6 +1092,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                                 SoftwareStateDescription = "Unsigned DLL mapped into javaw.exe address space from temporary directory.",
                                 EvidenceSource = "ProcessMemoryMetadata",
                                 FilePath = mod.FilePath,
+                                FileSha256 = mod.Sha256,
+                                FileSizeBytes = mod.FileSizeBytes,
                                 ProcessId = proc.ProcessId,
                                 ProcessName = proc.ProcessName,
                                 IsInScanWindow = true,
@@ -1011,6 +1106,41 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                                 WhatIsNotProven = "Does not prove malicious intent without reverse-engineering module exports.",
                                 Limitations = "Module mapping indicates memory presence, but does not prove malicious intent or packet modification without reverse engineering.",
                                 RecommendedReview = "Examine module export table, digital signature, and parent process."
+                            });
+                        }
+                        // 4. Other unsigned non-runtime DLL outside Windows / Program Files / Java Runtime
+                        else if (!mod.IsStandardSystemModule && !mod.IsJavaRuntimeModule && !mod.IsTrustedSignature &&
+                                 !mod.IsRecognizedJavaNativeLibrary && !mod.IsSuspiciousLocation)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "PROC-UNSIGNED-NONRUNTIME-DLL",
+                                DetectionName = $"Unsigned Non-Runtime DLL Loaded into javaw.exe: {mod.ModuleName}",
+                                FindingTitle = $"Unsigned Non-Runtime DLL Loaded into javaw.exe: {mod.ModuleName}",
+                                Category = FindingCategory.ProcessInjection,
+                                EvidenceCategory = EvidenceCategory.LoadedModule,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                                ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                                SoftwareStateDescription = "Unsigned DLL loaded outside Windows, Program Files, and Java Runtime directories.",
+                                EvidenceSource = "ProcessModules+Authenticode",
+                                FilePath = mod.FilePath,
+                                FileSha256 = mod.Sha256,
+                                FileSizeBytes = mod.FileSizeBytes,
+                                ProcessId = proc.ProcessId,
+                                ProcessName = proc.ProcessName,
+                                IsInScanWindow = true,
+                                EvidenceClusterId = "CLUSTER-MOD-" + mod.ModuleName.ToLowerInvariant(),
+                                Interpretation = $"Unsigned non-system DLL '{mod.ModuleName}' is loaded into running javaw.exe (PID {proc.ProcessId}) from '{mod.FilePath}'.",
+                                TechnicalExplanation = "Module is unsigned and does not belong to standard Windows system DLLs, Program Files components, the active Java runtime, or recognized LWJGL/JNA natives.",
+                                AlternativeLegitimateExplanations = "Unsigned third-party FPS/shader helper library or user-installed native dependency.",
+                                WhatIsProven = $"Unsigned DLL '{mod.FilePath}' was loaded in PID {proc.ProcessId} at scan time.",
+                                WhatIsNotProven = "Does not prove injection or cheating without corroborating symbols or agent parameters.",
+                                RecommendedReview = "Verify why this unsigned DLL was loaded from outside standard runtime folders."
                             });
                         }
                     }
@@ -1577,6 +1707,80 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             catch { }
                         }
                     }
+
+                    // Audit external processes holding VM_READ / VM_WRITE / VM_OPERATION / CREATE_THREAD handles into this game PID
+                    foreach (var extAcc in proc.ExternalHandleAccessors)
+                    {
+                        bool elevatedRisk = !extAcc.SourceIsTrusted && extAcc.HasVmWriteOrThreadRights;
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-EXTERNAL-PROCESS-HANDLE",
+                            DetectionName = $"External Process Holding Handle to Minecraft PID {proc.ProcessId}: {extAcc.SourceName} (PID {extAcc.SourcePid})",
+                            FindingTitle = $"External Process Holding Handle to Minecraft: {extAcc.SourceName}",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.RunningProcess,
+                            Classification = elevatedRisk ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
+                            Severity = elevatedRisk ? Severity.High : Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.MinecraftProcessAssociation,
+                            EvidenceSource = "NtQuerySystemInformation:ProcessHandles",
+                            FilePath = extAcc.SourcePath ?? $"PID:{extAcc.SourcePid}",
+                            FileSha256 = extAcc.SourceSha256 ?? string.Empty,
+                            ProcessId = extAcc.SourcePid,
+                            ProcessName = extAcc.SourceName,
+                            IsInScanWindow = true,
+                            EvidenceClusterId = $"CLUSTER-EXTHANDLE-{extAcc.SourcePid}",
+                            Interpretation = $"External process '{extAcc.SourceName}' (PID {extAcc.SourcePid}, trusted={(extAcc.SourceIsTrusted ? "Yes" : "No")}) holds an active process handle to javaw.exe PID {proc.ProcessId} with access mask 0x{extAcc.GrantedAccessMask:X8} (write/thread rights={extAcc.HasVmWriteOrThreadRights}).",
+                            TechnicalExplanation = "External ghost clients (Koid/Entropy/Vape external/triggerbots) and native DLL injectors open OpenProcess handles with PROCESS_VM_READ (0x10), PROCESS_VM_WRITE (0x20), PROCESS_VM_OPERATION (0x08), or PROCESS_CREATE_THREAD (0x02) targeting javaw.exe.",
+                            WhyItMatters = "Unexplained non-system, unsigned processes holding read/write/thread handles into javaw.exe are primary indicators of external cheats or live injectors.",
+                            AlternativeLegitimateExplanations = "Screen capture software, custom overlay, GPU monitoring tool, or accessibility utility.",
+                            WhatIsProven = $"Kernel handle table observed PID {extAcc.SourcePid} ({extAcc.SourceName}) holding access mask 0x{extAcc.GrantedAccessMask:X8} to javaw.exe PID {proc.ProcessId}.",
+                            WhatIsNotProven = "Open handle observation alone does not prove memory modification or cheating without binary analysis.",
+                            RecommendedReview = "Verify the identity, Authenticode signature, and PE imports of the handle-holding executable."
+                        });
+                    }
+
+                    // Active-session check for 0-byte wiped latest.log while javaw.exe is actively running
+                    if (!string.IsNullOrWhiteSpace(proc.GameDirectory) &&
+                        proc.StartTime.HasValue &&
+                        (DateTime.UtcNow - proc.StartTime.Value.ToUniversalTime()).TotalSeconds > 15)
+                    {
+                        try
+                        {
+                            string activeLog = Path.Combine(proc.GameDirectory, "logs", "latest.log");
+                            if (File.Exists(activeLog) && new FileInfo(activeLog).Length == 0)
+                            {
+                                report.Findings.Add(new FindingRecord
+                                {
+                                    RuleId = "ANTIFORENSIC-LOG-WIPED",
+                                    DetectionName = $"Active Minecraft latest.log Truncated to 0 Bytes ({proc.ProcessName} PID {proc.ProcessId})",
+                                    FindingTitle = "Active Minecraft latest.log Truncated to 0 Bytes",
+                                    Category = FindingCategory.ModIntegrity,
+                                    EvidenceCategory = EvidenceCategory.Disk,
+                                    Classification = FindingClassification.Suspicious,
+                                    Severity = Severity.Medium,
+                                    EvidenceStrength = EvidenceStrength.Moderate,
+                                    Confidence = ConfidenceLevel.High,
+                                    DetectionMethod = DetectionMethod.RuntimeObservation,
+                                    EvidenceSource = "FileSystem:ActiveGameLog",
+                                    FilePath = activeLog,
+                                    ProcessId = proc.ProcessId,
+                                    ProcessName = proc.ProcessName,
+                                    IsInScanWindow = true,
+                                    Interpretation = $"Running Minecraft PID {proc.ProcessId} uses --gameDir '{proc.GameDirectory}', yet '{activeLog}' is 0 bytes.",
+                                    TechnicalExplanation = "Minecraft normally writes startup, loader, and mod initialization lines into logs/latest.log within seconds of launch; a 0-byte log during a live session often reflects manual or self-destruct truncation.",
+                                    AlternativeLegitimateExplanations = "Explicit log suppression argument (-Dlog4j.configurationFile) or log rotation.",
+                                    WhatIsProven = $"logs/latest.log exists with 0 bytes while PID {proc.ProcessId} has been running for >15 seconds.",
+                                    WhatIsNotProven = "Does not identify specific deleted log lines or prove cheating independently.",
+                                    RecommendedReview = "Check launcher console output and inspect loaded JARs/process handles directly."
+                                });
+                            }
+                        }
+                        catch { }
+                    }
                 }
             }
 
@@ -1631,6 +1835,34 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     ParseFailureReason = hr.ParseFailureReason,
                     Details = hr.Description
                 });
+
+                if (string.Equals(hr.Source, "HotSpotPerfData", StringComparison.OrdinalIgnoreCase))
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "PROC-HSPERFDATA-INDICATOR",
+                        DetectionName = $"HotSpot JVM PerfData Snapshot Flagged: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = $"HotSpot JVM PerfData Snapshot Flagged: {Path.GetFileName(hr.Path)}",
+                        Category = FindingCategory.JvmEnvironment,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = "HotSpotPerfData",
+                        FilePath = hr.Path,
+                        ObservedTimestamp = hr.Timestamp.HasValue ? new DateTimeOffset(hr.Timestamp.Value, TimeSpan.Zero) : null,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        TechnicalExplanation = "HotSpot JVMs write startup VM arguments and attach telemetry into %TEMP%\\hsperfdata_<user>\\<pid> memory-mapped files, which often survive brief sessions or crashes.",
+                        AlternativeLegitimateExplanations = "Diagnostic profiler, IDE launch, or leftover snapshot from an unrelated local JVM.",
+                        WhatIsProven = $"HotSpot PerfData file '{hr.Path}' contains the listed indicator.",
+                        WhatIsNotProven = "PerfData snapshots do not independently establish that the flagged token executed inside an active match.",
+                        RecommendedReview = "Verify the PID and timestamp of the PerfData snapshot against running Minecraft processes."
+                    });
+                }
 
                 observations.Add(RawObservation.CreateHistoricalObservation(
                     "HistoricalEvidenceScanner",
@@ -2303,17 +2535,33 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 f.Contains("Runtime.exec", StringComparison.OrdinalIgnoreCase) ||
                 f.Contains("Shell downloader", StringComparison.OrdinalIgnoreCase) ||
                 f.Contains("POST+", StringComparison.OrdinalIgnoreCase) ||
-                f.Contains("JDK namespace", StringComparison.OrdinalIgnoreCase));
+                f.Contains("JDK namespace", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase));
 
-            if (isHighTrustVerifiedMod && !hasSevereMalwareFlag)
+            bool hasRemoteDownload = meta.SecurityBehaviorFlags.Any(f => f.Contains("remote file download", StringComparison.OrdinalIgnoreCase));
+            bool hasDynamicLoad = meta.SecurityBehaviorFlags.Any(f =>
+                f.Contains("defineClass", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("Reflective classloader", StringComparison.OrdinalIgnoreCase));
+
+            // Require corroborating suspicious context (obfuscation, hollow shell, cheat signature, or download+dynamicClassLoad)
+            // when offline so benign open-source mod updaters/Mixin utilities (e.g. Iris, Dynamic FPS, OptiGUI, Ksyxis, ImmediatelyFast) do not false-flag.
+            bool hasSuspiciousContext =
+                meta.ObfuscationFlags.Count > 0 ||
+                meta.HasHollowShellPattern ||
+                meta.EmbeddedExecutables.Count > 0 ||
+                meta.MatchedCheatSignatures.Count > 0 ||
+                isPolicyProhibited ||
+                (hasRemoteDownload && hasDynamicLoad);
+
+            if ((isHighTrustVerifiedMod && !hasSevereMalwareFlag) || (!hasSevereMalwareFlag && !hasSuspiciousContext))
             {
-                // Suppress benign updater / mixin / script / reflection warnings on exact-hash verified popular Modrinth releases
+                // Benign updater / mixin / script / reflection symbols in unobfuscated utility mods or verified popular Modrinth releases
             }
             else
             {
                 bool highRisk = hasSevereMalwareFlag ||
                     meta.SecurityBehaviorFlags.Any(f =>
-                        f.Contains("Download+Write", StringComparison.OrdinalIgnoreCase) ||
+                        f.Contains("remote file download", StringComparison.OrdinalIgnoreCase) ||
                         f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase) ||
                         f.Contains("defineClass", StringComparison.OrdinalIgnoreCase));
 
@@ -2594,6 +2842,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                                 RecommendedReview = "Check permissions and recent timestamps in logs folder."
                             });
                         }
+
+                        // Scan non-CHAT modloader/mixin/stacktrace lines in latest.log for known cheat package references
+                        InspectLatestLogNonChatCheatTraces(latestLog, inst, report);
                     }
                 }
                 catch { }
@@ -2751,6 +3002,96 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             }
             catch { }
         }
+    }
+
+    public static void InspectLatestLogNonChatCheatTraces(
+        string latestLogPath,
+        DiscoveredInstallation inst,
+        StandaloneReport report)
+    {
+        try
+        {
+            if (!File.Exists(latestLogPath)) return;
+            using var fs = new FileStream(latestLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length == 0) return;
+            if (fs.Length > 2 * 1024 * 1024)
+                fs.Seek(-2 * 1024 * 1024, SeekOrigin.End);
+
+            using var sr = new StreamReader(fs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            var matched = new List<string>();
+            string? line;
+            while ((line = sr.ReadLine()) != null && matched.Count < 8)
+            {
+                bool isChatOrPlayerLine =
+                    line.Contains("[CHAT]", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("joined the game", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("left the game", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("UUID of player", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("logged in with entity id", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains("anticheat", StringComparison.OrdinalIgnoreCase) ||
+                    line.Contains('<');
+                if (isChatOrPlayerLine) continue;
+
+                // Match explicit high-specificity mixin/accesswidener tokens on non-chat lines
+                string? hiSpec = CheatDetectionDatabase.HighSpecificityMemoryIndicators.FirstOrDefault(tok =>
+                    (tok.Contains('/') || tok.Contains('.') || tok.Contains('_')) &&
+                    line.Contains(tok, StringComparison.OrdinalIgnoreCase));
+
+                if (hiSpec != null)
+                {
+                    matched.Add($"Token '{hiSpec}'");
+                    continue;
+                }
+
+                // Extract dotted/slashed package/class tokens from Mixin / stacktrace / loader lines
+                foreach (var rawTok in line.Split(new[] { ' ', '\t', '(', ')', ':', ',', ';', '[', ']', '"', '\'' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (rawTok.Length < 8 || (!rawTok.Contains('.') && !rawTok.Contains('/'))) continue;
+                    string candidate = rawTok.Replace('.', '/').TrimEnd('/');
+                    if (!candidate.Contains('/')) continue;
+                    if (!candidate.EndsWith(".class", StringComparison.OrdinalIgnoreCase))
+                        candidate += ".class";
+
+                    var sig = CheatDetectionDatabase.MatchClassOrPackage(candidate);
+                    if (sig != null && !matched.Any(m => m.Contains(sig.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        matched.Add($"{sig.Name} ({rawTok})");
+                        break;
+                    }
+                }
+            }
+
+            if (matched.Count > 0)
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "MOD-LOG-CHEAT-REFERENCE",
+                    DetectionName = $"Minecraft latest.log References Known Cheat Package(s) ({inst.Name})",
+                    FindingTitle = $"Minecraft latest.log References Known Cheat Package(s) ({inst.Name})",
+                    Category = FindingCategory.ModIntegrity,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.StrongIndicator,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                    EvidenceSource = "MinecraftLogs:latest.log",
+                    MinecraftInstanceId = inst.InstanceId,
+                    MinecraftInstanceName = inst.Name,
+                    FilePath = latestLogPath,
+                    ObservedTimestamp = File.GetLastWriteTimeUtc(latestLogPath),
+                    IsInScanWindow = false,
+                    Interpretation = $"Non-chat loader/exception lines in '{latestLogPath}' reference known cheat package/mixin tokens: {string.Join("; ", matched)}.",
+                    TechnicalExplanation = "Chat, join/leave, and player-name lines were explicitly excluded before scanning Fabric/Mixin/JVM log lines.",
+                    AlternativeLegitimateExplanations = "Crash report debugging a third-party modpack or older troubleshooting session if latest.log is from an earlier launch.",
+                    WhatIsProven = $"Listed non-chat class/mixin references appear in '{latestLogPath}'.",
+                    WhatIsNotProven = "Log entries alone do not confirm in-match feature toggling without process/file corroboration.",
+                    RecommendedReview = "Compare latest.log startup timestamp against active javaw.exe start time and mods/ contents."
+                });
+            }
+        }
+        catch { }
     }
 
     private static bool HasZipMagicHeader(string filePath)

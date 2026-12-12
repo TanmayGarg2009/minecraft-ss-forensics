@@ -116,6 +116,7 @@ public class HistoricalEvidenceScanner
             ScanPrefetchDirectory(records);
             ScanBamRegistry(records);
             ScanPowerShellHistory(records);
+            ScanHotspotPerfData(records);
         }
 
         return records;
@@ -375,5 +376,49 @@ public class HistoricalEvidenceScanner
             }
         }
         catch { /* Non-fatal */ }
+    }
+
+    private static void ScanHotspotPerfData(List<HistoricalArtifactRecord> records)
+    {
+        try
+        {
+            string tempDir = Path.GetTempPath();
+            string hsDir = Path.Combine(tempDir, $"hsperfdata_{Environment.UserName}");
+            if (!Directory.Exists(hsDir)) return;
+
+            foreach (string file in Directory.GetFiles(hsDir))
+            {
+                try
+                {
+                    var fi = new FileInfo(file);
+                    if (fi.Length == 0 || fi.Length > 2 * 1024 * 1024) continue;
+                    using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    byte[] data = new byte[fi.Length];
+                    int read = fs.Read(data, 0, data.Length);
+                    if (read <= 0) continue;
+
+                    string rawText = Encoding.ASCII.GetString(data, 0, read);
+                    string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(rawText);
+                    bool hasSuspiciousTempAgent = rawText.Contains("-javaagent:", StringComparison.OrdinalIgnoreCase) &&
+                                                  (rawText.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase) || rawText.Contains("attach", StringComparison.OrdinalIgnoreCase));
+
+                    if (hit != null || hasSuspiciousTempAgent)
+                    {
+                        records.Add(new HistoricalArtifactRecord
+                        {
+                            Source = "HotSpotPerfData",
+                            Path = file,
+                            Timestamp = fi.LastWriteTimeUtc,
+                            Description = hit != null
+                                ? $"HotSpot PerfData JVM snapshot references indicator '{hit}'"
+                                : "HotSpot PerfData JVM snapshot references temporary -javaagent or attach listener",
+                            IsDeletedIndicator = false
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 }

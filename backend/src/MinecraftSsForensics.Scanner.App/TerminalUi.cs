@@ -64,9 +64,11 @@ public static class TerminalUi
             return 0;
         }
 
-        Console.Write("Custom Minecraft path to include (press Enter to auto-detect): ");
+        Console.Write("Optional extra Minecraft folder path (press Enter to skip/auto-detect): ");
         string? customDir = Console.ReadLine()?.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(customDir))
+        if (string.IsNullOrWhiteSpace(customDir) ||
+            customDir.Equals("y", StringComparison.OrdinalIgnoreCase) ||
+            customDir.Equals("n", StringComparison.OrdinalIgnoreCase))
         {
             customDir = null;
         }

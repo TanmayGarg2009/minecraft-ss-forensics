@@ -101,7 +101,7 @@ Every report is sealed with a deterministic SHA-256 digest computed across its c
 ### Option A: Verified One-Line PowerShell Installer & CMD Scan
 Run in Windows PowerShell (Run as Administrator recommended for `C:\Windows\Prefetch` and `Security` Event Log visibility):
 ```powershell
-& { $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:LOCALAPPDATA\MinecraftSsForensics"; $out = "$env:USERPROFILE\Documents\SS_Reports"; New-Item -ItemType Directory -Path $dir,$out -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $sha = ([regex]'[0-9a-fA-F]{64}').Match((Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256" -UseBasicParsing).Content).Value.ToLowerInvariant(); if (-not $sha) { throw "Missing published SHA-256" }; Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe" -OutFile $exe -UseBasicParsing; if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Remove-Item $exe -Force; throw "SHA-256 verification failed" }; Write-Host "SHA-256 verified ($sha). Starting CMD scan..." -ForegroundColor Green; & $exe scan --consent --output $out --mode FULL --gamemode "Crystal PvP" --format "json,txt,csv" }
+& { $ProgressPreference = 'SilentlyContinue'; try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13 } catch { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:LOCALAPPDATA\MinecraftSsForensics"; $out = "$env:USERPROFILE\Documents\SS_Reports"; New-Item -ItemType Directory -Path $dir,$out -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $sha = ([regex]'[0-9a-fA-F]{64}').Match((Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256" -UseBasicParsing).Content).Value.ToLowerInvariant(); if (-not $sha) { throw "Missing published SHA-256" }; Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe" -OutFile $exe -UseBasicParsing; if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Remove-Item $exe -Force; throw "SHA-256 verification failed" }; Write-Host "SHA-256 verified ($sha). Starting CMD scan..." -ForegroundColor Green; & $exe scan --consent --output $out --mode FULL --gamemode "Crystal PvP" --format "json,txt,csv" }
 ```
 *(Never uses `Invoke-Expression` or `iex`. Downloads the signed/checksummed binary release asset, verifies its SHA-256 digest locally, runs it inside the console, and writes sealed reports to `Documents\SS_Reports`).*
 
@@ -117,10 +117,10 @@ MinecraftSsForensics.exe scan --consent --output "%USERPROFILE%\Documents\SS_Rep
 MinecraftSsForensics.exe list-policies
 
 :: Staff cryptographic integrity seal check (in CMD)
-MinecraftSsForensics.exe verify "%USERPROFILE%\Documents\SS_Reports\forensic_report.json"
+MinecraftSsForensics.exe verify "%USERPROFILE%\Documents\SS_Reports\MinecraftSsForensics_rep_<id>.json"
 
 :: Staff full terminal evidence inspection (in CMD)
-MinecraftSsForensics.exe inspect "%USERPROFILE%\Documents\SS_Reports\forensic_report.json"
+MinecraftSsForensics.exe inspect "%USERPROFILE%\Documents\SS_Reports\MinecraftSsForensics_rep_<id>.json"
 ```
 
 The required `--consent` flag acknowledges local read-only collection of process/module/handle, bounded memory string, Minecraft mod/JAR, PE/staging, historical execution, registry, USB, driver, anti-forensic, and local DNS cache evidence. Both `--browser` and `--online` are opt-in and off by default. Exit codes: `0` no prohibited indicators within inspected coverage, `1` execution/export/tamper error, `2` invalid arguments or suspicious/violation/inconclusive assessment.

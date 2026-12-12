@@ -426,7 +426,7 @@ public static class StaticBytecodeAnalyzer
         bool hasCrypto = poolStrings.Contains("javax/crypto/spec/SecretKeySpec") || poolStrings.Contains("javax/crypto/Cipher");
         bool hasBase64 = poolStrings.Contains("java/util/Base64");
         bool hasUrlLoader = poolStrings.Contains("java/net/URLClassLoader");
-        if (hasCrypto && (hasDefine || hasUrlLoader || hasBase64))
+        if (hasCrypto && (hasDefine || hasUrlLoader))
             result.HasCryptoDynamicLoader = true;
 
         if (poolStrings.Contains("org/spongepowered/asm/mixin/Mixins") && poolStrings.Contains("addConfiguration"))
@@ -553,7 +553,9 @@ public static class StaticBytecodeAnalyzer
 
             if (!hasInputSimulation &&
                 (call.Contains("java/awt/Robot.mousePress") || call.Contains("java/awt/Robot.keyPress") ||
-                 call.Contains("glfwSetCursorPos")))
+                 (!call.Contains("Callback", StringComparison.Ordinal) &&
+                  (call.EndsWith(".glfwSetCursorPos", StringComparison.Ordinal) ||
+                   call.Contains(".glfwSetCursorPos(", StringComparison.Ordinal)))))
             {
                 hasInputSimulation = true;
                 result.DetectedCapabilities.Add(new BytecodeCapabilityFinding
@@ -633,7 +635,7 @@ public static class StaticBytecodeAnalyzer
                 });
             }
 
-            if (!hasInputSimulation && (folded.Contains("java/awt/Robot") || folded.Contains("glfwSetCursorPos")))
+            if (!hasInputSimulation && (folded.Contains("java/awt/Robot") || folded.Equals("glfwSetCursorPos", StringComparison.Ordinal)))
             {
                 hasInputSimulation = true;
                 result.DetectedCapabilities.Add(new BytecodeCapabilityFinding

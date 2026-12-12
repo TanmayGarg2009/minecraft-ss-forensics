@@ -39,6 +39,7 @@ public class DiscoveredProcess
     public List<string> MemoryCheatStringHits { get; set; } = new();
     public List<string> ChatFilteredMemoryHits { get; set; } = new();
     public string? MemoryStringScanNote { get; set; }
+    public List<ExternalProcessHandleAccess> ExternalHandleAccessors { get; set; } = new();
     public List<LoadedModuleInfo> LoadedModules { get; set; } = new();
     public bool HasAccessDenied { get; set; }
     public string? AccessLimitationNote { get; set; }
@@ -47,11 +48,22 @@ public class DiscoveredProcess
     public string? AmbiguityReason { get; set; }
 }
 
+public record ExternalProcessHandleAccess(
+    int SourcePid,
+    string SourceName,
+    string? SourcePath,
+    string? SourceSha256,
+    bool SourceIsTrusted,
+    uint GrantedAccessMask,
+    bool HasVmWriteOrThreadRights);
+
 public class LoadedModuleInfo
 {
     public string ModuleName { get; set; } = string.Empty;
     public string FilePath { get; set; } = string.Empty;
     public string? BaseAddressHex { get; set; }
+    public ulong BaseAddressRaw { get; set; }
+    public long ModuleMemorySize { get; set; }
     public string? ModuleInstanceId { get; set; }
     public long? FileSizeBytes { get; set; }
     public string? Sha256 { get; set; }
@@ -63,6 +75,10 @@ public class LoadedModuleInfo
     public string? TrustStatusExplanation { get; set; }
     public bool IsStandardSystemModule { get; set; }
     public bool IsSuspiciousLocation { get; set; }
+    public bool IsJavaRuntimeModule { get; set; }
+    public List<string> JvmAttachOrHookImports { get; set; } = new();
+    public List<string> NativeHookStrings { get; set; } = new();
+    public List<string> MatchedPeCheatStrings { get; set; } = new();
 
     /// <summary>
     /// Distinguishes legitimate Java native library extraction (JNA, LWJGL, OpenAL)

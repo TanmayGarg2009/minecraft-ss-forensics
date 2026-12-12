@@ -998,6 +998,265 @@ public class AdvancedForensicsAndCoverageTests
         }
     }
 
+    [Fact]
+    public void StaticBytecodeAnalyzer_NoChatReportsCipherBase64_AndDynamicFpsCallback_ZeroFalsePositives()
+    {
+        string tempJar = Path.Combine(Path.GetTempPath(), $"benign_utils_{Guid.NewGuid():N}.jar");
+        try
+        {
+            using (var zip = ZipFile.Open(tempJar, ZipArchiveMode.Create))
+            {
+                WriteSyntheticClassEntry(zip, "com/example/EncryptionHelper.class",
+                    "javax/crypto/Cipher", "java/util/Base64");
+                WriteSyntheticClassEntry(zip, "dynamic_fps/impl/util/IdleHandler.class",
+                    "org/lwjgl/glfw/GLFW", "glfwSetCursorPosCallback");
+            }
+
+            using var archive = ZipFile.OpenRead(tempJar);
+            var analysis = StaticBytecodeAnalyzer.AnalyzeArchive(archive);
+
+            Assert.DoesNotContain(analysis.DetectedCapabilities, c => c.CapabilityType == BytecodeCapabilityType.InputSimulation);
+            Assert.False(analysis.HasCryptoDynamicLoader);
+            Assert.DoesNotContain(analysis.SecurityFlags, f => f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (File.Exists(tempJar)) File.Delete(tempJar);
+        }
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_OfflineUnobfuscatedUpdaterAndMixinUtilityMods_ZeroFalsePositives()
+    {
+        string tempGameDir = Path.Combine(Path.GetTempPath(), $"offline_clean_{Guid.NewGuid():N}");
+        string modsDir = Path.Combine(tempGameDir, "mods");
+        Directory.CreateDirectory(modsDir);
+
+        try
+        {
+            CreateSyntheticModJar(Path.Combine(modsDir, "dynamic-fps-clean.jar"), "dynamic_fps", "Dynamic FPS",
+                "dynamic_fps/impl/UpdateChecker.class",
+                "java/net/HttpURLConnection", "java/io/FileOutputStream", "openConnection", "org/lwjgl/glfw/GLFW", "glfwSetCursorPosCallback");
+            CreateSyntheticModJar(Path.Combine(modsDir, "ksyxis-clean.jar"), "ksyxis", "Ksyxis",
+                "me/ksyxis/Init.class", "org/spongepowered/asm/mixin/Mixins", "addConfiguration");
+            CreateSyntheticModJar(Path.Combine(modsDir, "optigui-clean.jar"), "optigui", "OptiGUI",
+                "opekope2/optigui/Filter.class", "javax/script/ScriptEngineManager", "javax/script/ScriptEngine");
+
+            var stubProc = new StubProcessScanner(new DiscoveredProcess
+            {
+                ProcessId = 41414,
+                ProcessName = "javaw",
+                IsGameProcess = true,
+                GameDirectory = tempGameDir,
+                RedactedCommandLine = $"javaw.exe net.minecraft.client.main.Main --gameDir \"{tempGameDir}\""
+            });
+
+            var engine = new StandaloneScannerEngine(
+                processScanner: stubProc,
+                installationLocator: new InstallationLocator(Path.Combine(tempGameDir, "x1"), Path.Combine(tempGameDir, "x2"), Path.Combine(tempGameDir, "x3")));
+
+            var consent = new ConsentScopeConfig
+            {
+                ConsentGiven = true,
+                ConsentTimestamp = DateTimeOffset.UtcNow,
+                InspectMinecraftMods = true,
+                InspectProcessesAndModules = true,
+                InspectProcessMemoryStrings = false,
+                PerformOnlineVerification = false,
+                InspectExecutionArtifacts = false,
+                InspectRegistryArtifacts = false,
+                InspectUsbHistory = false,
+                InspectBrowserHistory = false,
+                InspectFileDiscovery = false,
+                InspectServicesAndDrivers = false,
+                InspectAntiForensics = false,
+                InspectDnsCache = false
+            };
+
+            var report = await engine.ExecuteScanAsync(consent, scanMode: "QUICK");
+            Assert.DoesNotContain(report.Findings, f => f.RuleId == "MOD-SECURITY-PRIMITIVE");
+            Assert.DoesNotContain(report.Findings, f => f.RuleId == "MOD-BYTECODE-AUTOMATION");
+        }
+        finally
+        {
+            if (Directory.Exists(tempGameDir)) Directory.Delete(tempGameDir, true);
+        }
+    }
+
+    [Fact]
+    public void PeBinaryAnalyzer_JniHookStringsAndImports_Detected()
+    {
+        string tempDll = Path.Combine(Path.GetTempPath(), $"synthetic_jni_{Guid.NewGuid():N}.dll");
+        try
+        {
+            byte[] peBytes = new byte[4096];
+            peBytes[0] = (byte)'M'; peBytes[1] = (byte)'Z';
+            BitConverter.GetBytes(0x80).CopyTo(peBytes, 0x3C);
+            peBytes[0x80] = (byte)'P'; peBytes[0x81] = (byte)'E';
+            // COFF: 1 section, OptionalHeader size = 240
+            BitConverter.GetBytes((ushort)0x8664).CopyTo(peBytes, 0x84);
+            BitConverter.GetBytes((ushort)1).CopyTo(peBytes, 0x86);
+            BitConverter.GetBytes((ushort)240).CopyTo(peBytes, 0x94);
+            // PE32+ OptionalHeader magic
+            BitConverter.GetBytes((ushort)0x020B).CopyTo(peBytes, 0x98);
+            BitConverter.GetBytes((uint)16).CopyTo(peBytes, 0x98 + 108);
+            // Section header at 0x98 + 240 = 0x188
+            Encoding.ASCII.GetBytes(".text").CopyTo(peBytes, 0x188);
+            BitConverter.GetBytes((uint)1024).CopyTo(peBytes, 0x188 + 8);
+            BitConverter.GetBytes((uint)0x1000).CopyTo(peBytes, 0x188 + 12);
+            BitConverter.GetBytes((uint)1024).CopyTo(peBytes, 0x188 + 16);
+            BitConverter.GetBytes((uint)0x400).CopyTo(peBytes, 0x188 + 20);
+            Encoding.ASCII.GetBytes("JNI_GetCreatedJavaVMs\0RetransformClasses\0wglSwapBuffers\0MH_CreateHook\0vapelite\0").CopyTo(peBytes, 0x400);
+
+            File.WriteAllBytes(tempDll, peBytes);
+
+            var res = PeBinaryAnalyzer.AnalyzeFile(tempDll);
+            Assert.True(res.IsValidPe);
+            Assert.Contains("JNI_GetCreatedJavaVMs", res.NativeHookStrings);
+            Assert.Contains("RetransformClasses", res.NativeHookStrings);
+            Assert.Contains("wglSwapBuffers", res.NativeHookStrings);
+            Assert.Contains("MH_CreateHook", res.NativeHookStrings);
+            Assert.Contains("vapelite", res.MatchedCheatStrings, StringComparer.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (File.Exists(tempDll)) File.Delete(tempDll);
+        }
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_InjectedJniDllManualMapAndExternalProcessHandle_FlaggedProperly()
+    {
+        string tempGameDir = Path.Combine(Path.GetTempPath(), $"inj_proc_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tempGameDir, "mods"));
+
+        try
+        {
+            var stubProc = new StubProcessScanner(new DiscoveredProcess
+            {
+                ProcessId = 62626,
+                ProcessName = "javaw",
+                IsGameProcess = true,
+                GameDirectory = tempGameDir,
+                RedactedCommandLine = $"javaw.exe net.minecraft.client.main.Main --gameDir \"{tempGameDir}\"",
+                LoadedModules = new List<LoadedModuleInfo>
+                {
+                    new()
+                    {
+                        ModuleName = "ghost_agent.dll",
+                        FilePath = @"C:\Users\Player\Downloads\ghost_agent.dll",
+                        BaseAddressHex = "0x7FF900000000",
+                        Sha256 = "deadbeef",
+                        FileSizeBytes = 65536,
+                        IsSigned = false,
+                        IsTrustedSignature = false,
+                        IsStandardSystemModule = false,
+                        IsJavaRuntimeModule = false,
+                        JvmAttachOrHookImports = new List<string> { "JNI_GetCreatedJavaVMs" },
+                        NativeHookStrings = new List<string> { "MH_CreateHook" }
+                    },
+                    new()
+                    {
+                        ModuleName = "[Manual Mapped PE: 0x140000000]",
+                        FilePath = "<VirtualMemory:0x140000000>",
+                        BaseAddressHex = "0x140000000",
+                        FileSizeBytes = 131072,
+                        IsSuspiciousLocation = true,
+                        ProvenanceAssessment = "Unbacked private executable memory region (128 KB) containing PE DOS header (MZ)."
+                    }
+                },
+                ExternalHandleAccessors = new List<ExternalProcessHandleAccess>
+                {
+                    new(9999, "ext_client", @"C:\Temp\ext_client.exe", "cafe0123", false, 0x001F0FFF, true)
+                }
+            });
+
+            var engine = new StandaloneScannerEngine(
+                processScanner: stubProc,
+                installationLocator: new InstallationLocator(Path.Combine(tempGameDir, "m1"), Path.Combine(tempGameDir, "m2"), Path.Combine(tempGameDir, "m3")));
+
+            var consent = new ConsentScopeConfig
+            {
+                ConsentGiven = true,
+                ConsentTimestamp = DateTimeOffset.UtcNow,
+                InspectMinecraftMods = false,
+                InspectProcessesAndModules = true,
+                InspectProcessMemoryStrings = false,
+                InspectExecutionArtifacts = false,
+                InspectRegistryArtifacts = false,
+                InspectUsbHistory = false,
+                InspectBrowserHistory = false,
+                InspectFileDiscovery = false,
+                InspectServicesAndDrivers = false,
+                InspectAntiForensics = false,
+                InspectDnsCache = false
+            };
+
+            var report = await engine.ExecuteScanAsync(consent, scanMode: "QUICK");
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-INJECTED-JNI-DLL");
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-MANUAL-MAPPED-PE");
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-EXTERNAL-PROCESS-HANDLE");
+        }
+        finally
+        {
+            if (Directory.Exists(tempGameDir)) Directory.Delete(tempGameDir, true);
+        }
+    }
+
+    [Fact]
+    public void LatestLogInspection_NonChatCheatTraceFlagged_ChatLineIgnored()
+    {
+        string tempLog = Path.Combine(Path.GetTempPath(), $"latest_{Guid.NewGuid():N}.log");
+        try
+        {
+            var inst = new DiscoveredInstallation { InstanceId = "inst1", Name = "Fabric 1.21" };
+            var chatOnlyReport = new StandaloneReport();
+            File.WriteAllText(tempLog, "[12:00:00] [Render thread/INFO]: [CHAT] <Player1> hey download dev.zprestige.prestige vape_v4\r\n");
+            StandaloneScannerEngine.InspectLatestLogNonChatCheatTraces(tempLog, inst, chatOnlyReport);
+            Assert.DoesNotContain(chatOnlyReport.Findings, f => f.RuleId == "MOD-LOG-CHEAT-REFERENCE");
+
+            var traceReport = new StandaloneReport();
+            File.WriteAllText(tempLog, "[12:00:01] [Render thread/ERROR]: Failed to inject mixin dev.zprestige.prestige.client.PrestigeClient\r\n");
+            StandaloneScannerEngine.InspectLatestLogNonChatCheatTraces(tempLog, inst, traceReport);
+            Assert.Contains(traceReport.Findings, f => f.RuleId == "MOD-LOG-CHEAT-REFERENCE");
+        }
+        finally
+        {
+            if (File.Exists(tempLog)) File.Delete(tempLog);
+        }
+    }
+
+    private static void WriteSyntheticClassEntry(ZipArchive zip, string entryName, params string[] utf8Constants)
+    {
+        var entry = zip.CreateEntry(entryName);
+        using var stream = entry.Open();
+        using var ms = new MemoryStream();
+        using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+        ushort cpCount = (ushort)(utf8Constants.Length + 1);
+        bw.Write((byte)(cpCount >> 8));
+        bw.Write((byte)(cpCount & 0xFF));
+        foreach (var s in utf8Constants)
+        {
+            byte[] utf = Encoding.UTF8.GetBytes(s);
+            bw.Write((byte)1);
+            bw.Write((byte)(utf.Length >> 8));
+            bw.Write((byte)(utf.Length & 0xFF));
+            bw.Write(utf);
+        }
+        bw.Flush();
+        stream.Write(ms.ToArray(), 0, (int)ms.Length);
+    }
+
+    private static void CreateSyntheticModJar(string jarPath, string modId, string modName, string classEntryName, params string[] utf8Constants)
+    {
+        using var zip = ZipFile.Open(jarPath, ZipArchiveMode.Create);
+        var fj = zip.CreateEntry("fabric.mod.json");
+        using (var sw = new StreamWriter(fj.Open()))
+            sw.Write($"{{\"schemaVersion\":1,\"id\":\"{modId}\",\"name\":\"{modName}\",\"version\":\"1.0.0\"}}");
+        WriteSyntheticClassEntry(zip, classEntryName, utf8Constants);
+    }
+
     private sealed class StubProcessScanner : IProcessScanner
     {
         private readonly DiscoveredProcess _proc;
