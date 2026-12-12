@@ -1743,6 +1743,107 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         });
                     }
 
+                    // Active-session check: unbacked execution threads, OpenGL wglSwapBuffers hooks, and PEB-unlinked DLLs
+                    foreach (var th in proc.UnbackedThreads)
+                    {
+                        bool hasHit = !string.IsNullOrWhiteSpace(th.CheatStringHit);
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-UNBACKED-THREAD",
+                            DetectionName = hasHit
+                                ? $"Unbacked Native Thread Matching Cheat Indicator in {proc.ProcessName} (TID {th.ThreadId}): {th.CheatStringHit}"
+                                : $"Unbacked Executable Thread Start Address in {proc.ProcessName} (TID {th.ThreadId})",
+                            FindingTitle = hasHit
+                                ? $"Unbacked Native Thread Matching Cheat Indicator (TID {th.ThreadId})"
+                                : $"Unbacked Executable Thread Start Address (TID {th.ThreadId})",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.Injected,
+                            Classification = hasHit ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                            Severity = hasHit ? Severity.Critical : Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                            EvidenceSource = "NtQueryInformationThread:Win32StartAddress",
+                            FilePath = $"<VirtualMemory:{th.StartAddressHex}>",
+                            FileSizeBytes = th.RegionSizeBytes,
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            EvidenceClusterId = $"CLUSTER-THREAD-{th.ThreadId}",
+                            Interpretation = $"Thread TID {th.ThreadId} inside {proc.ProcessName} (PID {proc.ProcessId}) starts at '{th.StartAddressHex}' inside private executable memory ({th.RegionSizeBytes / 1024} KB) not backed by any loaded DLL{(hasHit ? $"; region probed string '{th.CheatStringHit}'" : "")}.",
+                            TechnicalExplanation = "Standard Windows threads and HotSpot JVM worker threads start inside file-backed MEM_IMAGE modules (jvm.dll, ntdll.dll, kernel32.dll). Manual-mapped native cheats spawn background threads directly inside VirtualAlloc private pages.",
+                            AlternativeLegitimateExplanations = "Rare specialized JIT/DRM native stub executing unbacked helper threads.",
+                            WhatIsProven = $"OS thread table reports TID {th.ThreadId} in PID {proc.ProcessId} starts inside unbacked MEM_PRIVATE executable page {th.StartAddressHex}.",
+                            WhatIsNotProven = "Does not identify specific in-game cheat toggles without module/symbol corroboration.",
+                            RecommendedReview = "Correlate unbacked pages, external handle accessors, and open file handles."
+                        });
+                    }
+
+                    foreach (var hook in proc.RenderHooks)
+                    {
+                        if (hook.TargetIsTrustedOverlay) continue;
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-OPENGL-RENDER-HOOK",
+                            DetectionName = $"Suspicious OpenGL Render Detour on {hook.FunctionName}: {hook.TargetModuleName ?? "Unknown"}",
+                            FindingTitle = $"OpenGL Render Hook Detected ({hook.FunctionName})",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.Injected,
+                            Classification = FindingClassification.Suspicious,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                            EvidenceSource = "ReadProcessMemory:OpenGLPrologue",
+                            FilePath = hook.TargetModulePath ?? $"<VirtualMemory:{hook.TargetAddressHex ?? "0x0"}>",
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"Live {hook.FunctionName} bytes inside {proc.ProcessName} (PID {proc.ProcessId}) contain '{hook.HookKind}' ({hook.PrologueHex[..Math.Min(24, hook.PrologueHex.Length)]}...) redirecting to unsigned/unbacked target '{hook.TargetModuleName}' ({hook.TargetAddressHex ?? "?"}).",
+                            TechnicalExplanation = "Internal C++ ESP/ImGui ghost clients hook opengl32!wglSwapBuffers to intercept frame swaps. Legitimate signed overlays (Discord/OBS/NVIDIA/RTSS) were checked and excluded.",
+                            AlternativeLegitimateExplanations = "Unsigned third-party FPS overlay or custom screen capture hook.",
+                            WhatIsProven = $"{hook.FunctionName} prologue in PID {proc.ProcessId} differs from on-disk opengl32.dll via an active detour instruction.",
+                            WhatIsNotProven = "Rendering hooks alone do not distinguish benign unsigned overlays from cheat ESP without binary inspection.",
+                            RecommendedReview = "Inspect the hook destination DLL or unbacked memory allocation."
+                        });
+                    }
+
+                    foreach (var unlinkedPath in proc.PebUnlinkedImagePaths)
+                    {
+                        var pe = File.Exists(unlinkedPath) ? PeBinaryAnalyzer.AnalyzeFile(unlinkedPath) : new PeAnalysisResult();
+                        bool hasCheat = pe.MatchedCheatStrings.Count > 0 || pe.JvmAttachImports.Count > 0 || pe.NativeHookStrings.Count > 0;
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-PEB-UNLINKED-DLL",
+                            DetectionName = $"PEB-Unlinked Hidden DLL Mapped in {proc.ProcessName}: {Path.GetFileName(unlinkedPath)}",
+                            FindingTitle = $"PEB-Unlinked Hidden DLL: {Path.GetFileName(unlinkedPath)}",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.Injected,
+                            Classification = hasCheat ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                            Severity = hasCheat ? Severity.Critical : Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                            EvidenceSource = "VirtualQueryEx+GetMappedFileNameW vs PEB",
+                            FilePath = unlinkedPath,
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"Kernel virtual memory mapping (MEM_IMAGE) inside PID {proc.ProcessId} exposes '{unlinkedPath}', yet it was missing from standard PEB module enumeration.{(hasCheat ? $" PE markers: {string.Join(", ", pe.MatchedCheatStrings.Concat(pe.JvmAttachImports).Concat(pe.NativeHookStrings))}" : "")}",
+                            TechnicalExplanation = "Stealth DLL loaders unlink modules from PEB InLoadOrderModuleList to hide from EnumProcessModules/Process Explorer while kernel section mappings remain visible via GetMappedFileNameW.",
+                            AlternativeLegitimateExplanations = "Rare timing race during immediate library unload.",
+                            WhatIsProven = $"Kernel section mapping exists in PID {proc.ProcessId} for '{unlinkedPath}' absent from standard PEB module list.",
+                            WhatIsNotProven = "Exact toggle usage in-game unless correlated with logs/strings.",
+                            RecommendedReview = "Inspect the unlinked DLL binary immediately."
+                        });
+                    }
+
                     // Active-session check for 0-byte wiped latest.log while javaw.exe is actively running
                     if (!string.IsNullOrWhiteSpace(proc.GameDirectory) &&
                         proc.StartTime.HasValue &&
@@ -1836,6 +1937,12 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     Details = hr.Description
                 });
 
+                if (hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.LimitationNote))
+                {
+                    if (!report.TechnicalLimitations.Contains(hr.LimitationNote))
+                        report.TechnicalLimitations.Add(hr.LimitationNote);
+                }
+
                 if (string.Equals(hr.Source, "HotSpotPerfData", StringComparison.OrdinalIgnoreCase))
                 {
                     report.Findings.Add(new FindingRecord
@@ -1861,6 +1968,97 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         WhatIsProven = $"HotSpot PerfData file '{hr.Path}' contains the listed indicator.",
                         WhatIsNotProven = "PerfData snapshots do not independently establish that the flagged token executed inside an active match.",
                         RecommendedReview = "Verify the PID and timestamp of the PerfData snapshot against running Minecraft processes."
+                    });
+                }
+                else if (string.Equals(hr.Source, "UsnJournal", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    bool isCheatMatch = hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase);
+                    bool isInactiveOrReset = hr.Description.Contains("INACTIVE", StringComparison.OrdinalIgnoreCase) || hr.Description.Contains("post-boot", StringComparison.OrdinalIgnoreCase);
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = isInactiveOrReset ? "ANTIFORENSIC-USN-TAMPERED" : "HIST-USN-DELETION-TRACE",
+                        DetectionName = isInactiveOrReset
+                            ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                            : isCheatMatch
+                                ? "USN Journal Records Deletion of Cheat-Named File"
+                                : "USN Journal Records Recent Mass Deletion Burst",
+                        FindingTitle = isInactiveOrReset
+                            ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                            : isCheatMatch
+                                ? "USN Journal Records Deletion of Cheat-Named File"
+                                : "USN Journal Records Recent Mass Deletion Burst",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = isCheatMatch ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                        Severity = isCheatMatch ? Severity.High : Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = "NTFS:UsnJournal",
+                        FilePath = hr.Path,
+                        ObservedTimestamp = hr.Timestamp.HasValue ? new DateTimeOffset(hr.Timestamp.Value, TimeSpan.Zero) : DateTimeOffset.UtcNow,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        AlternativeLegitimateExplanations = isInactiveOrReset
+                            ? "Custom Windows storage policy or clean re-provisioning."
+                            : "Manual cleanup of temporary caches, modpack updates, or uninstaller runs.",
+                        WhatIsProven = "Read-only NTFS USN Journal query observed the listed deletion/reset state.",
+                        WhatIsNotProven = "File deletions or journal resets alone do not prove execution of specific cheat software.",
+                        RecommendedReview = "Correlate timestamps with match time, Recycle Bin, BAM, and Prefetch."
+                    });
+                }
+                else if ((string.Equals(hr.Source, "WindowsWER", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(hr.Source, "CrashDumps", StringComparison.OrdinalIgnoreCase)) &&
+                         !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description) &&
+                         !hr.Description.Contains("Java crash dump retained", StringComparison.OrdinalIgnoreCase))
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "HIST-WER-CRASHDUMP",
+                        DetectionName = $"Windows Crash/WER Telemetry Retains Cheat Reference: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = $"Crash/WER Telemetry Retains Cheat Reference",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.StrongIndicator,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                        EvidenceSource = hr.Source,
+                        FilePath = hr.Path,
+                        ObservedTimestamp = hr.Timestamp.HasValue ? new DateTimeOffset(hr.Timestamp.Value, TimeSpan.Zero) : null,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        AlternativeLegitimateExplanations = "Historical crash prior to the inspected competitive session.",
+                        WhatIsProven = "WER or CrashDump metadata persisted on disk references the named artifact.",
+                        WhatIsNotProven = "Historical crash reports do not prove current-session execution."
+                    });
+                }
+                else if (string.Equals(hr.Source, "DefenderHistory", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "HIST-DEFENDER-DETECTION",
+                        DetectionName = "Windows Defender DetectionHistory Retains Related Record",
+                        FindingTitle = "Windows Defender DetectionHistory Retains Related Record",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = "Defender:DetectionHistory",
+                        FilePath = hr.Path,
+                        ObservedTimestamp = hr.Timestamp.HasValue ? new DateTimeOffset(hr.Timestamp.Value, TimeSpan.Zero) : null,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        AlternativeLegitimateExplanations = "False positive AV quarantine or previously removed download.",
+                        WhatIsProven = "Read-only Defender history file contains listed path or classification string.",
+                        WhatIsNotProven = "AV detection history does not establish runtime execution inside Minecraft."
                     });
                 }
 
@@ -2396,6 +2594,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             report.Verdict.KeyTakeaways.Add("No confirmed signatures or anomalous runtime modules detected within tested coverage.");
         }
 
+        // Build chronological forensic timeline across processes, findings, and execution history
+        PopulateTimelineEvents(report);
+
         // Cryptographic Seal
         report.ReportIntegrityHash = ReportIntegrityValidator.ComputeReportSeal(report);
 
@@ -2850,6 +3051,16 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 catch { }
             }
 
+            // Also inspect launcher-level logs & X-Ray resource packs inside game directory
+            if (!string.IsNullOrEmpty(inst.GameDirectory))
+            {
+                string launcherLog = Path.Combine(inst.GameDirectory, "launcher_log.txt");
+                if (File.Exists(launcherLog))
+                    InspectLatestLogNonChatCheatTraces(launcherLog, inst, report);
+
+                InspectXrayResourcePacks(inst, report);
+            }
+
             if (libBudget <= 0 || string.IsNullOrEmpty(inst.GameDirectory)) continue;
             string libDir = Path.Combine(inst.GameDirectory, "libraries");
             if (!Directory.Exists(libDir)) continue;
@@ -3002,6 +3213,97 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             }
             catch { }
         }
+    }
+
+    private static void InspectXrayResourcePacks(DiscoveredInstallation inst, StandaloneReport report)
+    {
+        try
+        {
+            string rpDir = Path.Combine(inst.GameDirectory, "resourcepacks");
+            if (!Directory.Exists(rpDir)) return;
+
+            foreach (var rp in Directory.EnumerateFiles(rpDir, "*.zip", SearchOption.TopDirectoryOnly).Take(30))
+            {
+                string nameLower = Path.GetFileName(rp).ToLowerInvariant();
+                bool suspiciousName = nameLower.Contains("xray", StringComparison.Ordinal) ||
+                                      nameLower.Contains("x-ray", StringComparison.Ordinal) ||
+                                      nameLower.Contains("fullbright", StringComparison.Ordinal) && nameLower.Contains("ore", StringComparison.Ordinal);
+
+                if (suspiciousName)
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "MOD-RESOURCEPACK-XRAY",
+                        DetectionName = $"X-Ray / Ore-Finder Resource Pack Detected: {Path.GetFileName(rp)}",
+                        FindingTitle = $"X-Ray / Ore-Finder Resource Pack: {Path.GetFileName(rp)}",
+                        Category = FindingCategory.PolicyViolation,
+                        EvidenceCategory = EvidenceCategory.Disk,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.MetadataRule,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = "FileSystem:ResourcePacks",
+                        MinecraftInstanceId = inst.InstanceId,
+                        MinecraftInstanceName = inst.Name,
+                        FilePath = rp,
+                        ObservedTimestamp = File.GetLastWriteTimeUtc(rp),
+                        Interpretation = $"Resource pack '{Path.GetFileName(rp)}' in '{rpDir}' matches X-Ray / ore-visibility keywords.",
+                        AlternativeLegitimateExplanations = "Used in singleplayer creative testing or servers allowing X-Ray packs.",
+                        WhatIsProven = $"Archive '{Path.GetFileName(rp)}' exists in instance resourcepacks/ folder.",
+                        WhatIsNotProven = "Resource pack presence on disk does not prove it was enabled during competition."
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void PopulateTimelineEvents(StandaloneReport report)
+    {
+        var events = new List<TimelineEventRecord>();
+
+        foreach (var proc in report.RunningProcesses.Where(p => p.StartTime.HasValue))
+        {
+            events.Add(new TimelineEventRecord
+            {
+                Timestamp = proc.StartTime!.Value.ToUniversalTime(),
+                Source = "ProcessStart",
+                Category = "Runtime",
+                Description = $"Started {proc.ProcessName} (PID {proc.ProcessId})",
+                Confidence = ConfidenceLevel.Certain
+            });
+        }
+
+        foreach (var f in report.Findings.Where(x => x.ObservedTimestamp.HasValue))
+        {
+            events.Add(new TimelineEventRecord
+            {
+                Timestamp = f.ObservedTimestamp!.Value.ToUniversalTime(),
+                Source = f.RuleId,
+                Category = f.Severity.ToString(),
+                Description = f.FindingTitle,
+                Confidence = f.Confidence
+            });
+        }
+
+        foreach (var h in report.ExecutionHistory.Where(x => x.LastExecutionTime.HasValue).Take(25))
+        {
+            events.Add(new TimelineEventRecord
+            {
+                Timestamp = h.LastExecutionTime!.Value.ToUniversalTime(),
+                Source = h.Source,
+                Category = "History",
+                Description = string.IsNullOrWhiteSpace(h.ApplicationName) ? h.Details : $"{h.ApplicationName}: {h.Details}",
+                Confidence = ConfidenceLevel.High
+            });
+        }
+
+        report.TimelineEvents = events
+            .OrderByDescending(e => e.Timestamp)
+            .Take(35)
+            .ToList();
     }
 
     public static void InspectLatestLogNonChatCheatTraces(

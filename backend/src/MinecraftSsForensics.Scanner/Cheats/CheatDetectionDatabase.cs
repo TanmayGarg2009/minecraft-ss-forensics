@@ -170,7 +170,7 @@ public static class CheatDetectionDatabase
             Name = "Argon / Krypton / Asteria Client",
             Category = "GhostClient",
             Aliases = new() { "ArgonClient", "AsteriaClient", "SkidKrypton" },
-            KnownFileNames = new() { "argon.jar", "argonclient.jar", "asteria.jar", "krypton.jar" },
+            KnownFileNames = new() { "argon.jar", "argonclient.jar", "asteria.jar", "kryptonclient.jar", "krypton-client.jar", "skidkrypton.jar" },
             KnownClassNames = new() { "dev.krypton", "skid.krypton", "dev.virel", "dev.gambleclient", "org.chainlibs.module.impl.modules" },
             KnownPackagePrefixes = new() { "dev.krypton", "skid.krypton", "dev.virel", "dev.gambleclient", "org.chainlibs.module.impl.modules", "xyz.greaj" },
             MemoryStrings = new() { "org.chainlibs.module.impl.modules", "dev.krypton", "skid.krypton", "ArgonClient", "AsteriaClient", "phantom-refmap.json" },

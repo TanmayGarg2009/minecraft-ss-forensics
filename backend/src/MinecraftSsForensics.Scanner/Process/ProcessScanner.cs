@@ -49,8 +49,13 @@ public class ProcessScanner : IProcessScanner
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex JnaFileNameRegex = new(
-        @"^(?:jna\d+|jnidispatch|lwjgl[a-z0-9_]*|openal(?:32|64)?|glfw[0-9]*|jemalloc|tinyfd|jinput-[a-z0-9_\-]+)\.dll$",
+        @"^(?:jna\d+|jnidispatch|lwjgl[a-z0-9_]*|openal(?:32|64)?|glfw[0-9]*|jemalloc|tinyfd|jinput-[a-z0-9_\-]+|libopus4j|librnnoise4j|libspeex4j|liblame4j|zstd-jni(?:[0-9_\-\.]+)?|lz4-java(?:[0-9_\-\.]+)?|sqlite-[a-z0-9_\-\.]+)\.dll$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly HashSet<string> KnownAudioOrCompressionNativeNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "libopus4j.dll", "librnnoise4j.dll", "libspeex4j.dll", "liblame4j.dll"
+    };
 
     private static readonly Regex JavaAgentRegex = new(
         @"-javaagent:(?:""([^""]+)""|(\S+))",
@@ -235,6 +240,8 @@ public class ProcessScanner : IProcessScanner
                         {
                             ScanOpenFileHandles(proc, item);
                             ScanExternalHandlesTargetingGameProcess(item, wmiMeta);
+                            ScanUnbackedThreads(proc, item);
+                            CheckOpenGlRenderHooks(proc, item);
                             if (inspectMemoryStrings)
                             {
                                 ScanProcessMemoryStrings(proc, item);
@@ -476,6 +483,28 @@ public class ProcessScanner : IProcessScanner
                 return (true, $"Pattern-matched Java native library ({cleanName}) with verified PE export symbol ({peResult.MatchedJavaSymbol})");
             }
 
+            // Recognize extracted audio/compression mod natives (e.g. Simple Voice Chat libopus4j/rnnoise/speex/lame, zstd-jni, lz4)
+            // ONLY if clean of JNI attach/injection/hook/cheat markers.
+            bool isVoiceOrCompressionNative =
+                KnownAudioOrCompressionNativeNames.Contains(cleanName) ||
+                cleanName.StartsWith("zstd-jni", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.StartsWith("lz4-java", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.StartsWith("sqlite-", StringComparison.OrdinalIgnoreCase);
+
+            if (isVoiceOrCompressionNative)
+            {
+                var pe = PeBinaryAnalyzer.AnalyzeFile(filePath);
+                if (pe.IsValidPe &&
+                    pe.JvmAttachImports.Count == 0 &&
+                    pe.InjectionImports.Count == 0 &&
+                    pe.NativeHookStrings.Count == 0 &&
+                    pe.MatchedCheatStrings.Count == 0)
+                {
+                    return (true, $"Recognized Java mod/runtime native library ({cleanName}) with zero JNI attach or injection markers");
+                }
+                return (false, $"Native DLL '{cleanName}' failed security check: contains JNI attach, hook, injection, or cheat indicators.");
+            }
+
             // Unsigned DLL in temp/natives exporting bare JNI_OnLoad without JNA/LWJGL JNI bindings
             // or authentic publisher metadata is a known native JVM attachment indicator
             if (peResult.HasJniOnLoad)
@@ -485,7 +514,13 @@ public class ProcessScanner : IProcessScanner
 
             if (matchesNamingPattern)
             {
-                // Has valid naming pattern but missing embedded metadata
+                var peCheck = PeBinaryAnalyzer.AnalyzeFile(filePath);
+                if (peCheck.IsValidPe &&
+                    (peCheck.MatchedCheatStrings.Count > 0 || peCheck.JvmAttachImports.Count > 0 || peCheck.InjectionImports.Count > 0))
+                {
+                    return (false, $"Pattern-matched native filename '{cleanName}' contains cheat, JVM attach, or process-injection markers.");
+                }
+                // Has valid naming pattern and clean PE check
                 return (true, $"Pattern-matched Java native library ({cleanName}); standard temp-extract directory");
             }
         }
@@ -720,6 +755,48 @@ public class ProcessScanner : IProcessScanner
         [Out] StringBuilder lpszFilePath,
         uint cchFilePath,
         uint dwFlags);
+
+    [DllImport("psapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetMappedFileNameW(
+        IntPtr hProcess,
+        IntPtr lpv,
+        [Out] StringBuilder lpFilename,
+        uint nSize);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool Thread32First(IntPtr hSnapshot, ref THREADENTRY32 lpte);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool Thread32Next(IntPtr hSnapshot, ref THREADENTRY32 lpte);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenThread(uint dwDesiredAccess, bool bInheritHandle, uint dwThreadId);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationThread(
+        IntPtr threadHandle,
+        int threadInformationClass,
+        out IntPtr threadInformation,
+        int threadInformationLength,
+        out int returnLength);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct THREADENTRY32
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ThreadID;
+        public uint th32OwnerProcessID;
+        public int tpBasePri;
+        public int tpDeltaPri;
+        public uint dwFlags;
+    }
+
+    private const uint TH32CS_SNAPTHREAD = 0x00000004;
+    private const uint THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX
@@ -1268,10 +1345,36 @@ public class ProcessScanner : IProcessScanner
             IntPtr currentAddr = IntPtr.Zero;
             uint mbiSize = (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>();
             int injectionCount = 0;
+            var loadedBases = new HashSet<ulong>(modules.Where(m => m.BaseAddressRaw > 0).Select(m => m.BaseAddressRaw));
+            var loadedPaths = new HashSet<string>(
+                modules.Where(m => !string.IsNullOrWhiteSpace(m.FilePath) && !m.FilePath.StartsWith("<", StringComparison.Ordinal))
+                       .Select(m => m.FilePath),
+                StringComparer.OrdinalIgnoreCase);
+            var seenImageBases = new HashSet<ulong>();
+            var mappedSb = new StringBuilder(512);
 
-            while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 && injectionCount < 10)
+            while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 && (injectionCount < 10 || item.PebUnlinkedImagePaths.Count < 10))
             {
-                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE)
+                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE && item.PebUnlinkedImagePaths.Count < 10)
+                {
+                    ulong allocBase = (ulong)mbi.AllocationBase;
+                    if (allocBase > 0 && seenImageBases.Add(allocBase) && !loadedBases.Contains(allocBase))
+                    {
+                        mappedSb.Clear();
+                        if (GetMappedFileNameW(hProcess, mbi.AllocationBase, mappedSb, (uint)mappedSb.Capacity) > 0)
+                        {
+                            string resolvedImg = LogsAndHistory.HistoricalEvidenceScanner.ResolveDevicePath(mappedSb.ToString().Trim());
+                            if (resolvedImg.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                                !loadedPaths.Contains(resolvedImg) &&
+                                !item.PebUnlinkedImagePaths.Contains(resolvedImg, StringComparer.OrdinalIgnoreCase))
+                            {
+                                item.PebUnlinkedImagePaths.Add(resolvedImg);
+                            }
+                        }
+                    }
+                }
+
+                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && injectionCount < 10)
                 {
                     bool isExec = (mbi.Protect == PAGE_EXECUTE_READWRITE) ||
                                   (mbi.Protect == PAGE_EXECUTE_READ) ||
@@ -1507,6 +1610,219 @@ public class ProcessScanner : IProcessScanner
             if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
             Marshal.FreeHGlobal(typeBuf);
             CloseHandle(hSelfTarget);
+        }
+    }
+
+    /// <summary>
+    /// Enumerates threads inside the game process and flags threads whose Win32 start address
+    /// originates from unbacked private executable memory (manual-mapped thread or shellcode).
+    /// </summary>
+    private static void ScanUnbackedThreads(System.Diagnostics.Process proc, DiscoveredProcess item)
+    {
+        if (!OperatingSystem.IsWindows() || !item.IsGameProcess) return;
+
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, proc.Id);
+        if (hProcess == IntPtr.Zero) return;
+
+        IntPtr hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (hSnap == IntPtr.Zero || hSnap == new IntPtr(-1))
+        {
+            CloseHandle(hProcess);
+            return;
+        }
+
+        try
+        {
+            var te = new THREADENTRY32 { dwSize = (uint)Marshal.SizeOf<THREADENTRY32>() };
+            if (!Thread32First(hSnap, ref te)) return;
+
+            uint mbiSize = (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>();
+            uint targetPid = (uint)proc.Id;
+            var seenPages = new HashSet<ulong>();
+
+            do
+            {
+                if (te.th32OwnerProcessID != targetPid) continue;
+                if (item.UnbackedThreads.Count >= 10) break;
+
+                IntPtr hThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, te.th32ThreadID);
+                if (hThread == IntPtr.Zero) continue;
+
+                try
+                {
+                    if (NtQueryInformationThread(hThread, 9 /* ThreadQuerySetWin32StartAddress */, out IntPtr startAddr, IntPtr.Size, out _) != 0 ||
+                        startAddr == IntPtr.Zero)
+                    {
+                        continue;
+                    }
+
+                    ulong addrRaw = (ulong)startAddr;
+                    bool inLoadedModule = item.LoadedModules.Any(m =>
+                        !m.FilePath.StartsWith("<", StringComparison.Ordinal) &&
+                        m.BaseAddressRaw > 0 &&
+                        m.ModuleMemorySize > 0 &&
+                        addrRaw >= m.BaseAddressRaw &&
+                        addrRaw < m.BaseAddressRaw + (ulong)m.ModuleMemorySize);
+
+                    if (inLoadedModule) continue;
+
+                    if (VirtualQueryEx(hProcess, startAddr, out var mbi, mbiSize) == 0) continue;
+                    bool isPrivateExec = mbi.State == MEM_COMMIT &&
+                                         mbi.Type == MEM_PRIVATE &&
+                                         (mbi.Protect == PAGE_EXECUTE || mbi.Protect == PAGE_EXECUTE_READ || mbi.Protect == PAGE_EXECUTE_READWRITE || mbi.Protect == PAGE_EXECUTE_WRITECOPY);
+                    if (!isPrivateExec) continue;
+
+                    ulong allocBase = (ulong)mbi.AllocationBase;
+                    if (!seenPages.Add(allocBase)) continue;
+
+                    string? cheatHit = null;
+                    int probeSize = (int)Math.Min(16384L, (long)mbi.RegionSize);
+                    if (probeSize >= 128)
+                    {
+                        byte[] probe = new byte[probeSize];
+                        if (ReadProcessMemory(hProcess, mbi.AllocationBase, probe, probeSize, out IntPtr readPtr) && (long)readPtr > 32)
+                        {
+                            string ascii = Encoding.ASCII.GetString(probe, 0, (int)(long)readPtr);
+                            cheatHit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(ascii);
+                        }
+                    }
+
+                    item.UnbackedThreads.Add(new UnbackedThreadObservation(
+                        (int)te.th32ThreadID,
+                        addrRaw,
+                        $"0x{addrRaw:X}",
+                        mbi.Protect,
+                        mbi.Type,
+                        (long)mbi.RegionSize,
+                        cheatHit));
+                }
+                finally
+                {
+                    CloseHandle(hThread);
+                }
+            }
+            while (Thread32Next(hSnap, ref te));
+        }
+        catch { }
+        finally
+        {
+            CloseHandle(hSnap);
+            CloseHandle(hProcess);
+        }
+    }
+
+    /// <summary>
+    /// Compares live opengl32.dll!wglSwapBuffers prologue bytes inside javaw.exe against on-disk bytes
+    /// to detect inline JMP/detour hooks installed by ImGui/ESP overlays or unsigned modules.
+    /// </summary>
+    private static void CheckOpenGlRenderHooks(System.Diagnostics.Process proc, DiscoveredProcess item)
+    {
+        if (!OperatingSystem.IsWindows() || !item.IsGameProcess) return;
+
+        var openGl = item.LoadedModules.FirstOrDefault(m =>
+            m.ModuleName.Equals("opengl32.dll", StringComparison.OrdinalIgnoreCase) &&
+            m.BaseAddressRaw > 0 &&
+            File.Exists(m.FilePath));
+        if (openGl == null) return;
+
+        if (!PeExportParser.TryGetExportLocation(openGl.FilePath, "wglSwapBuffers", out uint funcRva, out long fileOffset))
+            return;
+
+        byte[] diskPrologue = new byte[16];
+        try
+        {
+            using var fs = new FileStream(openGl.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Position = fileOffset;
+            if (fs.Read(diskPrologue, 0, diskPrologue.Length) < 8) return;
+        }
+        catch { return; }
+
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, proc.Id);
+        if (hProcess == IntPtr.Zero) return;
+
+        try
+        {
+            ulong remoteFuncAddr = openGl.BaseAddressRaw + funcRva;
+            byte[] livePrologue = new byte[16];
+            if (!ReadProcessMemory(hProcess, (IntPtr)remoteFuncAddr, livePrologue, livePrologue.Length, out IntPtr bytesRead) ||
+                (long)bytesRead < 8)
+            {
+                return;
+            }
+
+            if (livePrologue.AsSpan(0, 6).SequenceEqual(diskPrologue.AsSpan(0, 6)))
+                return;
+
+            string? hookKind = null;
+            ulong targetAddr = 0;
+
+            if (livePrologue[0] == 0xE9)
+            {
+                hookKind = "Inline E9 JMP Detour";
+                targetAddr = (ulong)((long)remoteFuncAddr + 5 + BitConverter.ToInt32(livePrologue, 1));
+            }
+            else if (livePrologue[0] == 0xFF && livePrologue[1] == 0x25)
+            {
+                hookKind = "Indirect FF 25 JMP Detour";
+                ulong ptrSlot = (ulong)((long)remoteFuncAddr + 6 + BitConverter.ToInt32(livePrologue, 2));
+                byte[] ptrBuf = new byte[8];
+                if (ReadProcessMemory(hProcess, (IntPtr)ptrSlot, ptrBuf, 8, out _))
+                    targetAddr = BitConverter.ToUInt64(ptrBuf, 0);
+            }
+            else if (livePrologue[0] == 0x48 && livePrologue[1] == 0xB8 && livePrologue[10] == 0xFF && livePrologue[11] == 0xE0)
+            {
+                hookKind = "64-bit MOV RAX; JMP RAX Detour";
+                targetAddr = BitConverter.ToUInt64(livePrologue, 2);
+            }
+            else if (livePrologue[0] == 0x49 && livePrologue[1] == 0xBB && livePrologue[10] == 0x41 && livePrologue[11] == 0xFF && livePrologue[12] == 0xE3)
+            {
+                hookKind = "64-bit MOV R11; JMP R11 Detour";
+                targetAddr = BitConverter.ToUInt64(livePrologue, 2);
+            }
+            else if (livePrologue[0] == 0xEB)
+            {
+                hookKind = "Short EB Hotpatch Detour";
+                sbyte rel8 = (sbyte)livePrologue[1];
+                targetAddr = (ulong)((long)remoteFuncAddr + 2 + rel8);
+            }
+            else if (livePrologue[0] == 0x48 && livePrologue[1] == 0xFF && livePrologue[2] == 0x25)
+            {
+                hookKind = "Indirect REX FF 25 JMP Detour";
+                ulong ptrSlot = (ulong)((long)remoteFuncAddr + 7 + BitConverter.ToInt32(livePrologue, 3));
+                byte[] ptrBuf = new byte[8];
+                if (ReadProcessMemory(hProcess, (IntPtr)ptrSlot, ptrBuf, 8, out _))
+                    targetAddr = BitConverter.ToUInt64(ptrBuf, 0);
+            }
+            else
+            {
+                // Ignore harmless non-detour differences cleanly to avoid false positives
+                return;
+            }
+
+            LoadedModuleInfo? targetMod = targetAddr > 0
+                ? item.LoadedModules.FirstOrDefault(m =>
+                    !m.FilePath.StartsWith("<", StringComparison.Ordinal) &&
+                    m.BaseAddressRaw > 0 &&
+                    m.ModuleMemorySize > 0 &&
+                    targetAddr >= m.BaseAddressRaw &&
+                    targetAddr < m.BaseAddressRaw + (ulong)m.ModuleMemorySize)
+                : null;
+
+            bool isTrustedOverlay = targetMod != null && (targetMod.IsTrustedSignature || targetMod.IsStandardSystemModule);
+            item.RenderHooks.Add(new RenderHookObservation(
+                "opengl32.dll!wglSwapBuffers",
+                hookKind,
+                Convert.ToHexString(livePrologue),
+                targetAddr > 0 ? $"0x{targetAddr:X}" : null,
+                targetMod?.ModuleName ?? (targetAddr > 0 ? "<Unbacked / Unknown Memory>" : null),
+                targetMod?.FilePath,
+                isTrustedOverlay,
+                targetMod?.SignerSubject));
+        }
+        catch { }
+        finally
+        {
+            CloseHandle(hProcess);
         }
     }
 

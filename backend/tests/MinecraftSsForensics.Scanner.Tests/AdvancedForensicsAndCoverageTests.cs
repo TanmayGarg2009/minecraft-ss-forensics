@@ -898,6 +898,7 @@ public class AdvancedForensicsAndCoverageTests
     public void WalksyLib_VerifiedLibrary_NotProhibitedAsWalksyCrystalOptimizer()
     {
         Assert.Null(CheatDetectionDatabase.MatchFileName("WalksyLib-2.0.5+1.21-1.21.1.jar"));
+        Assert.Null(CheatDetectionDatabase.MatchFileName("krypton-0.2.8.jar"));
         Assert.Null(CheatDetectionDatabase.MatchClassOrPackage("me/walksy/lib/WalksyLib.class"));
 
         var policyEngine = new ModPolicyEngine();
@@ -1255,6 +1256,129 @@ public class AdvancedForensicsAndCoverageTests
         using (var sw = new StreamWriter(fj.Open()))
             sw.Write($"{{\"schemaVersion\":1,\"id\":\"{modId}\",\"name\":\"{modName}\",\"version\":\"1.0.0\"}}");
         WriteSyntheticClassEntry(zip, classEntryName, utf8Constants);
+    }
+
+    [Fact]
+    public void ProcessScanner_VoiceChatNativesClean_Accepted_ButWithCheatMarker_Rejected()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"vc_native_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string cleanDll = Path.Combine(tempDir, "libopus4j.dll");
+        string poisonedDll = Path.Combine(tempDir, "librnnoise4j.dll");
+
+        try
+        {
+            byte[] BuildMinimalPe(string asciiPayload)
+            {
+                byte[] pe = new byte[4096];
+                pe[0] = (byte)'M'; pe[1] = (byte)'Z';
+                BitConverter.GetBytes(0x80).CopyTo(pe, 0x3C);
+                pe[0x80] = (byte)'P'; pe[0x81] = (byte)'E';
+                BitConverter.GetBytes((ushort)0x8664).CopyTo(pe, 0x84);
+                BitConverter.GetBytes((ushort)1).CopyTo(pe, 0x86);
+                BitConverter.GetBytes((ushort)240).CopyTo(pe, 0x94);
+                BitConverter.GetBytes((ushort)0x020B).CopyTo(pe, 0x98);
+                BitConverter.GetBytes((uint)16).CopyTo(pe, 0x98 + 108);
+                Encoding.ASCII.GetBytes(".text").CopyTo(pe, 0x188);
+                BitConverter.GetBytes((uint)1024).CopyTo(pe, 0x188 + 8);
+                BitConverter.GetBytes((uint)0x1000).CopyTo(pe, 0x188 + 12);
+                BitConverter.GetBytes((uint)1024).CopyTo(pe, 0x188 + 16);
+                BitConverter.GetBytes((uint)0x400).CopyTo(pe, 0x188 + 20);
+                Encoding.ASCII.GetBytes(asciiPayload).CopyTo(pe, 0x400);
+                return pe;
+            }
+
+            File.WriteAllBytes(cleanDll, BuildMinimalPe("opus_encode_native\0"));
+            File.WriteAllBytes(poisonedDll, BuildMinimalPe("JNI_GetCreatedJavaVMs\0vapelite\0"));
+
+            var (cleanOk, _) = ProcessScanner.CheckJavaNativeProvenance(cleanDll, "libopus4j.dll");
+            var (poisonOk, _) = ProcessScanner.CheckJavaNativeProvenance(poisonedDll, "librnnoise4j.dll");
+
+            Assert.True(cleanOk);
+            Assert.False(poisonOk);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void PeExportParser_TryGetExportLocation_ResolvesWglSwapBuffersOnWindows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string openglPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "opengl32.dll");
+        if (!File.Exists(openglPath)) return;
+
+        bool found = PeExportParser.TryGetExportLocation(openglPath, "wglSwapBuffers", out uint rva, out long fileOffset);
+        Assert.True(found);
+        Assert.True(rva > 0);
+        Assert.True(fileOffset > 0);
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_UnbackedThreadRenderHookAndPebUnlinkedDll_FlaggedAndTimelinePopulated()
+    {
+        string tempGameDir = Path.Combine(Path.GetTempPath(), $"adv_inj_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tempGameDir, "mods"));
+
+        try
+        {
+            var stubProc = new StubProcessScanner(new DiscoveredProcess
+            {
+                ProcessId = 73737,
+                ProcessName = "javaw",
+                IsGameProcess = true,
+                StartTime = DateTime.UtcNow.AddMinutes(-10),
+                GameDirectory = tempGameDir,
+                RedactedCommandLine = $"javaw.exe net.minecraft.client.main.Main --gameDir \"{tempGameDir}\"",
+                UnbackedThreads = new List<UnbackedThreadObservation>
+                {
+                    new(9001, 0x150001000, "0x150001000", 0x40, 0x20000, 65536, "vape_v4")
+                },
+                RenderHooks = new List<RenderHookObservation>
+                {
+                    new("opengl32.dll!wglSwapBuffers", "Inline E9 JMP Detour", "E911223344", "0x7FF912340000", "DiscordHook64.dll", @"C:\Discord\DiscordHook64.dll", true, "Discord Inc."),
+                    new("opengl32.dll!wglSwapBuffers", "Inline E9 JMP Detour", "E955667788", "0x150005000", "<Unbacked / Unknown Memory>", null, false, null)
+                },
+                PebUnlinkedImagePaths = new List<string>
+                {
+                    @"C:\Users\Player\AppData\Local\Temp\hidden_ghost.dll"
+                }
+            });
+
+            var engine = new StandaloneScannerEngine(
+                processScanner: stubProc,
+                installationLocator: new InstallationLocator(Path.Combine(tempGameDir, "a"), Path.Combine(tempGameDir, "b"), Path.Combine(tempGameDir, "c")));
+
+            var consent = new ConsentScopeConfig
+            {
+                ConsentGiven = true,
+                ConsentTimestamp = DateTimeOffset.UtcNow,
+                InspectMinecraftMods = false,
+                InspectProcessesAndModules = true,
+                InspectProcessMemoryStrings = false,
+                InspectExecutionArtifacts = false,
+                InspectRegistryArtifacts = false,
+                InspectUsbHistory = false,
+                InspectBrowserHistory = false,
+                InspectFileDiscovery = false,
+                InspectServicesAndDrivers = false,
+                InspectAntiForensics = false,
+                InspectDnsCache = false
+            };
+
+            var report = await engine.ExecuteScanAsync(consent, scanMode: "QUICK");
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-UNBACKED-THREAD" && f.Severity == Severity.Critical);
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-OPENGL-RENDER-HOOK" && !f.DetectionName.Contains("DiscordHook64.dll"));
+            Assert.Single(report.Findings, f => f.RuleId == "PROC-OPENGL-RENDER-HOOK");
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-PEB-UNLINKED-DLL");
+            Assert.NotEmpty(report.TimelineEvents);
+        }
+        finally
+        {
+            if (Directory.Exists(tempGameDir)) Directory.Delete(tempGameDir, true);
+        }
     }
 
     private sealed class StubProcessScanner : IProcessScanner

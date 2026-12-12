@@ -40,6 +40,9 @@ public class DiscoveredProcess
     public List<string> ChatFilteredMemoryHits { get; set; } = new();
     public string? MemoryStringScanNote { get; set; }
     public List<ExternalProcessHandleAccess> ExternalHandleAccessors { get; set; } = new();
+    public List<UnbackedThreadObservation> UnbackedThreads { get; set; } = new();
+    public List<RenderHookObservation> RenderHooks { get; set; } = new();
+    public List<string> PebUnlinkedImagePaths { get; set; } = new();
     public List<LoadedModuleInfo> LoadedModules { get; set; } = new();
     public bool HasAccessDenied { get; set; }
     public string? AccessLimitationNote { get; set; }
@@ -56,6 +59,25 @@ public record ExternalProcessHandleAccess(
     bool SourceIsTrusted,
     uint GrantedAccessMask,
     bool HasVmWriteOrThreadRights);
+
+public record UnbackedThreadObservation(
+    int ThreadId,
+    ulong StartAddressRaw,
+    string StartAddressHex,
+    uint AllocationProtect,
+    uint MemoryType,
+    long RegionSizeBytes,
+    string? CheatStringHit);
+
+public record RenderHookObservation(
+    string FunctionName,
+    string HookKind,
+    string PrologueHex,
+    string? TargetAddressHex,
+    string? TargetModuleName,
+    string? TargetModulePath,
+    bool TargetIsTrustedOverlay,
+    string? TargetSignerSubject);
 
 public class LoadedModuleInfo
 {

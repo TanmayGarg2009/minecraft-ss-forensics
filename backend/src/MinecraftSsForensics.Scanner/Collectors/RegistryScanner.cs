@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using System.Text;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
@@ -28,6 +30,9 @@ public class RegistryScanner
             ScanPcaSvc(records, findings);
             ScanMuiCacheAndAppCompatLayers(records, findings);
             ScanWordWheelAndRunMru(records, findings);
+            ScanFeatureUsageAndDialogMru(records, findings);
+            ScanShimCache(records, findings);
+            ScanJumpLists(records, findings);
             ScanRecentShortcuts(records, findings);
             ScanRunKeys(records);
             ScanRecentDocs(records);
@@ -396,6 +401,302 @@ public class RegistryScanner
             }
         }
         catch { }
+    }
+
+    private void ScanFeatureUsageAndDialogMru(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            using var appSwitched = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\FeatureUsage\AppSwitched");
+            if (appSwitched != null)
+            {
+                foreach (string valName in appSwitched.GetValueNames())
+                {
+                    var sig = CheatDetectionDatabase.MatchFileName(valName);
+                    string? memInd = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(valName);
+                    if (sig != null || memInd != null)
+                    {
+                        string label = sig?.Name ?? memInd!;
+                        int switchCount = appSwitched.GetValue(valName) is int c ? c : 0;
+                        records.Add(new RegistryEvidenceItem
+                        {
+                            KeyPath = @"HKCU\...\FeatureUsage\AppSwitched",
+                            ValueName = valName,
+                            ValueData = $"Foreground switches: {switchCount}",
+                            Significance = $"Windows taskbar switch counter matched '{label}'"
+                        });
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "REG-FEATUREUSAGE-CHEAT",
+                            DetectionName = $"Windows Foreground App Switch Trace: {label}",
+                            FindingTitle = $"Windows Foreground App Switch Trace: {label}",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                            EvidenceSource = "Registry (FeatureUsage\\AppSwitched)",
+                            FilePath = valName,
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows FeatureUsage\\AppSwitched retains foreground usage count ({switchCount}) for '{valName}' matching '{label}'.",
+                            AlternativeLegitimateExplanations = "Historical execution prior to self-destruct deletion.",
+                            WhatIsProven = $"Windows recorded {switchCount} foreground switches to this executable path.",
+                            WhatIsNotProven = "Does not independently prove match-time execution without timestamp correlation."
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var mruRoot = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32\OpenSavePidlMRU");
+            if (mruRoot != null)
+            {
+                foreach (string extSub in mruRoot.GetSubKeyNames())
+                {
+                    if (!extSub.Equals("*", StringComparison.OrdinalIgnoreCase) &&
+                        !extSub.Equals("jar", StringComparison.OrdinalIgnoreCase) &&
+                        !extSub.Equals("exe", StringComparison.OrdinalIgnoreCase) &&
+                        !extSub.Equals("dll", StringComparison.OrdinalIgnoreCase) &&
+                        !extSub.Equals("zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    using var sub = mruRoot.OpenSubKey(extSub);
+                    if (sub == null) continue;
+                    foreach (string valName in sub.GetValueNames())
+                    {
+                        if (valName == "MRUListEx") continue;
+                        if (sub.GetValue(valName) is byte[] pidlBytes && pidlBytes.Length >= 8)
+                        {
+                            string extracted = ExtractPrintableStringsFromBlob(pidlBytes);
+                            var sig = CheatDetectionDatabase.MatchFileName(extracted);
+                            if (sig != null)
+                            {
+                                records.Add(new RegistryEvidenceItem
+                                {
+                                    KeyPath = $@"HKCU\...\OpenSavePidlMRU\{extSub}",
+                                    ValueName = valName,
+                                    ValueData = extracted[..Math.Min(180, extracted.Length)],
+                                    Significance = $"File dialog history matched '{sig.Name}'"
+                                });
+                                findings.Add(new FindingRecord
+                                {
+                                    RuleId = "REG-DIALOG-MRU-CHEAT",
+                                    DetectionName = $"File Open/Save Dialog Trace: {sig.Name}",
+                                    FindingTitle = $"File Open/Save Dialog Trace: {sig.Name}",
+                                    Category = FindingCategory.RegistryArtifact,
+                                    EvidenceCategory = EvidenceCategory.Historical,
+                                    Classification = FindingClassification.StrongIndicator,
+                                    Severity = Severity.Medium,
+                                    EvidenceStrength = EvidenceStrength.Moderate,
+                                    Confidence = ConfidenceLevel.High,
+                                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                    SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                    EvidenceSource = $"Registry (OpenSavePidlMRU\\{extSub})",
+                                    IsInScanWindow = false,
+                                    Interpretation = $"Windows file dialog history (OpenSavePidlMRU\\{extSub}) retains reference matching '{sig.Name}'.",
+                                    AlternativeLegitimateExplanations = "File was selected in a browser download or save dialog in the past.",
+                                    WhatIsProven = "Common File Open/Save dialog stored a shell PIDL referencing a matching filename.",
+                                    WhatIsNotProven = "Does not establish execution inside Minecraft."
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void ScanShimCache(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache");
+            if (key?.GetValue("AppCompatCache") is not byte[] cacheBytes || cacheBytes.Length < 64)
+                return;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string pathEntry in ExtractUnicodePaths(cacheBytes))
+            {
+                if (findings.Count >= 40) break;
+                var sig = CheatDetectionDatabase.MatchFileName(pathEntry);
+                string? memInd = sig == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(pathEntry) : null;
+                if (sig == null && memInd == null) continue;
+
+                string cleanPath = pathEntry.StartsWith(@"\??\", StringComparison.Ordinal) ? pathEntry[4..] : pathEntry;
+                if (!seen.Add(cleanPath)) continue;
+
+                string label = sig?.Name ?? memInd!;
+                records.Add(new RegistryEvidenceItem
+                {
+                    KeyPath = @"HKLM\...\AppCompatCache",
+                    ValueName = Path.GetFileName(cleanPath),
+                    ValueData = cleanPath,
+                    Significance = $"ShimCache retains historical path matching '{label}'"
+                });
+
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "REG-SHIMCACHE-CHEAT",
+                    DetectionName = $"Windows ShimCache (AppCompatCache) Trace: {label}",
+                    FindingTitle = $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.StrongIndicator,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                    EvidenceSource = "Registry (AppCompatCache/ShimCache)",
+                    FilePath = cleanPath,
+                    IsInScanWindow = false,
+                    Interpretation = $"Windows kernel AppCompatCache (ShimCache) contains '{cleanPath}' matching '{label}'. ShimCache survives Recycle Bin wiping and Prefetch deletion.",
+                    AlternativeLegitimateExplanations = "File was browsed/executed earlier; ShimCache persists until OS cache eviction or reboot.",
+                    WhatIsProven = $"Path '{cleanPath}' is recorded in HKLM AppCompatCache.",
+                    WhatIsNotProven = "ShimCache alone proves file presence/compatibility evaluation, not exact match-time execution.",
+                    RecommendedReview = "Correlate with BAM, Prefetch, and Recent shortcuts."
+                });
+            }
+        }
+        catch { }
+    }
+
+    private void ScanJumpLists(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            string autoDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Recent\AutomaticDestinations");
+            if (!Directory.Exists(autoDir)) return;
+
+            var jumpFiles = new DirectoryInfo(autoDir)
+                .GetFiles("*.automaticDestinations-ms", SearchOption.TopDirectoryOnly)
+                .Where(f => f.Length > 0 && f.Length <= 2 * 1024 * 1024)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .Take(40);
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var jf in jumpFiles)
+            {
+                try
+                {
+                    byte[] raw = File.ReadAllBytes(jf.FullName);
+                    foreach (string pathStr in ExtractUnicodePaths(raw))
+                    {
+                        var sig = CheatDetectionDatabase.MatchFileName(pathStr);
+                        if (sig == null || !seen.Add(pathStr)) continue;
+
+                        records.Add(new RegistryEvidenceItem
+                        {
+                            KeyPath = jf.Name,
+                            ValueName = Path.GetFileName(pathStr),
+                            ValueData = $"{pathStr} (Modified {jf.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC)",
+                            Significance = $"Windows Jump List references '{sig.Name}'"
+                        });
+
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "FILE-JUMPLIST-CHEAT",
+                            DetectionName = $"Windows Jump List Retains Deleted/Opened Path: {Path.GetFileName(pathStr)}",
+                            FindingTitle = $"Windows Jump List Retains Path: {Path.GetFileName(pathStr)}",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                            EvidenceSource = "WindowsJumpLists (AutomaticDestinations)",
+                            FilePath = pathStr,
+                            ObservedTimestamp = jf.LastWriteTimeUtc,
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows Jump List '{jf.Name}' (updated {jf.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC) preserves target path '{pathStr}' matching '{sig.Name}'.",
+                            AlternativeLegitimateExplanations = "Historical archive opened in Windows Explorer or WinRAR/7-Zip.",
+                            WhatIsProven = $"Path '{pathStr}' is stored inside AutomaticDestinations Jump List '{jf.Name}'.",
+                            WhatIsNotProven = "Jump List entries prove shell interaction history, not active cheat injection."
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    private static IEnumerable<string> ExtractUnicodePaths(byte[] bytes)
+    {
+        var sb = new StringBuilder(128);
+        for (int i = 0; i + 1 < bytes.Length; i += 2)
+        {
+            char c = (char)(bytes[i] | (bytes[i + 1] << 8));
+            if (c >= 0x20 && c <= 0x7E)
+            {
+                sb.Append(c);
+                if (sb.Length > 520) sb.Clear();
+            }
+            else
+            {
+                if (sb.Length >= 8)
+                {
+                    string s = sb.ToString();
+                    if ((s.Contains(@":\", StringComparison.Ordinal) || s.StartsWith(@"\??\", StringComparison.Ordinal)) &&
+                        (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                         s.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                         s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                         s.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+                         s.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (!s.StartsWith(@"\??\", StringComparison.Ordinal))
+                        {
+                            int colonSlash = s.IndexOf(@":\", StringComparison.Ordinal);
+                            if (colonSlash > 1 && char.IsAsciiLetter(s[colonSlash - 1]))
+                            {
+                                s = s[(colonSlash - 1)..];
+                            }
+                            else if (colonSlash != 1 || !char.IsAsciiLetter(s[0]))
+                            {
+                                sb.Clear();
+                                continue;
+                            }
+                        }
+                        yield return s;
+                    }
+                }
+                sb.Clear();
+            }
+        }
+    }
+
+    private static string ExtractPrintableStringsFromBlob(byte[] bytes)
+    {
+        var sb = new StringBuilder(128);
+        var current = new StringBuilder(64);
+        foreach (byte b in bytes)
+        {
+            if (b >= 0x20 && b <= 0x7E)
+            {
+                current.Append((char)b);
+            }
+            else
+            {
+                if (current.Length >= 4)
+                {
+                    sb.Append(current).Append(' ');
+                }
+                current.Clear();
+            }
+        }
+        if (current.Length >= 4) sb.Append(current);
+        return sb.ToString();
     }
 
     private void ScanRecentShortcuts(List<RegistryEvidenceItem> records, List<FindingRecord> findings)

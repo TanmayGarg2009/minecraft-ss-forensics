@@ -40,6 +40,7 @@ public class PeExportParseResult
     public bool HasForwarders { get; set; }
     public List<string> Forwarders { get; set; } = new();
     public string MatchedJavaSymbol { get; set; } = string.Empty;
+    public Dictionary<string, uint> ExportRvas { get; set; } = new(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -65,6 +66,66 @@ public static class PeExportParser
         var result = ParseExports(filePath, maxExportsToRead: 100);
         matchedSymbol = result.MatchedJavaSymbol;
         return result.HasRecognizedJavaExports;
+    }
+
+    /// <summary>
+    /// Resolves the RVA and on-disk file offset of a named non-forwarded PE export (e.g. wglSwapBuffers).
+    /// </summary>
+    public static bool TryGetExportLocation(
+        string filePath,
+        string exportName,
+        out uint functionRva,
+        out long functionFileOffset)
+    {
+        functionRva = 0;
+        functionFileOffset = 0;
+        if (string.IsNullOrWhiteSpace(exportName)) return false;
+
+        var parsed = ParseExports(filePath, maxExportsToRead: MaxExportsToRead);
+        if (parsed.Status != PeExportParseStatus.Success ||
+            !parsed.ExportRvas.TryGetValue(exportName, out uint rva) ||
+            rva == 0)
+        {
+            return false;
+        }
+
+        // Map export RVA to on-disk file offset via section headers using minimal read
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var br = new BinaryReader(fs, Encoding.ASCII);
+            if (fs.Length < 0x40 || br.ReadUInt16() != DosSignature) return false;
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            int eLfanew = br.ReadInt32();
+            if (eLfanew < 0x40 || eLfanew + 24 > fs.Length) return false;
+            fs.Seek(eLfanew + 6, SeekOrigin.Begin);
+            ushort numSections = br.ReadUInt16();
+            fs.Seek(eLfanew + 20, SeekOrigin.Begin);
+            ushort optSize = br.ReadUInt16();
+            int secStart = eLfanew + 24 + optSize;
+            if (secStart + numSections * 40 > fs.Length) return false;
+
+            var sections = new List<(uint VirtualAddress, uint VirtualSize, uint RawOffset, uint RawSize)>(numSections);
+            for (int i = 0; i < numSections; i++)
+            {
+                fs.Seek(secStart + i * 40 + 8, SeekOrigin.Begin);
+                uint vs = br.ReadUInt32();
+                uint va = br.ReadUInt32();
+                uint rs = br.ReadUInt32();
+                uint ro = br.ReadUInt32();
+                sections.Add((va, vs, ro, rs));
+            }
+
+            long mapped = RvaToFileOffset(rva, sections, fs.Length, out bool zeroFill);
+            if (zeroFill || mapped < 0) return false;
+            functionRva = rva;
+            functionFileOffset = mapped;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -329,6 +390,11 @@ public static class PeExportParser
                                 {
                                     fs.Seek(funcPos, SeekOrigin.Begin);
                                     uint funcRva = reader.ReadUInt32();
+
+                                    if (funcRva != 0 && !(funcRva >= exportRva && funcRva < checked(exportRva + exportSize)))
+                                    {
+                                        result.ExportRvas[nameStr] = funcRva;
+                                    }
 
                                     // Detect Forwarder RVA (falls within export directory bounds)
                                     if (funcRva >= exportRva && funcRva < checked(exportRva + exportSize))

@@ -134,6 +134,16 @@ public static class ConsoleReportRenderer
                 output.WriteLine($"  - {o.CollectorName}: {o.Status} — {SanitizeForConsole(o.Reason)}");
             }
         }
+
+        if (report.TimelineEvents.Count > 0)
+        {
+            output.WriteLine();
+            WriteLineColored(output, "[*] RECENT FORENSIC TIMELINE (LATEST 12 UTC EVENTS)", ConsoleColor.Cyan, color);
+            foreach (var ev in report.TimelineEvents.Take(12))
+            {
+                output.WriteLine($"  - {ev.Timestamp:yyyy-MM-dd HH:mm:ss} UTC | {ev.Source,-24} | {SanitizeForConsole(ev.Description)}");
+            }
+        }
     }
 
     public static void RenderCategoryDetails(TextWriter output, StandaloneReport report, string mode)
