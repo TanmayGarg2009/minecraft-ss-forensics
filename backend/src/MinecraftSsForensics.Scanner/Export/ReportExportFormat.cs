@@ -16,6 +16,11 @@ public enum ReportExportFormat
     Markdown,
 
     /// <summary>
+    /// Plain-text structured report optimized for terminal viewers and ticket attachments.
+    /// </summary>
+    Text,
+
+    /// <summary>
     /// Self-contained interactive HTML document for offline staff triage.
     /// </summary>
     Html,

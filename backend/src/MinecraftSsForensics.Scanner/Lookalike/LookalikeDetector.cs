@@ -37,8 +37,8 @@ public class LookalikeDetector
     {
         var findings = new List<LookalikeFinding>();
 
-        // 1. Check duplicate Mod IDs across different files
-        var modsById = new Dictionary<string, List<(DiscoveredMod Mod, ModVerificationResult Verification)>>(StringComparer.OrdinalIgnoreCase);
+        // 1. Check duplicate Mod IDs within the SAME mods folder (different instances sharing identical mods is normal)
+        var modsByIdPerFolder = new Dictionary<(string Folder, string ModId), List<(DiscoveredMod Mod, ModVerificationResult Verification)>>();
 
         foreach (var item in modsWithVerification)
         {
@@ -48,10 +48,12 @@ public class LookalikeDetector
             string? modId = mod.Metadata.ModId;
             if (!string.IsNullOrEmpty(modId))
             {
-                if (!modsById.TryGetValue(modId, out var list))
+                string folderKey = (Path.GetDirectoryName(mod.FilePath) ?? mod.InstallationDirectory ?? string.Empty).ToLowerInvariant();
+                var key = (folderKey, modId.ToLowerInvariant());
+                if (!modsByIdPerFolder.TryGetValue(key, out var list))
                 {
                     list = new List<(DiscoveredMod, ModVerificationResult)>();
-                    modsById[modId] = list;
+                    modsByIdPerFolder[key] = list;
                 }
                 list.Add(item);
             }
@@ -139,9 +141,10 @@ public class LookalikeDetector
             }
         }
 
-        // Check duplicate mod IDs
-        foreach (var (modId, list) in modsById)
+        // Check duplicate mod IDs within the same profile directory
+        foreach (var (key, list) in modsByIdPerFolder)
         {
+            string modId = list[0].Mod.Metadata.ModId ?? key.ModId;
             if (list.Count > 1)
             {
                 var names = list.Select(x => x.Mod.FileName).ToList();
@@ -151,7 +154,7 @@ public class LookalikeDetector
                 {
                     RuleId = "MOD-DUPLICATE-ID",
                     Title = $"Duplicate Mod ID Conflict: '{modId}' across multiple JARs",
-                    Severity = "Medium",
+                    Severity = "Low",
                     Confidence = "High",
                     Explanation = $"Multiple files share the same declared mod ID '{modId}': {string.Join(", ", names)}. This can cause loader crashes or intentional class shadowing.",
                     ObservedValue = $"Files: {string.Join(", ", names)}",

@@ -28,22 +28,12 @@ jobs:
       - name: Restore Dependencies
         run: dotnet restore backend/MinecraftSsForensics.sln
 
-      - name: Run Forensic Test Suite (79 Automated Verification Tests)
+      - name: Run Forensic Test Suite
         run: dotnet test backend/MinecraftSsForensics.sln --configuration Release --verbosity normal
 
-      - name: Publish Scanner Standalone Executable
+      - name: Publish CMD Scanner Standalone Executable
         run: >
           dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj
-          --configuration Release
-          --runtime win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          --output dist
-
-      - name: Publish Viewer Standalone Executable
-        run: >
-          dotnet publish backend/src/MinecraftSsForensics.Viewer.App/MinecraftSsForensics.Viewer.App.csproj
           --configuration Release
           --runtime win-x64
           --self-contained true
@@ -59,14 +49,9 @@ jobs:
           }
           $hashScanner = (Get-FileHash dist/MinecraftSsForensics.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hashScanner  MinecraftSsForensics.exe" | Out-File -FilePath dist/MinecraftSsForensics.exe.sha256 -Encoding utf8
-
-          $hashViewer = (Get-FileHash dist/MinecraftSsForensics.Viewer.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hashViewer  MinecraftSsForensics.Viewer.exe" | Out-File -FilePath dist/MinecraftSsForensics.Viewer.exe.sha256 -Encoding utf8
-
-          "$hashScanner  MinecraftSsForensics.exe`n$hashViewer  MinecraftSsForensics.Viewer.exe" | Out-File -FilePath dist/checksums.sha256 -Encoding utf8
+          "$hashScanner  MinecraftSsForensics.exe" | Out-File -FilePath dist/checksums.sha256 -Encoding utf8
 
           Write-Host "Published Scanner SHA-256: $hashScanner"
-          Write-Host "Published Viewer SHA-256:  $hashViewer"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -75,8 +60,6 @@ jobs:
           files: |
             dist/MinecraftSsForensics.exe
             dist/MinecraftSsForensics.exe.sha256
-            dist/MinecraftSsForensics.Viewer.exe
-            dist/MinecraftSsForensics.Viewer.exe.sha256
             dist/checksums.sha256
             launch.ps1
           generate_release_notes: true

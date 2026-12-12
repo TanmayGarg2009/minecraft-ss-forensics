@@ -346,17 +346,29 @@ public class HistoricalEvidenceScanner
                     lines.Add(l);
                 }
 
-                foreach (var line in lines.TakeLast(100))
+                foreach (var line in lines.TakeLast(150))
                 {
                     string lower = line.ToLowerInvariant();
-                    if (lower.Contains("fsutil") || lower.Contains("deletejournal") || lower.Contains("wevtutil") || lower.Contains("vape") || lower.Contains("slinky") || lower.Contains("doomsday"))
+                    if (lower.Contains("fsutil") || lower.Contains("deletejournal") || lower.Contains("wevtutil") ||
+                        lower.Contains("vape") || lower.Contains("slinky") || lower.Contains("doomsday") ||
+                        lower.Contains("shadowclicker") || lower.Contains("set-mppreference") ||
+                        lower.Contains("add-mppreference") || lower.Contains("exclusionpath") ||
+                        lower.Contains("stop-service sysmain") || lower.Contains("clear-eventlog") ||
+                        lower.Contains("attrib +h") || lower.Contains("attrib +s") ||
+                        lower.Contains("mshta") || lower.Contains("downloadstring") ||
+                        lower.Contains("invoke-expression") || lower.Contains("iex ") || lower.Contains("irm ") ||
+                        lower.Contains("-encodedcommand") || lower.Contains(" -enc "))
                     {
+                        bool isAntiForensic = lower.Contains("delete") || lower.Contains("wevtutil") ||
+                            lower.Contains("clear-eventlog") || lower.Contains("attrib +h") || lower.Contains("sysmain") ||
+                            lower.Contains("exclusionpath");
+
                         records.Add(new HistoricalArtifactRecord
                         {
                             Source = "PowerShellHistory",
                             Path = psHistoryPath,
-                            Description = $"PowerShell history entry: {line.Trim()}",
-                            IsDeletedIndicator = lower.Contains("delete") || lower.Contains("cl")
+                            Description = $"PowerShell history entry: {Process.CommandLineRedactor.Redact(line.Trim())}",
+                            IsDeletedIndicator = isAntiForensic
                         });
                     }
                 }

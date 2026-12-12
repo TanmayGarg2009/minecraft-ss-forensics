@@ -42,6 +42,8 @@ public class ModVerificationResult
     public List<string> SupportedGameVersions { get; set; } = new();
     public List<string> SupportedLoaders { get; set; } = new();
     public string? ProjectUrl { get; set; }
+    public string? ProjectSlug { get; set; }
+    public long? DownloadCount { get; set; }
     public string Explanation { get; set; } = string.Empty;
     public string Limitations { get; set; } = string.Empty;
     public bool IsCached { get; set; }

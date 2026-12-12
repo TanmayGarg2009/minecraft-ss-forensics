@@ -14,6 +14,12 @@ using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.Process;
 
+public record JavaEnvironmentFinding(
+    string VariableName,
+    string Scope,
+    string RedactedValue,
+    bool ContainsAgentOrOverride);
+
 public interface IProcessScanner
 {
     List<DiscoveredProcess> ScanProcesses(bool inspectModules = true);
@@ -25,9 +31,22 @@ public class ProcessScanner : IProcessScanner
 
     private static readonly HashSet<string> TargetProcessNames = new(StringComparer.OrdinalIgnoreCase)
     {
-        "javaw", "java", "minecraftlauncher", "prismlauncher", "modrinthapp", "curseforge",
-        "lunar client", "badlion client", "feather"
+        "javaw", "java", "minecraft", "minecraftlauncher", "prismlauncher", "modrinthapp", "curseforge",
+        "lunar client", "badlion client", "feather", "sklauncher", "tlauncher", "atlauncher",
+        "gdlauncher", "multimc", "labymod"
     };
+
+    private static readonly Regex GameDirRegex = new(
+        @"--gameDir\s+(?:""([^""]+)""|(\S+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ClientJarRegex = new(
+        @"-Dminecraft\.client\.jar=(?:""([^""]+)""|(\S+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex LibraryPathRegex = new(
+        @"-Djava\.library\.path=(?:""([^""]+)""|(\S+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex JnaFileNameRegex = new(
         @"^(?:jna\d+|jnidispatch|lwjgl[a-z0-9_]*|openal(?:32|64)?|glfw[0-9]*|jemalloc|tinyfd|jinput-[a-z0-9_\-]+)\.dll$",
@@ -37,14 +56,72 @@ public class ProcessScanner : IProcessScanner
         @"-javaagent:(?:""([^""]+)""|(\S+))",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly Regex NativeAgentRegex = new(
+        @"(?:-agentpath:(?:""([^""]+)""|(\S+))|-agentlib:([^\s=]+)(?:=([^\s""]+))?|-Xrunjdwp:(\S+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex BootClasspathRegex = new(
+        @"(?:-Xbootclasspath(?:/[ap])?:(?:""([^""]+)""|(\S+))|--patch-module\s+(?:""([^""]+)""|(\S+)))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AdditionalModsRegex = new(
+        @"-D(fabric\.addMods|loader\.addMods|fabric\.gameJarPath|loader\.gameJarPath)=(?:""([^""]+)""|(\S+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ArgFileRegex = new(
+        @"(?:^|\s)@(?:""([^""]+)""|([^\s@""]+))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public ProcessScanner(IFileHasher? hasher = null)
     {
         _hasher = hasher ?? new StreamingFileHasher();
     }
 
+    public static List<JavaEnvironmentFinding> ScanJavaEnvironmentVariables()
+    {
+        var results = new List<JavaEnvironmentFinding>();
+        string[] varNames = { "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTIONS" };
+        EnvironmentVariableTarget[] scopes = { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine };
+
+        foreach (var scope in scopes)
+        {
+            foreach (var name in varNames)
+            {
+                try
+                {
+                    string? raw = Environment.GetEnvironmentVariable(name, scope);
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+
+                    string redacted = CommandLineRedactor.Redact(raw);
+                    bool hasAgentOrOverride =
+                        raw.Contains("-javaagent", StringComparison.OrdinalIgnoreCase) ||
+                        raw.Contains("-agentpath", StringComparison.OrdinalIgnoreCase) ||
+                        raw.Contains("-agentlib", StringComparison.OrdinalIgnoreCase) ||
+                        raw.Contains("-Xbootclasspath", StringComparison.OrdinalIgnoreCase) ||
+                        raw.Contains("addMods", StringComparison.OrdinalIgnoreCase) ||
+                        raw.Contains("allowAttachSelf", StringComparison.OrdinalIgnoreCase);
+
+                    results.Add(new JavaEnvironmentFinding(name, scope.ToString(), redacted, hasAgentOrOverride));
+                }
+                catch
+                {
+                    // Scope unavailable
+                }
+            }
+        }
+
+        return results;
+    }
+
     public List<DiscoveredProcess> ScanProcesses(bool inspectModules = true)
+        => ScanProcesses(inspectModules, inspectMemoryStrings: false);
+
+    public List<DiscoveredProcess> ScanProcesses(bool inspectModules, bool inspectMemoryStrings)
     {
         var discovered = new List<DiscoveredProcess>();
+
+        // Single upfront batch WMI snapshot so renamed/hidden JVM binaries and parent/cmdline metadata resolve cleanly in one call
+        var wmiMeta = TryGetAllProcessDetails();
 
         // Query active processes
         var processes = System.Diagnostics.Process.GetProcesses();
@@ -55,9 +132,13 @@ public class ProcessScanner : IProcessScanner
             {
                 string procName = proc.ProcessName.ToLowerInvariant();
                 bool isTarget = TargetProcessNames.Contains(procName);
+                wmiMeta.TryGetValue(proc.Id, out var wmiRow);
+
+                bool looksLikeMinecraftCmd = !string.IsNullOrWhiteSpace(wmiRow.CommandLine) &&
+                    MinecraftProcessClassifier.IsMinecraftProcess(proc.ProcessName, wmiRow.CommandLine);
                 var cheatSig = !isTarget ? (CheatDetectionDatabase.MatchFileName(procName + ".exe") ?? CheatDetectionDatabase.MatchFileName(procName)) : null;
 
-                if (!isTarget && cheatSig == null)
+                if (!isTarget && !looksLikeMinecraftCmd && cheatSig == null)
                 {
                     continue;
                 }
@@ -68,7 +149,7 @@ public class ProcessScanner : IProcessScanner
                     ProcessName = proc.ProcessName,
                     CollectionTimeUtc = DateTimeOffset.UtcNow,
                     IsGameProcess = false,
-                    IsLauncherProcess = !procName.Equals("javaw") && !procName.Equals("java") && isTarget,
+                    IsLauncherProcess = !procName.Equals("javaw") && !procName.Equals("java") && !looksLikeMinecraftCmd && isTarget,
                     IsCheatProcess = cheatSig != null,
                     MatchedCheatName = cheatSig?.Name
                 };
@@ -76,11 +157,12 @@ public class ProcessScanner : IProcessScanner
                 try
                 {
                     item.StartTime = proc.StartTime;
-                    item.ExecutablePath = proc.MainModule?.FileName;
+                    item.ExecutablePath = proc.MainModule?.FileName ?? wmiRow.ExecutablePath;
                 }
                 catch (Exception ex)
                 {
                     item.StartTime = null;
+                    item.ExecutablePath = wmiRow.ExecutablePath;
                     item.HasAccessDenied = true;
                     item.AccessLimitationNote = $"Process metadata restricted: {ex.Message}";
                 }
@@ -98,10 +180,21 @@ public class ProcessScanner : IProcessScanner
                 var procInstId = ProcessInstanceId.Create(hostId, proc.Id, item.StartTime.HasValue ? new DateTimeOffset(item.StartTime.Value) : null, imageSha256);
                 item.ProcessInstanceId = procInstId.ToString();
 
-                // Query command line and parent process
-                var (cmdLine, parentId) = TryGetProcessDetails(proc.Id);
+                // Query command line and parent process (batch WMI primary, single WMI / PEB fallback)
+                // Keep raw command line strictly local for parsing filesystem paths (--gameDir, -javaagent), while storing only redacted text.
+                string? rawCmdLine = !string.IsNullOrWhiteSpace(wmiRow.CommandLine) ? wmiRow.CommandLine : null;
+                int? parentId = wmiRow.ParentProcessId;
+                if (rawCmdLine == null && !parentId.HasValue)
+                {
+                    (rawCmdLine, parentId) = TryGetProcessDetails(proc.Id);
+                }
+                if (string.IsNullOrWhiteSpace(rawCmdLine) && OperatingSystem.IsWindows())
+                {
+                    rawCmdLine = TryGetProcessCommandLineFromPeb(proc.Id);
+                }
+                string? cmdLine = !string.IsNullOrWhiteSpace(rawCmdLine) ? CommandLineRedactor.Redact(rawCmdLine) : null;
                 item.RedactedCommandLine = cmdLine;
-                item.IsGameProcess = MinecraftProcessClassifier.IsMinecraftProcess(item.ProcessName, cmdLine);
+                item.IsGameProcess = MinecraftProcessClassifier.IsMinecraftProcess(item.ProcessName, rawCmdLine);
                 item.CurrentWorkingDirectory = TryGetProcessCurrentDirectory(proc.Id);
                 item.ParentProcessId = parentId;
                 if (parentId.HasValue)
@@ -110,16 +203,13 @@ public class ProcessScanner : IProcessScanner
                     catch { /* Parent already exited */ }
                 }
 
-                // Parse Java agents if present in command line
-                if (!string.IsNullOrEmpty(cmdLine))
+                // Parse Java agents, native agents, bootclasspath/addMods overrides, and @argfile contents from raw paths
+                if (!string.IsNullOrEmpty(rawCmdLine))
                 {
-                    foreach (Match m in JavaAgentRegex.Matches(cmdLine))
+                    ParseJvmArguments(rawCmdLine, item.CurrentWorkingDirectory, item);
+                    if (!item.IsGameProcess && item.ArgFilesReferenced.Count > 0)
                     {
-                        string agentPath = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value : m.Groups[2].Value;
-                        if (!string.IsNullOrWhiteSpace(agentPath))
-                        {
-                            item.JavaAgents.Add(agentPath.Trim());
-                        }
+                        item.IsGameProcess = MinecraftProcessClassifier.IsMinecraftProcess(item.ProcessName, item.RedactedCommandLine);
                     }
                 }
 
@@ -129,23 +219,39 @@ public class ProcessScanner : IProcessScanner
                     item.JavaVersion = TryExtractJavaVersion(item.ExecutablePath);
                 }
 
-                // Inspect loaded modules if requested
+                // Inspect loaded modules, open handles, and bounded memory strings if requested
                 if (inspectModules)
                 {
                     if (item.HasAccessDenied)
                     {
                         item.ModuleEnumerationStatus = ModuleEnumerationStatus.AccessDenied;
                         item.ModuleEnumerationNote = "Process access restricted; module enumeration could not be attempted.";
+                        item.MemoryStringScanNote = "AccessDenied";
                     }
                     else
                     {
                         item.LoadedModules = InspectModules(proc, item);
+                        if (item.IsGameProcess)
+                        {
+                            ScanOpenFileHandles(proc, item);
+                            if (inspectMemoryStrings)
+                            {
+                                ScanProcessMemoryStrings(proc, item);
+                                if (item.MemoryCheatStringHits.Count > 0)
+                                    CrossCheckMemoryHitsAgainstLatestLogs(item);
+                            }
+                            else
+                            {
+                                item.MemoryStringScanNote = "Skipped by scan scope (--skip-string-scan).";
+                            }
+                        }
                     }
                 }
                 else
                 {
                     item.ModuleEnumerationStatus = ModuleEnumerationStatus.NotAttempted;
                     item.ModuleEnumerationNote = "Module enumeration disabled by scan scope.";
+                    item.MemoryStringScanNote = "Skipped (module/process inspection disabled).";
                 }
 
                 discovered.Add(item);
@@ -356,6 +462,38 @@ public class ProcessScanner : IProcessScanner
         return (false, "Unsigned DLL executing from temporary directory without Java native library provenance (potential injection artifact)");
     }
 
+    private static Dictionary<int, (string? CommandLine, int? ParentProcessId, string? ExecutablePath)> TryGetAllProcessDetails()
+    {
+        var map = new Dictionary<int, (string?, int?, string?)>();
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                using var searcher = new ManagementObjectSearcher(
+                    "SELECT ProcessId, ParentProcessId, CommandLine, ExecutablePath FROM Win32_Process");
+                using var objects = searcher.Get();
+                foreach (ManagementObject obj in objects)
+                {
+                    if (obj["ProcessId"] == null || !int.TryParse(obj["ProcessId"].ToString(), out int pid))
+                        continue;
+
+                    string? cmd = obj["CommandLine"]?.ToString();
+                    string? exe = obj["ExecutablePath"]?.ToString();
+                    int? parentId = null;
+                    if (obj["ParentProcessId"] != null && int.TryParse(obj["ParentProcessId"].ToString(), out int ppid))
+                        parentId = ppid;
+
+                    map[pid] = (cmd, parentId, exe);
+                }
+            }
+        }
+        catch
+        {
+            // Fall back cleanly to per-process WMI / PEB query
+        }
+        return map;
+    }
+
     private static (string? CommandLine, int? ParentProcessId) TryGetProcessDetails(int processId)
     {
         try
@@ -375,8 +513,7 @@ public class ProcessScanner : IProcessScanner
                         parentId = pid;
                     }
 
-                    string? redacted = !string.IsNullOrEmpty(cmd) ? CommandLineRedactor.Redact(cmd) : null;
-                    return (redacted, parentId);
+                    return (cmd, parentId);
                 }
             }
         }
@@ -483,15 +620,253 @@ public class ProcessScanner : IProcessScanner
 
     private const int PROCESS_QUERY_INFORMATION = 0x0400;
     private const int PROCESS_VM_READ = 0x0010;
+    private const int PROCESS_DUP_HANDLE = 0x0040;
     private const uint MEM_COMMIT = 0x1000;
     private const uint MEM_PRIVATE = 0x20000;
+    private const uint MEM_MAPPED = 0x40000;
+    private const uint PAGE_READONLY = 0x02;
+    private const uint PAGE_READWRITE = 0x04;
+    private const uint PAGE_WRITECOPY = 0x08;
     private const uint PAGE_EXECUTE = 0x10;
     private const uint PAGE_EXECUTE_READ = 0x20;
     private const uint PAGE_EXECUTE_READWRITE = 0x40;
+    private const uint PAGE_EXECUTE_WRITECOPY = 0x80;
+    private const uint PAGE_GUARD = 0x100;
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(
+        IntPtr ProcessHandle,
+        int ProcessInformationClass,
+        out IntPtr ProcessInformation,
+        int ProcessInformationLength,
+        out int ReturnLength);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(
+        int SystemInformationClass,
+        IntPtr SystemInformation,
+        int SystemInformationLength,
+        out int ReturnLength);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryObject(
+        IntPtr Handle,
+        int ObjectInformationClass,
+        IntPtr ObjectInformation,
+        int ObjectInformationLength,
+        out int ReturnLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool DuplicateHandle(
+        IntPtr hSourceProcessHandle,
+        IntPtr hSourceHandle,
+        IntPtr hTargetProcessHandle,
+        out IntPtr lpTargetHandle,
+        uint dwDesiredAccess,
+        bool bInheritHandle,
+        uint dwOptions);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(IntPtr hFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(
+        IntPtr hFile,
+        [Out] StringBuilder lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX
+    {
+        public IntPtr Object;
+        public IntPtr UniqueProcessId;
+        public IntPtr HandleValue;
+        public uint GrantedAccess;
+        public ushort CreatorBackTraceIndex;
+        public ushort ObjectTypeIndex;
+        public uint HandleAttributes;
+        public uint Reserved;
+    }
+
+    private static void ParseJvmArguments(string initialCmdLine, string? workingDir, DiscoveredProcess item)
+    {
+        var sb = new StringBuilder(initialCmdLine);
+
+        foreach (Match argMatch in ArgFileRegex.Matches(initialCmdLine))
+        {
+            if (item.ArgFilesReferenced.Count >= 3) break;
+            string rawArgPath = !string.IsNullOrEmpty(argMatch.Groups[1].Value) ? argMatch.Groups[1].Value : argMatch.Groups[2].Value;
+            if (string.IsNullOrWhiteSpace(rawArgPath)) continue;
+
+            try
+            {
+                string resolved = rawArgPath.Trim();
+                if (!Path.IsPathRooted(resolved) && !string.IsNullOrWhiteSpace(workingDir))
+                    resolved = Path.Combine(workingDir, resolved);
+
+                if (File.Exists(resolved))
+                {
+                    var fi = new FileInfo(resolved);
+                    if (fi.Length <= 1024 * 1024)
+                    {
+                        item.ArgFilesReferenced.Add(resolved);
+                        string argContent = File.ReadAllText(resolved);
+                        sb.Append(' ').Append(argContent);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        string effective = sb.ToString();
+        if (item.ArgFilesReferenced.Count > 0)
+        {
+            item.RedactedCommandLine = CommandLineRedactor.Redact(effective);
+        }
+
+        foreach (Match m in JavaAgentRegex.Matches(effective))
+        {
+            string agentPath = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value : m.Groups[2].Value;
+            if (!string.IsNullOrWhiteSpace(agentPath) && !item.JavaAgents.Contains(agentPath.Trim(), StringComparer.OrdinalIgnoreCase))
+                item.JavaAgents.Add(agentPath.Trim());
+        }
+
+        foreach (Match m in NativeAgentRegex.Matches(effective))
+        {
+            string val = m.Value.Trim();
+            if (val.Contains("jdwp", StringComparison.OrdinalIgnoreCase) || val.Contains("Xrunjdwp", StringComparison.OrdinalIgnoreCase))
+                item.HasDebugAgent = true;
+
+            string agentTarget = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
+                : !string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value
+                : val;
+            if (!item.NativeAgents.Contains(agentTarget, StringComparer.OrdinalIgnoreCase))
+                item.NativeAgents.Add(agentTarget);
+        }
+
+        foreach (Match m in BootClasspathRegex.Matches(effective))
+        {
+            string val = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
+                : !string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value
+                : !string.IsNullOrEmpty(m.Groups[3].Value) ? m.Groups[3].Value
+                : m.Groups[4].Value;
+            if (!string.IsNullOrWhiteSpace(val) && !item.BootClasspathOverrides.Contains(val.Trim(), StringComparer.OrdinalIgnoreCase))
+                item.BootClasspathOverrides.Add(val.Trim());
+        }
+
+        foreach (Match m in AdditionalModsRegex.Matches(effective))
+        {
+            string key = m.Groups[1].Value;
+            string rawPaths = !string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[3].Value;
+            foreach (var part in rawPaths.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string entry = $"{key}={part}";
+                if (!item.AdditionalModsPaths.Contains(entry, StringComparer.OrdinalIgnoreCase))
+                    item.AdditionalModsPaths.Add(entry);
+            }
+        }
+
+        if (effective.Contains("jdk.attach.allowAttachSelf=true", StringComparison.OrdinalIgnoreCase))
+            item.AllowsSelfAttach = true;
+
+        var gdMatch = GameDirRegex.Match(effective);
+        if (gdMatch.Success)
+        {
+            string gd = (!string.IsNullOrEmpty(gdMatch.Groups[1].Value) ? gdMatch.Groups[1].Value : gdMatch.Groups[2].Value).Trim();
+            if (!string.IsNullOrWhiteSpace(gd))
+            {
+                if (!Path.IsPathRooted(gd) && !string.IsNullOrWhiteSpace(workingDir))
+                    gd = Path.Combine(workingDir, gd);
+                item.GameDirectory = gd;
+            }
+        }
+
+        var cjMatch = ClientJarRegex.Match(effective);
+        if (cjMatch.Success)
+        {
+            string cj = (!string.IsNullOrEmpty(cjMatch.Groups[1].Value) ? cjMatch.Groups[1].Value : cjMatch.Groups[2].Value).Trim();
+            if (!string.IsNullOrWhiteSpace(cj))
+                item.ClientJarPath = cj;
+        }
+
+        // Infer game directory from natives path (<instance>/bin/natives-...) if --gameDir was absent
+        if (string.IsNullOrWhiteSpace(item.GameDirectory))
+        {
+            var lpMatch = LibraryPathRegex.Match(effective);
+            if (lpMatch.Success)
+            {
+                string lp = (!string.IsNullOrEmpty(lpMatch.Groups[1].Value) ? lpMatch.Groups[1].Value : lpMatch.Groups[2].Value).Trim();
+                int idx = lp.IndexOf(@"\bin\natives", StringComparison.OrdinalIgnoreCase);
+                if (idx > 0)
+                    item.GameDirectory = lp[..idx];
+            }
+        }
+    }
+
+    public static string? TryGetProcessCommandLineFromPeb(int processId)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, processId);
+        if (hProcess == IntPtr.Zero) return null;
+
+        try
+        {
+            if (IsWow64Process(hProcess, out bool isWow64) && isWow64)
+            {
+                if (NtQueryInformationProcess(hProcess, 26, out IntPtr wow64Peb, IntPtr.Size, out _) != 0 || wow64Peb == IntPtr.Zero)
+                    return null;
+                byte[] pBuf32 = new byte[4];
+                if (!ReadProcessMemory(hProcess, wow64Peb + 0x10, pBuf32, 4, out _)) return null;
+                uint procParams32 = BitConverter.ToUInt32(pBuf32, 0);
+                if (procParams32 == 0) return null;
+                byte[] cmdHdr32 = new byte[8];
+                if (!ReadProcessMemory(hProcess, (IntPtr)(procParams32 + 0x40), cmdHdr32, 8, out _)) return null;
+                ushort len32 = BitConverter.ToUInt16(cmdHdr32, 0);
+                uint buf32 = BitConverter.ToUInt32(cmdHdr32, 4);
+                if (len32 == 0 || len32 > 32768 || buf32 == 0) return null;
+                byte[] strBytes32 = new byte[len32];
+                if (!ReadProcessMemory(hProcess, (IntPtr)buf32, strBytes32, len32, out _)) return null;
+                return Encoding.Unicode.GetString(strBytes32).TrimEnd('\0', ' ');
+            }
+
+            var pbi = new PROCESS_BASIC_INFORMATION();
+            if (NtQueryInformationProcess(hProcess, 0, ref pbi, Marshal.SizeOf<PROCESS_BASIC_INFORMATION>(), out _) != 0)
+                return null;
+            if (pbi.PebBaseAddress == IntPtr.Zero) return null;
+
+            byte[] ptrBuf = new byte[8];
+            if (!ReadProcessMemory(hProcess, pbi.PebBaseAddress + 0x20, ptrBuf, 8, out _)) return null;
+            long procParams = BitConverter.ToInt64(ptrBuf, 0);
+            if (procParams == 0) return null;
+
+            byte[] cmdHeader = new byte[16];
+            if (!ReadProcessMemory(hProcess, (IntPtr)(procParams + 0x70), cmdHeader, 16, out _)) return null;
+            ushort length = BitConverter.ToUInt16(cmdHeader, 0);
+            long bufferAddr = BitConverter.ToInt64(cmdHeader, 8);
+            if (length == 0 || length > 32768 || bufferAddr == 0) return null;
+
+            byte[] strBytes = new byte[length];
+            if (!ReadProcessMemory(hProcess, (IntPtr)bufferAddr, strBytes, length, out _)) return null;
+            return Encoding.Unicode.GetString(strBytes).TrimEnd('\0', ' ');
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
 
     /// <summary>
     /// Safely resolves the process working directory from the remote Process Environment Block (PEB).
-    /// Works read-only without modifying process state or requiring intrusive hooking.
+    /// Supports both native 64-bit processes and 32-bit WoW64 processes without intrusive hooking.
     /// </summary>
     public static string? TryGetProcessCurrentDirectory(int processId)
     {
@@ -504,7 +879,21 @@ public class ProcessScanner : IProcessScanner
         {
             if (IsWow64Process(hProcess, out bool isWow64) && isWow64)
             {
-                return null;
+                if (NtQueryInformationProcess(hProcess, 26, out IntPtr wow64Peb, IntPtr.Size, out _) != 0 || wow64Peb == IntPtr.Zero)
+                    return null;
+                byte[] pBuf32 = new byte[4];
+                if (!ReadProcessMemory(hProcess, wow64Peb + 0x10, pBuf32, 4, out _)) return null;
+                uint procParams32 = BitConverter.ToUInt32(pBuf32, 0);
+                if (procParams32 == 0) return null;
+                byte[] curDir32 = new byte[8];
+                if (!ReadProcessMemory(hProcess, (IntPtr)(procParams32 + 0x24), curDir32, 8, out _)) return null;
+                ushort len32 = BitConverter.ToUInt16(curDir32, 0);
+                uint buf32 = BitConverter.ToUInt32(curDir32, 4);
+                if (len32 == 0 || len32 > 1024 || buf32 == 0) return null;
+                byte[] strBytes32 = new byte[len32];
+                if (!ReadProcessMemory(hProcess, (IntPtr)buf32, strBytes32, len32, out _)) return null;
+                string raw32 = Encoding.Unicode.GetString(strBytes32).TrimEnd('\0', ' ', '\r', '\n');
+                return !string.IsNullOrWhiteSpace(raw32) ? raw32 : null;
             }
 
             var pbi = new PROCESS_BASIC_INFORMATION();
@@ -553,6 +942,262 @@ public class ProcessScanner : IProcessScanner
         finally
         {
             CloseHandle(hProcess);
+        }
+    }
+
+    private static void ScanOpenFileHandles(System.Diagnostics.Process proc, DiscoveredProcess item)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        var sw = Stopwatch.StartNew();
+        IntPtr hProc = OpenProcess(PROCESS_DUP_HANDLE, false, proc.Id);
+        if (hProc == IntPtr.Zero) return;
+
+        int bufferSize = 1024 * 1024;
+        IntPtr buffer = IntPtr.Zero;
+
+        try
+        {
+            int status;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                buffer = Marshal.AllocHGlobal(bufferSize);
+                status = NtQuerySystemInformation(64 /* SystemExtendedHandleInformation */, buffer, bufferSize, out _);
+                if (status == 0) break;
+
+                Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
+
+                if ((uint)status == 0xC0000004 && bufferSize <= 32 * 1024 * 1024)
+                {
+                    bufferSize *= 2;
+                    continue;
+                }
+                return;
+            }
+
+            if (buffer == IntPtr.Zero) return;
+
+            long count = IntPtr.Size == 8 ? Marshal.ReadInt64(buffer) : Marshal.ReadInt32(buffer);
+            int entryOffset = IntPtr.Size == 8 ? 16 : 8;
+            int entrySize = Marshal.SizeOf<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>();
+            IntPtr selfProc = GetCurrentProcess();
+            var pathBuf = new StringBuilder(520);
+            int inspectedFileHandles = 0;
+            IntPtr typeBuf = Marshal.AllocHGlobal(256);
+
+            try
+            {
+                for (long i = 0; i < count && inspectedFileHandles < 1200 && sw.ElapsedMilliseconds < 1500; i++)
+                {
+                    var entry = Marshal.PtrToStructure<SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX>(buffer + entryOffset + (int)(i * entrySize));
+                    if (entry.UniqueProcessId.ToInt64() != proc.Id) continue;
+
+                    if (!DuplicateHandle(hProc, entry.HandleValue, selfProc, out IntPtr dupHandle, 0, false, 0x00000002 /* DUPLICATE_SAME_ACCESS */))
+                        continue;
+
+                    try
+                    {
+                        if (NtQueryObject(dupHandle, 2 /* ObjectTypeInformation */, typeBuf, 256, out _) != 0)
+                            continue;
+                        ushort typeLen = (ushort)Marshal.ReadInt16(typeBuf);
+                        IntPtr typeStrPtr = Marshal.ReadIntPtr(typeBuf, IntPtr.Size);
+                        if (typeLen == 0 || typeStrPtr == IntPtr.Zero) continue;
+                        string? typeName = Marshal.PtrToStringUni(typeStrPtr, Math.Min(typeLen / 2, 32));
+                        if (!string.Equals(typeName, "File", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        if (GetFileType(dupHandle) != 1 /* FILE_TYPE_DISK */) continue;
+
+                        pathBuf.Clear();
+                        uint chars = GetFinalPathNameByHandleW(dupHandle, pathBuf, (uint)pathBuf.Capacity, 0);
+                        if (chars == 0 || chars >= pathBuf.Capacity) continue;
+
+                        string filePath = pathBuf.ToString();
+                        if (filePath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                            filePath = @"\\" + filePath[8..];
+                        else if (filePath.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase))
+                            filePath = filePath[4..];
+
+                        if ((filePath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                             filePath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                             filePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) &&
+                            !filePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase) &&
+                            !filePath.Contains(@"\.fabric\processedMods\", StringComparison.OrdinalIgnoreCase) &&
+                            !filePath.Contains(@"\.fabric\remappedJars\", StringComparison.OrdinalIgnoreCase))
+                        {
+                            inspectedFileHandles++;
+                            if (!item.OpenHandleJarPaths.Contains(filePath, StringComparer.OrdinalIgnoreCase))
+                                item.OpenHandleJarPaths.Add(filePath);
+                        }
+                        else if (filePath.EndsWith("latest.log", StringComparison.OrdinalIgnoreCase) &&
+                                 !item.OpenLogPaths.Contains(filePath, StringComparer.OrdinalIgnoreCase))
+                        {
+                            inspectedFileHandles++;
+                            item.OpenLogPaths.Add(filePath);
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(dupHandle);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(typeBuf);
+            }
+        }
+        catch
+        {
+            // Non-fatal bounded enumeration
+        }
+        finally
+        {
+            if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer);
+            CloseHandle(hProc);
+        }
+    }
+
+    private static void ScanProcessMemoryStrings(System.Diagnostics.Process proc, DiscoveredProcess item)
+    {
+        if (!OperatingSystem.IsWindows() || !item.IsGameProcess) return;
+
+        IntPtr hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, proc.Id);
+        if (hProcess == IntPtr.Zero)
+        {
+            item.MemoryStringScanNote = "AccessDenied: unable to open target process with VM_READ.";
+            return;
+        }
+
+        const long MaxTotalBytes = 128L * 1024 * 1024;
+        const int MaxRegionBytes = 16 * 1024 * 1024;
+        const int ChunkSize = 256 * 1024;
+        const int OverlapSize = 128;
+
+        long totalScanned = 0;
+        var sw = Stopwatch.StartNew();
+        var seenIndicators = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            IntPtr currentAddr = IntPtr.Zero;
+            uint mbiSize = (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>();
+            byte[] chunkBuf = new byte[ChunkSize];
+
+            while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 &&
+                   totalScanned < MaxTotalBytes &&
+                   sw.ElapsedMilliseconds < 2500 &&
+                   item.MemoryCheatStringHits.Count < 25)
+            {
+                ulong regionBase = (ulong)mbi.BaseAddress;
+                long regionSize = (long)mbi.RegionSize;
+                ulong nextAddr = regionBase + (ulong)regionSize;
+                if (nextAddr <= regionBase) break;
+                currentAddr = (IntPtr)nextAddr;
+
+                bool readableProtect =
+                    (mbi.Protect & PAGE_GUARD) == 0 &&
+                    ((mbi.Protect & 0xFF) is PAGE_READONLY or PAGE_READWRITE or PAGE_WRITECOPY or PAGE_EXECUTE_READ or PAGE_EXECUTE_READWRITE or PAGE_EXECUTE_WRITECOPY);
+
+                if (mbi.State != MEM_COMMIT ||
+                    (mbi.Type != MEM_PRIVATE && mbi.Type != MEM_MAPPED) ||
+                    !readableProtect ||
+                    regionSize <= 0 ||
+                    regionSize > MaxRegionBytes)
+                {
+                    continue;
+                }
+
+                long offset = 0;
+                while (offset < regionSize && totalScanned < MaxTotalBytes && sw.ElapsedMilliseconds < 2500 && item.MemoryCheatStringHits.Count < 25)
+                {
+                    int toRead = (int)Math.Min(ChunkSize, regionSize - offset);
+                    if (!ReadProcessMemory(hProcess, (IntPtr)(regionBase + (ulong)offset), chunkBuf, toRead, out IntPtr bytesReadPtr))
+                        break;
+
+                    int bytesRead = (int)(long)bytesReadPtr;
+                    if (bytesRead <= 0) break;
+                    totalScanned += bytesRead;
+
+                    InspectMemoryChunkForCheatStrings(chunkBuf, bytesRead, regionBase + (ulong)offset, seenIndicators, item.MemoryCheatStringHits);
+                    offset += Math.Max(1, bytesRead - OverlapSize);
+                }
+            }
+
+            item.MemoryStringScanNote = $"Completed read-only bounded scan ({totalScanned / (1024.0 * 1024.0):F1} MB in {sw.ElapsedMilliseconds} ms).";
+        }
+        catch
+        {
+            item.MemoryStringScanNote = $"Partial read-only scan ({totalScanned / (1024.0 * 1024.0):F1} MB before target page change/exit).";
+        }
+        finally
+        {
+            CloseHandle(hProcess);
+        }
+    }
+
+    private static void InspectMemoryChunkForCheatStrings(
+        byte[] buffer,
+        int length,
+        ulong baseAddr,
+        HashSet<string> seenIndicators,
+        List<string> hits)
+    {
+        var ascii = new StringBuilder(64);
+        for (int i = 0; i < length && hits.Count < 25; i++)
+        {
+            byte b = buffer[i];
+            if (b >= 0x20 && b <= 0x7E)
+            {
+                ascii.Append((char)b);
+                if (ascii.Length > 256) ascii.Remove(0, 128);
+            }
+            else if (ascii.Length >= 8)
+            {
+                string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(ascii.ToString());
+                if (hit != null && seenIndicators.Add(hit))
+                {
+                    hits.Add($"Indicator '{hit}' near 0x{baseAddr + (ulong)(i - ascii.Length):X} [ASCII]");
+                }
+                ascii.Clear();
+            }
+            else
+            {
+                ascii.Clear();
+            }
+        }
+        if (ascii.Length >= 8 && hits.Count < 25)
+        {
+            string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(ascii.ToString());
+            if (hit != null && seenIndicators.Add(hit))
+            {
+                hits.Add($"Indicator '{hit}' near 0x{baseAddr + (ulong)(length - ascii.Length):X} [ASCII]");
+            }
+        }
+
+        var wide = new StringBuilder(64);
+        for (int i = 0; i + 1 < length && hits.Count < 25; i += 2)
+        {
+            byte lo = buffer[i];
+            byte hi = buffer[i + 1];
+            if (hi == 0 && lo >= 0x20 && lo <= 0x7E)
+            {
+                wide.Append((char)lo);
+                if (wide.Length > 256) wide.Remove(0, 128);
+            }
+            else if (wide.Length >= 8)
+            {
+                string? hit = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(wide.ToString());
+                if (hit != null && seenIndicators.Add(hit))
+                {
+                    hits.Add($"Indicator '{hit}' near 0x{baseAddr + (ulong)(i - wide.Length * 2):X} [UTF-16LE]");
+                }
+                wide.Clear();
+            }
+            else
+            {
+                wide.Clear();
+            }
         }
     }
 
@@ -627,6 +1272,98 @@ public class ProcessScanner : IProcessScanner
         finally
         {
             CloseHandle(hProcess);
+        }
+    }
+
+    /// <summary>
+    /// Enumerates active Windows named pipes (\\.\pipe\) read-only and matches known cheat/injector pipe tokens.
+    /// </summary>
+    public static List<string> ScanSuspiciousNamedPipes()
+    {
+        var matches = new List<string>();
+        if (!OperatingSystem.IsWindows()) return matches;
+
+        try
+        {
+            foreach (string pipe in Directory.GetFiles(@"\\.\pipe\"))
+            {
+                string lower = pipe.ToLowerInvariant();
+                foreach (var token in CheatDetectionDatabase.KnownCheatNamedPipeTokens)
+                {
+                    if (lower.Contains(token, StringComparison.Ordinal))
+                    {
+                        matches.Add(pipe);
+                        break;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        return matches;
+    }
+
+    /// <summary>
+    /// Cross-checks extracted memory indicator hits against active/open latest.log files to flag chat/nickname false positives.
+    /// </summary>
+    public static void CrossCheckMemoryHitsAgainstLatestLogs(DiscoveredProcess item, IEnumerable<string>? additionalLogPaths = null)
+    {
+        if (item.MemoryCheatStringHits.Count == 0) return;
+
+        var logCandidates = new HashSet<string>(item.OpenLogPaths, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(item.CurrentWorkingDirectory))
+        {
+            logCandidates.Add(Path.Combine(item.CurrentWorkingDirectory, "logs", "latest.log"));
+        }
+        if (additionalLogPaths != null)
+        {
+            foreach (var p in additionalLogPaths)
+                if (!string.IsNullOrWhiteSpace(p)) logCandidates.Add(p);
+        }
+
+        // Extract plain indicator tokens from hit labels like "Indicator 'killaura' near 0x... [ASCII]"
+        var tokens = new List<string>();
+        foreach (var hit in item.MemoryCheatStringHits)
+        {
+            int q1 = hit.IndexOf('\'');
+            int q2 = q1 >= 0 ? hit.IndexOf('\'', q1 + 1) : -1;
+            if (q1 >= 0 && q2 > q1 + 1)
+                tokens.Add(hit[(q1 + 1)..q2]);
+        }
+        if (tokens.Count == 0) return;
+
+        foreach (var logPath in logCandidates)
+        {
+            try
+            {
+                if (!File.Exists(logPath)) continue;
+                using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length > 512 * 1024) fs.Seek(-512 * 1024, SeekOrigin.End);
+                using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+
+                string? line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    bool isChatOrPlayerContext =
+                        line.Contains("[CHAT]", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("joined the game", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("left the game", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("UUID of player", StringComparison.OrdinalIgnoreCase) ||
+                        line.Contains("<");
+                    if (!isChatOrPlayerContext) continue;
+
+                    string foldedLine = CheatDetectionDatabase.NormalizeUnicodeEvasion(line);
+                    foreach (var tok in tokens)
+                    {
+                        if (foldedLine.Contains(tok, StringComparison.OrdinalIgnoreCase) &&
+                            !item.ChatFilteredMemoryHits.Contains(tok, StringComparer.OrdinalIgnoreCase))
+                        {
+                            item.ChatFilteredMemoryHits.Add(tok);
+                        }
+                    }
+                }
+            }
+            catch { }
         }
     }
 

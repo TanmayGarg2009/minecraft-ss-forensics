@@ -86,7 +86,42 @@ public class InstallationLocator
         string lunar = Path.Combine(_userProfile, ".lunarclient", "offline", "multiver");
         AddDirectoryInstances(lunar, "Lunar Client", candidates, "LunarOfflineInstances", "Low");
 
+        AddDirectoryInstances(Path.Combine(_appData, ".sklauncher", "instances"), "SKlauncher", candidates,
+            "SkLauncherInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_appData, "ATLauncher", "instances"), "ATLauncher", candidates,
+            "AtLauncherInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_appData, "GDLauncher", "instances"), "GDLauncher", candidates,
+            "GdLauncherInstancesDirectory", "Medium");
+
+        string tlauncherLegacy = Path.Combine(_appData, ".tlauncher", "legacy", "Minecraft", "game");
+        if (Directory.Exists(tlauncherLegacy))
+            candidates.Add(CreateInstance("TLauncher Legacy", "TLauncher", tlauncherLegacy, "TLauncherDefaultDirectory", "Medium"));
+
+        string badlion = Path.Combine(_appData, "Badlion Client");
+        if (Directory.Exists(badlion))
+            candidates.Add(CreateInstance("Badlion Client", "Badlion", badlion, "BadlionDefaultDirectory", "Medium"));
+
+        string labymod = Path.Combine(_appData, ".labymod");
+        if (Directory.Exists(labymod))
+            candidates.Add(CreateInstance("LabyMod", "LabyMod", labymod, "LabyModDefaultDirectory", "Medium"));
+
         return DeduplicateAndRefresh(candidates);
+    }
+
+    public DiscoveredInstallation CreateRuntimeDiscoveredInstance(string gameDirectory, string? launcherHint = null)
+    {
+        string launcher = !string.IsNullOrWhiteSpace(launcherHint)
+            ? launcherHint
+            : gameDirectory.Contains(".sklauncher", StringComparison.OrdinalIgnoreCase) ? "SKlauncher"
+            : gameDirectory.Contains("PrismLauncher", StringComparison.OrdinalIgnoreCase) ? "Prism Launcher"
+            : gameDirectory.Contains("Modrinth", StringComparison.OrdinalIgnoreCase) ? "Modrinth App"
+            : gameDirectory.Contains("CurseForge", StringComparison.OrdinalIgnoreCase) ? "CurseForge"
+            : "RunningProcess";
+
+        string name = $"{Path.GetFileName(gameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))} (Active Session)";
+        var inst = CreateInstance(name, launcher, gameDirectory, "ActiveProcessCommandLine", "Certain");
+        ReadVersionMetadata(inst);
+        return inst;
     }
 
     private void ReadOfficialLauncherProfiles(string minecraftRoot, List<DiscoveredInstallation> candidates)
@@ -294,10 +329,20 @@ public class InstallationLocator
         foreach (string relative in candidates)
         {
             string path = relative == root ? root : Path.Combine(root, relative);
-            if (Directory.Exists(path) && (Directory.Exists(Path.Combine(path, "mods")) || Directory.Exists(Path.Combine(path, "versions")) || relative == "minecraft" || relative == ".minecraft"))
+            if (!Directory.Exists(path))
+                continue;
+
+            if (relative == "minecraft" || relative == ".minecraft" ||
+                Directory.Exists(Path.Combine(path, "mods")) ||
+                Directory.Exists(Path.Combine(path, "versions")) ||
+                Directory.Exists(Path.Combine(path, "logs")) ||
+                Directory.Exists(Path.Combine(path, "saves")) ||
+                File.Exists(Path.Combine(path, "options.txt")))
+            {
                 return path;
+            }
         }
-        return Path.Combine(root, ".minecraft");
+        return Directory.Exists(root) ? root : Path.Combine(root, ".minecraft");
     }
 
     private static DiscoveredInstallation CreateInstance(string name, string launcher, string directory, string source, string confidence)

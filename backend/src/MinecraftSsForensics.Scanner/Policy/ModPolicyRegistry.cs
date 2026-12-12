@@ -474,7 +474,7 @@ public class ModPolicyRegistry
             PolicyReason = "Removes client-side crystal placement tick throttling, providing automated rapid crystal placement advantage.",
             ProjectIds = new() { "walksy-crystal-optimizer", "walksycrystaloptimizer" },
             ModIds = new() { "walksyoptimizer", "walksycrystaloptimizer", "marlowcrystal", "kindscrystal" },
-            Aliases = new() { "walksy", "walksyoptimizer", "walksycrystaloptimizer", "crystaloptimizer" }
+            Aliases = new() { "walksyoptimizer", "walksycrystaloptimizer", "walksy-crystal-optimizer", "walksy crystal optimizer", "crystaloptimizer" }
         });
 
         return policy;

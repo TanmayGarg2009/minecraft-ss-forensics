@@ -22,6 +22,19 @@ public class ModMetadata
     public string? DownloadSourceDomain { get; set; }
     public string? DownloadSourceUrl { get; set; }
     public string? DownloadSourceCategory { get; set; }
+    public string? LauncherSourceUrl { get; set; }
+    public string? LauncherSourceMethod { get; set; }
+    public List<string> NestedArchivePaths { get; set; } = new();
+    public List<string> UndeclaredNestedJars { get; set; } = new();
+    public List<string> DisguisedMagicEntries { get; set; } = new();
+    public List<string> EmbeddedExecutables { get; set; } = new();
+    public List<string> SecurityBehaviorFlags { get; set; } = new();
+    public List<string> ObfuscationFlags { get; set; } = new();
+    public int HiddenZipHeaderDelta { get; set; }
+    public int DuplicateZipEntryCount { get; set; }
+    public int UnreadableEntryCount { get; set; }
+    public bool HasHollowShellPattern { get; set; }
+    public bool IsFakePopularModIdentity { get; set; }
     public bool ParseSuccess { get; set; }
     public string? ParseError { get; set; }
 }

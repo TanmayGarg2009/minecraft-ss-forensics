@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Automated build, test, and single-file publishing script for Minecraft SS Forensics.
+    Automated build, test, and single-file CMD publishing script for Minecraft SS Forensics.
 .DESCRIPTION
     1. Verifies .NET 8.0 SDK availability.
     2. Restores all NuGet package dependencies.
     3. Compiles the master solution in Release mode.
-    4. Executes the automated test suite (196 tests).
-    5. Publishes standalone, self-contained single-file win-x64 executables.
+    4. Executes the automated test suite.
+    5. Publishes the standalone, self-contained single-file win-x64 CMD scanner (MinecraftSsForensics.exe).
     6. Generates SHA-256 checksum manifests.
 .PARAMETER OutputDirectory
     Directory where release binaries and checksums are placed. Defaults to 'release/win-x64'.
@@ -52,7 +52,6 @@ $scriptRoot = $PSScriptRoot
 if (-not $scriptRoot) { $scriptRoot = Get-Location }
 $solutionPath = Join-Path $scriptRoot "backend\MinecraftSsForensics.sln"
 $scannerAppProj = Join-Path $scriptRoot "backend\src\MinecraftSsForensics.Scanner.App\MinecraftSsForensics.Scanner.App.csproj"
-$viewerAppProj = Join-Path $scriptRoot "backend\src\MinecraftSsForensics.Viewer.App\MinecraftSsForensics.Viewer.App.csproj"
 
 $resolvedOutputDir = [System.IO.Path]::GetFullPath((Join-Path $scriptRoot $OutputDirectory))
 
@@ -77,32 +76,25 @@ if (-not $SkipTests) {
 }
 
 # 5. Publish Self-Contained Standalone Executables
-Write-Host "[5/6] Publishing self-contained single-file win-x64 binaries..." -ForegroundColor Yellow
+Write-Host "[5/6] Publishing self-contained single-file win-x64 CMD executable..." -ForegroundColor Yellow
 
 if (-not (Test-Path $resolvedOutputDir)) {
     New-Item -ItemType Directory -Path $resolvedOutputDir -Force | Out-Null
 }
 
-Write-Host "      Publishing Scanner App (MinecraftSsForensics.exe)..." -ForegroundColor Gray
+Write-Host "      Publishing CMD Scanner (MinecraftSsForensics.exe)..." -ForegroundColor Gray
 dotnet publish "$scannerAppProj" `
   -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o "$resolvedOutputDir"
 if ($LASTEXITCODE -ne 0) { Write-Error "Scanner publish failed!"; exit $LASTEXITCODE }
 
-Write-Host "      Publishing Staff Viewer App (MinecraftSsForensics.Viewer.exe)..." -ForegroundColor Gray
-dotnet publish "$viewerAppProj" `
-  -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -o "$resolvedOutputDir"
-if ($LASTEXITCODE -ne 0) { Write-Error "Viewer publish failed!"; exit $LASTEXITCODE }
-
 # 6. Generate Cryptographic SHA-256 Checksum Manifest
 Write-Host "[6/6] Generating cryptographic SHA-256 checksums..." -ForegroundColor Yellow
 $manifestPath = Join-Path $resolvedOutputDir "checksums.sha256"
 $checksumLines = @()
 
-Get-ChildItem -Path $resolvedOutputDir -Filter "*.exe" | ForEach-Object {
+Get-ChildItem -Path $resolvedOutputDir -Filter "MinecraftSsForensics.exe" | ForEach-Object {
     $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $name = $_.Name
     $line = "$hash  $name"

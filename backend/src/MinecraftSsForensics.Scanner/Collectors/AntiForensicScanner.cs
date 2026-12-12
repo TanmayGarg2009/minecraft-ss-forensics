@@ -1,0 +1,1119 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics.Eventing.Reader;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Win32;
+using MinecraftSsForensics.Scanner.Models;
+using MinecraftSsForensics.Scanner.Observations;
+
+namespace MinecraftSsForensics.Scanner.Collectors;
+
+/// <summary>
+/// Read-only Windows anti-forensics & tampering indicator collector.
+/// Audits Prefetch configuration/attributes, critical Event Log clearing/time jumps (104/1102/4616),
+/// IFEO debugger/SilentProcessExit hooks, command/tool restriction policies, hosts-file redirects,
+/// WinRAR non-archive history, and Defender exclusion anomalies without silent privilege escalation.
+/// </summary>
+public class AntiForensicScanner
+{
+    private static readonly string[] SuspiciousIfeoTargets =
+    {
+        "javaw.exe", "java.exe", "cmd.exe", "powershell.exe", "taskmgr.exe",
+        "regedit.exe", "explorer.exe", "minecraftlauncher.exe"
+    };
+
+    private static readonly string[] WatchedHostsDomains =
+    {
+        "github.com", "raw.githubusercontent.com", "modrinth.com", "api.modrinth.com",
+        "curseforge.com", "virustotal.com", "discord.com", "discordapp.com"
+    };
+
+    public List<FindingRecord> ScanAntiForensicIndicators(
+        out List<CollectionOutcome> outcomes,
+        out List<string> limitations)
+    {
+        var findings = new List<FindingRecord>();
+        outcomes = new List<CollectionOutcome>();
+        limitations = new List<string>();
+
+        if (!OperatingSystem.IsWindows())
+        {
+            outcomes.Add(CollectionOutcome.SourceUnavailable("AntiForensicScanner", "Requires Microsoft Windows."));
+            return findings;
+        }
+
+        CheckPrefetchParameters(findings, limitations);
+        CheckReadOnlyPrefetchFiles(findings, limitations);
+        CheckCriticalTelemetryServices(findings, limitations);
+        CheckEventLogs(findings, outcomes, limitations);
+        CheckIfeoHooks(findings, limitations);
+        CheckRegistryRestrictions(findings);
+        CheckUrlZonesAndBrowserPolicies(findings);
+        CheckConsoleHostHistoryTampering(findings);
+        CheckHostsFile(findings, limitations);
+        CheckWinRarNonArchiveHistory(findings);
+        CheckDisallowedCertificates(findings);
+        CheckDefenderExclusions(findings, limitations);
+
+        outcomes.Add(CollectionOutcome.Succeeded("AntiForensicScanner", findings.Count, TimeSpan.Zero, limitations));
+        return findings;
+    }
+
+    internal static void CheckPrefetchParameters(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            const string keySubPath = @"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters";
+            using var key = Registry.LocalMachine.OpenSubKey(keySubPath);
+            if (key == null) return;
+
+            int? enablePrefetcher = key.GetValue("EnablePrefetcher") as int?;
+            DateTimeOffset? lastWriteUtc = TryGetRegistryKeyLastWriteUtc(HKEY_LOCAL_MACHINE, keySubPath);
+            DateTimeOffset approxBootUtc = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
+            bool modifiedPostBoot = lastWriteUtc.HasValue && lastWriteUtc.Value > approxBootUtc.AddMinutes(2);
+
+            if (enablePrefetcher.HasValue && enablePrefetcher.Value == 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = modifiedPostBoot ? "ANTIFORENSIC-PREFETCH-DISABLED-POSTBOOT" : "ANTIFORENSIC-PREFETCH-DISABLED",
+                    DetectionName = modifiedPostBoot
+                        ? "Windows Prefetch Disabled Since Last OS Boot"
+                        : "Windows Prefetch Disabled (EnablePrefetcher = 0)",
+                    FindingTitle = modifiedPostBoot
+                        ? "Windows Prefetch Disabled Since Last OS Boot"
+                        : "Windows Prefetch Disabled (EnablePrefetcher = 0)",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = modifiedPostBoot ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                    Severity = modifiedPostBoot ? Severity.High : Severity.Medium,
+                    EvidenceStrength = modifiedPostBoot ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "Registry:PrefetchParameters",
+                    ObservedTimestamp = lastWriteUtc,
+                    Interpretation = modifiedPostBoot
+                        ? $"EnablePrefetcher is 0 and PrefetchParameters key was modified at {lastWriteUtc:yyyy-MM-dd HH:mm:ss} UTC (after boot ~{approxBootUtc:yyyy-MM-dd HH:mm:ss} UTC)."
+                        : "Windows Prefetch logging is disabled in registry (EnablePrefetcher = 0).",
+                    AlternativeLegitimateExplanations = "SSD optimization scripts, Windows tuning presets (debloaters), or custom OS image.",
+                    WhatIsProven = "EnablePrefetcher registry value equals 0.",
+                    WhatIsNotProven = "Disabling Prefetch alone does not prove cheat execution.",
+                    RecommendedReview = "Check PowerShell history and Event Logs around Prefetch key modification time."
+                });
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("PrefetchParameters registry key access denied.");
+        }
+        catch { }
+    }
+
+    internal static void CheckReadOnlyPrefetchFiles(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            string pfDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Prefetch");
+            if (!Directory.Exists(pfDir)) return;
+
+            var readOnlyFiles = new List<string>();
+            int totalPfCount = 0;
+            foreach (var file in Directory.EnumerateFiles(pfDir, "*.pf"))
+            {
+                totalPfCount++;
+                try
+                {
+                    var attrs = File.GetAttributes(file);
+                    if ((attrs & FileAttributes.ReadOnly) != 0)
+                    {
+                        readOnlyFiles.Add(Path.GetFileName(file));
+                    }
+                }
+                catch { }
+            }
+
+            if (totalPfCount == 0 && Environment.TickCount64 > 120_000)
+            {
+                bool prefetcherEnabled = true;
+                try
+                {
+                    using var pk = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters");
+                    if (pk?.GetValue("EnablePrefetcher") is int ep && ep == 0) prefetcherEnabled = false;
+                }
+                catch { }
+
+                if (prefetcherEnabled)
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-PREFETCH-EMPTY",
+                        DetectionName = "Windows Prefetch Folder Empty Despite EnablePrefetcher Enabled",
+                        FindingTitle = "Windows Prefetch Folder Empty Despite EnablePrefetcher Enabled",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "FileSystem:Prefetch",
+                        FilePath = pfDir,
+                        Interpretation = "C:\\Windows\\Prefetch is accessible and EnablePrefetcher is active, yet zero .pf files exist.",
+                        AlternativeLegitimateExplanations = "Recent cleanup utility, Windows reset/upgrade, or freshly booted VM/image.",
+                        WhatIsProven = "Prefetch folder currently contains 0 .pf files.",
+                        WhatIsNotProven = "Absence of Prefetch files alone does not prove deliberate wiping of cheat traces.",
+                        RecommendedReview = "Check Security Event Log 1102 / System 104 / PowerShell history."
+                    });
+                }
+            }
+
+            if (readOnlyFiles.Count > 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-READONLY-PREFETCH",
+                    DetectionName = $"Read-Only Prefetch Files Detected ({readOnlyFiles.Count})",
+                    FindingTitle = $"Read-Only Prefetch Files Detected ({readOnlyFiles.Count})",
+                    Category = FindingCategory.ExecutionArtifacts,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.High,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "FileSystem:Prefetch",
+                    FilePath = pfDir,
+                    Interpretation = $"Prefetch entries marked Read-Only prevent SysMain from updating timestamps/run counts: {string.Join(", ", readOnlyFiles.Take(15))}.",
+                    AlternativeLegitimateExplanations = "Unusual third-party cleanup or manual attribute lock.",
+                    WhatIsProven = "ReadOnly filesystem attribute is set on listed .pf files.",
+                    WhatIsNotProven = "Does not identify who set the ReadOnly bit or establish cheat execution by itself.",
+                    RecommendedReview = "Inspect run counts inside the locked .pf files and PowerShell history for attrib +r commands."
+                });
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add(@"C:\Windows\Prefetch directory requires Administrator privileges to enumerate.");
+        }
+        catch { }
+    }
+
+    private static void CheckEventLogs(List<FindingRecord> findings, List<CollectionOutcome> outcomes, List<string> limitations)
+    {
+        // System Log Event 104 (Log Cleared) & Microsoft-Windows-Ntfs/Operational Event 3079 (USN Journal Deleted)
+        QueryRecentEventLog("System", "*[System[(EventID=104)]]", "ANTIFORENSIC-EVENTLOG-CLEARED", "System Event Log Cleared (Event ID 104)", findings, limitations);
+        QueryRecentEventLog("Security", "*[System[(EventID=1102)]]", "ANTIFORENSIC-AUDITLOG-CLEARED", "Security Audit Log Cleared (Event ID 1102)", findings, limitations);
+        QuerySystemTimeChangeEvents(findings, limitations);
+        QueryRecentEventLog("Application", "*[System[(EventID=3079)]]", "ANTIFORENSIC-USN-DELETED", "NTFS USN Journal Deletion Event (Event ID 3079)", findings, limitations);
+    }
+
+    private static void QueryRecentEventLog(
+        string logName,
+        string xpath,
+        string ruleId,
+        string title,
+        List<FindingRecord> findings,
+        List<string> limitations)
+    {
+        try
+        {
+            var query = new EventLogQuery(logName, PathType.LogName, xpath) { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            int seen = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && seen < 5)
+            {
+                using (rec)
+                {
+                    DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                    if (rec.Id == 3079)
+                    {
+                        DateTime approxBootUtc = DateTime.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
+                        if (tc.HasValue && tc.Value <= approxBootUtc.AddMinutes(2))
+                            continue;
+                        string msg = rec.FormatDescription() ?? string.Empty;
+                        if (msg.Contains("SearchIndexer", StringComparison.OrdinalIgnoreCase) ||
+                            msg.Contains("SysMain", StringComparison.OrdinalIgnoreCase) ||
+                            msg.Contains("MsMpEng", StringComparison.OrdinalIgnoreCase) ||
+                            msg.Contains("WSearch", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+
+                    seen++;
+                    bool recent = tc.HasValue && tc.Value >= DateTime.UtcNow.AddDays(-14);
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = ruleId,
+                        DetectionName = title,
+                        FindingTitle = title,
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = recent ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                        Severity = recent ? Severity.High : Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"EventLog:{logName}",
+                        ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
+                        Interpretation = $"{title} recorded at {(tc.HasValue ? tc.Value.ToString("yyyy-MM-dd HH:mm:ss") + " UTC" : "unknown time")}.",
+                        AlternativeLegitimateExplanations = "Administrative troubleshooting, disk cleanup, or log rotation maintenance.",
+                        WhatIsProven = $"Windows Event Log '{logName}' contains an official record for Event ID {rec.Id}.",
+                        WhatIsNotProven = "Event log clear does not identify specific cleared software entries.",
+                        RecommendedReview = "Correlate event timestamp against match schedule and PowerShell history."
+                    });
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add($"Event Log '{logName}' access denied without elevation.");
+        }
+        catch (EventLogNotFoundException)
+        {
+            // Log channel absent on this Windows SKU
+        }
+        catch (EventLogException ex) when (ex.Message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("denied", StringComparison.OrdinalIgnoreCase))
+        {
+            limitations.Add($"Event Log '{logName}' access denied without elevation.");
+        }
+        catch { }
+    }
+
+    private static void QuerySystemTimeChangeEvents(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            var query = new EventLogQuery("Security", PathType.LogName, "*[System[(EventID=4616)]]") { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            int inspected = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 40)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    string xml = rec.ToXml();
+                    // Check process name inside 4616; ignore standard W32Time / svchost NTP updates unless delta is huge
+                    if (xml.Contains("svchost.exe", StringComparison.OrdinalIgnoreCase) && !xml.Contains("tzutil", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (TryExtractXmlDataTime(xml, "PreviousTime", out var prev) &&
+                        TryExtractXmlDataTime(xml, "NewTime", out var next))
+                    {
+                        double deltaSecs = Math.Abs((next - prev).TotalSeconds);
+                        if (deltaSecs < 120) continue; // Ignore small NTP / RTC drift adjustments
+
+                        DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "ANTIFORENSIC-SYSTEM-TIME-JUMP",
+                            DetectionName = $"Significant System Clock Adjustment ({deltaSecs:F0}s): Event ID 4616",
+                            FindingTitle = $"Significant System Clock Adjustment ({deltaSecs:F0}s): Event ID 4616",
+                            Category = FindingCategory.ExecutionArtifacts,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = deltaSecs >= 600 ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
+                            Severity = deltaSecs >= 600 ? Severity.High : Severity.Low,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = "EventLog:Security",
+                            ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
+                            Interpretation = $"System clock shifted by {deltaSecs / 60.0:F1} minutes ({prev:yyyy-MM-dd HH:mm:ss}Z -> {next:yyyy-MM-dd HH:mm:ss}Z).",
+                            AlternativeLegitimateExplanations = "Dual-boot UTC/local RTC correction, VM clock resync, or manual timezone change.",
+                            WhatIsProven = "Security Event 4616 recorded a non-trivial clock change by non-W32Time process.",
+                            WhatIsNotProven = "Does not establish intentional timeline manipulation without corroboration.",
+                            RecommendedReview = "Check whether clock shift coincides with Prefetch/BAM timestamps."
+                        });
+                    }
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("Security Event Log (ID 4616 / 1102) requires Administrator privileges.");
+        }
+        catch (EventLogException)
+        {
+            limitations.Add("Security Event Log (ID 4616 / 1102) requires Administrator privileges or audit access.");
+        }
+        catch { }
+    }
+
+    internal static void CheckIfeoHooks(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            using var ifeo = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options");
+            if (ifeo == null) return;
+
+            foreach (var exe in SuspiciousIfeoTargets)
+            {
+                using var targetKey = ifeo.OpenSubKey(exe);
+                if (targetKey == null) continue;
+
+                string? debugger = targetKey.GetValue("Debugger") as string;
+                int? globalFlag = targetKey.GetValue("GlobalFlag") as int?;
+                if (!string.IsNullOrWhiteSpace(debugger) || (globalFlag.HasValue && (globalFlag.Value & 0x200) != 0))
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-IFEO-DEBUGGER",
+                        DetectionName = $"Image File Execution Options (IFEO) Hook on {exe}",
+                        FindingTitle = $"Image File Execution Options (IFEO) Hook on {exe}",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "Registry:IFEO",
+                        FilePath = debugger ?? exe,
+                        Interpretation = !string.IsNullOrWhiteSpace(debugger)
+                            ? $"IFEO Debugger hijack is registered for '{exe}' -> '{debugger}'."
+                            : $"IFEO SilentProcessExit GlobalFlag (0x200) is active on '{exe}'.",
+                        AlternativeLegitimateExplanations = "Process Explorer replacing Task Manager ('procexp.exe' as taskmgr Debugger) or developer GFlags diagnostic session.",
+                        WhatIsProven = $"HKLM IFEO registry key configures Debugger or GlobalFlag monitoring for {exe}.",
+                        WhatIsNotProven = "Does not independently prove Minecraft cheating.",
+                        RecommendedReview = "Verify IFEO target binary or disable debugging hook if unauthorized."
+                    });
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("IFEO registry enumeration partially restricted.");
+        }
+        catch { }
+    }
+
+    internal static void CheckRegistryRestrictions(List<FindingRecord> findings)
+    {
+        var checks = new (RegistryKey Hive, string SubKey, string ValueName, string Label)[]
+        {
+            (Registry.CurrentUser, @"Software\Policies\Microsoft\Windows\System", "DisableCMD", "CMD Prompt Policy Disabled (DisableCMD)"),
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools", "Registry Editor Disabled (DisableRegistryTools)"),
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr", "Task Manager Disabled (DisableTaskMgr)"),
+            (Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableRegistryTools", "Machine Registry Editor Disabled"),
+            (Registry.LocalMachine, @"Software\Microsoft\Windows\CurrentVersion\Policies\System", "DisableTaskMgr", "Machine Task Manager Disabled"),
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoFileMru", "Explorer Recent File MRU Disabled"),
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", "NoRecentDocsHistory", "Recent Docs History Disabled"),
+            (Registry.CurrentUser, @"Software\Microsoft\Windows\CurrentVersion\Explorer\ComDlg32", "NotFileMru", "Open/Save File Dialog History Disabled (NotFileMru)"),
+            (Registry.CurrentUser, @"Software\Policies\Microsoft\Windows\PowerShell", "EnableScripts", "Group Policy Scripts Restriction Check"),
+            (Registry.CurrentUser, @"Software\Policies\Microsoft\Windows\System", "NoFirewallPage", "Windows Firewall Policy UI Blocked"),
+            (Registry.CurrentUser, @"Software\Policies\Microsoft\Windows\System", "DisallowFirewall", "Windows Firewall Blocked by Policy")
+        };
+
+        foreach (var (hive, subKey, valName, label) in checks)
+        {
+            try
+            {
+                using var k = hive.OpenSubKey(subKey);
+                if (k?.GetValue(valName) is int val)
+                {
+                    bool flagged = valName == "EnableScripts" ? val == 0 : val != 0;
+                    if (valName == "EnableScripts")
+                    {
+                        // Wait: EnableScripts=0 means PowerShell scripts disabled; only emit policy review if set explicitly
+                        flagged = val == 0;
+                    }
+                    if (!flagged) continue;
+
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-POLICY-RESTRICTION",
+                        DetectionName = label,
+                        FindingTitle = label,
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"Registry:{hive.Name}",
+                        Interpretation = $"{label} is active ({subKey}\\{valName} = {val}).",
+                        AlternativeLegitimateExplanations = "Corporate/school managed PC GPO or Windows Privacy Optimizer tweaks.",
+                        WhatIsProven = $"Registry policy value {valName}={val} is set.",
+                        WhatIsNotProven = "Policy restriction does not establish cheat software possession.",
+                        RecommendedReview = "Check whether restriction is enterprise-managed or locally created."
+                    });
+                }
+            }
+            catch { }
+        }
+
+        // SettingsPageVisibility (hiding Defender / Privacy / Apps pages)
+        foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            try
+            {
+                using var exp = hive.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer");
+                if (exp?.GetValue("SettingsPageVisibility") is string spv && !string.IsNullOrWhiteSpace(spv))
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-SETTINGS-HIDDEN",
+                        DetectionName = $"Windows Settings Pages Hidden ({hive.Name}: SettingsPageVisibility)",
+                        FindingTitle = $"Windows Settings Pages Hidden ({hive.Name})",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"Registry:{hive.Name}",
+                        Interpretation = $"SettingsPageVisibility restricts Windows Settings visibility: {spv}.",
+                        AlternativeLegitimateExplanations = "Enterprise MDM/GPO configuration or Windows hardening preset.",
+                        WhatIsProven = "Registry value SettingsPageVisibility is set.",
+                        WhatIsNotProven = "Does not independently establish cheat possession or anti-screenshare sabotage.",
+                        RecommendedReview = "Check whether Security/Defender or USB pages are intentionally hidden."
+                    });
+                }
+
+                // DisallowRun blocked executables list
+                using var drKey = hive.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\DisallowRun");
+                if (drKey != null && drKey.GetValueNames().Length > 0)
+                {
+                    var blocked = drKey.GetValueNames()
+                        .Select(vn => drKey.GetValue(vn)?.ToString())
+                        .Where(v => !string.IsNullOrWhiteSpace(v))
+                        .ToList();
+                    if (blocked.Count > 0)
+                    {
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "ANTIFORENSIC-DISALLOWRUN",
+                            DetectionName = $"Explorer DisallowRun Executable Blocklist ({blocked.Count} entries)",
+                            FindingTitle = $"Explorer DisallowRun Executable Blocklist ({blocked.Count} entries)",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = $"Registry:{hive.Name}",
+                            Interpretation = $"DisallowRun policy blocks execution of: {string.Join(", ", blocked.Take(12))}.",
+                            AlternativeLegitimateExplanations = "Managed kiosk/school GPO.",
+                            WhatIsProven = "Explorer DisallowRun contains blocked executable names.",
+                            WhatIsNotProven = "Does not establish cheating.",
+                            RecommendedReview = "Inspect whether forensic utilities or browsers are blocked."
+                        });
+                    }
+                }
+            }
+            catch { }
+
+            // Taskkill / Tskill in Run / RunOnce startup keys
+            foreach (var runPath in new[] { @"Software\Microsoft\Windows\CurrentVersion\Run", @"Software\Microsoft\Windows\CurrentVersion\RunOnce" })
+            {
+                try
+                {
+                    using var runKey = hive.OpenSubKey(runPath);
+                    if (runKey == null) continue;
+                    foreach (var vn in runKey.GetValueNames())
+                    {
+                        string val = runKey.GetValue(vn)?.ToString() ?? string.Empty;
+                        if (val.Contains("taskkill", StringComparison.OrdinalIgnoreCase) || val.Contains("tskill", StringComparison.OrdinalIgnoreCase))
+                        {
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "ANTIFORENSIC-TASKKILL-PERSISTENCE",
+                                DetectionName = $"Startup Entry Invokes Process Termination ({vn})",
+                                FindingTitle = $"Startup Entry Invokes Process Termination ({vn})",
+                                Category = FindingCategory.RegistryArtifact,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.Suspicious,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                EvidenceSource = $"Registry:{hive.Name}",
+                                FilePath = val,
+                                Interpretation = $"Autorun entry '{vn}' in {runPath} executes process-termination command: {val}.",
+                                AlternativeLegitimateExplanations = "Legacy app updater cleaning old instances before upgrade.",
+                                WhatIsProven = "Startup key contains taskkill/tskill command.",
+                                WhatIsNotProven = "Does not prove anti-cheat termination.",
+                                RecommendedReview = "Check target process name passed to taskkill."
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        // Disabled Start_TrackDocs (JumpList / Recent history off)
+        try
+        {
+            using var adv = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+            if (adv?.GetValue("Start_TrackDocs") is int td && td == 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-JUMPLIST-DISABLED",
+                    DetectionName = "Windows Recent Documents & JumpList Tracking Disabled (Start_TrackDocs = 0)",
+                    FindingTitle = "Windows Recent Documents & JumpList Tracking Disabled",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Informational,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "Registry:CurrentUser",
+                    Interpretation = "Explorer Start_TrackDocs is explicitly set to 0, disabling Recent Files / JumpList recording.",
+                    AlternativeLegitimateExplanations = "Common Windows privacy setting toggle in Settings -> Personalization -> Start.",
+                    WhatIsProven = "Start_TrackDocs equals 0.",
+                    WhatIsNotProven = "Privacy settings alone do not indicate cheating.",
+                    RecommendedReview = "Context only alongside other evidence."
+                });
+            }
+        }
+        catch { }
+
+        // Check if USBSTOR kernel storage driver was manually disabled
+        try
+        {
+            using var usb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\USBSTOR");
+            if (usb?.GetValue("Start") is int uStart && uStart == 4)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-USBSTOR-DISABLED",
+                    DetectionName = "Windows USB Mass Storage Driver Disabled (USBSTOR Start = 4)",
+                    FindingTitle = "Windows USB Mass Storage Driver Disabled",
+                    Category = FindingCategory.UsbArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "Registry:USBSTOR",
+                    Interpretation = "USBSTOR Start value is 4 (Disabled), preventing USB flash storage enumeration or blocking device plug-in tracking.",
+                    AlternativeLegitimateExplanations = "Corporate endpoint DLP lock.",
+                    WhatIsProven = "USBSTOR service Start type equals 4.",
+                    WhatIsNotProven = "Does not establish USB cheat usage.",
+                    RecommendedReview = "Check whether corporate management software applies device locks."
+                });
+            }
+        }
+        catch { }
+
+        // Check Command Processor AutoRun hijacking
+        foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            try
+            {
+                using var cmdProc = hive.OpenSubKey(@"Software\Microsoft\Command Processor");
+                string? autoRun = cmdProc?.GetValue("AutoRun") as string;
+                if (!string.IsNullOrWhiteSpace(autoRun))
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-CMD-AUTORUN",
+                        DetectionName = $"Windows CMD AutoRun Override Configured ({hive.Name})",
+                        FindingTitle = $"Windows CMD AutoRun Override Configured ({hive.Name})",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"Registry:{hive.Name}",
+                        FilePath = autoRun,
+                        Interpretation = $"Command Processor AutoRun executes '{autoRun}' automatically whenever cmd.exe starts.",
+                        AlternativeLegitimateExplanations = "Conda/Miniconda init, clink, or shell prompt initialization.",
+                        WhatIsProven = $"AutoRun value is present under {hive.Name}\\Software\\Microsoft\\Command Processor.",
+                        WhatIsNotProven = "AutoRun alone does not confirm malicious spoofing unless pointing to unexpected scripts.",
+                        RecommendedReview = "Inspect AutoRun script contents."
+                    });
+                }
+            }
+            catch { }
+        }
+    }
+
+    public static void CheckHostsFile(List<FindingRecord> findings, List<string> limitations, string? customHostsPath = null)
+    {
+        try
+        {
+            string hostsPath = customHostsPath ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+            if (!File.Exists(hostsPath)) return;
+
+            var matchedRedirects = new List<string>();
+            foreach (var rawLine in File.ReadLines(hostsPath))
+            {
+                string line = rawLine.Trim();
+                int hashIdx = line.IndexOf('#');
+                if (hashIdx >= 0) line = line[..hashIdx].Trim();
+                if (string.IsNullOrWhiteSpace(line)) continue;
+
+                var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 2) continue;
+
+                string ip = parts[0];
+                if (ip != "0.0.0.0" && ip != "127.0.0.1" && ip != "::1") continue;
+
+                for (int i = 1; i < parts.Length; i++)
+                {
+                    string host = parts[i].ToLowerInvariant();
+                    if (WatchedHostsDomains.Any(w => host.Equals(w) || host.EndsWith("." + w)))
+                    {
+                        matchedRedirects.Add($"{parts[i]} -> {ip}");
+                    }
+                }
+            }
+
+            if (matchedRedirects.Count > 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-HOSTS-BLOCK",
+                    DetectionName = $"Security/Mod Repository Blocked in Windows Hosts File ({matchedRedirects.Count})",
+                    FindingTitle = $"Security/Mod Repository Blocked in Windows Hosts File ({matchedRedirects.Count})",
+                    Category = FindingCategory.NetworkAnomaly,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "FileSystem:hosts",
+                    FilePath = hostsPath,
+                    Interpretation = $"Windows hosts file redirects security or mod platforms locally: {string.Join(", ", matchedRedirects.Take(10))}.",
+                    AlternativeLegitimateExplanations = "Ad-blocker/Pi-hole hosts list or strict parental control software.",
+                    WhatIsProven = "Local hosts file maps listed domains to loopback/sinkhole IP.",
+                    WhatIsNotProven = "Does not establish user intent or cheat usage by itself.",
+                    RecommendedReview = "Note that Modrinth/GitHub verification requests may fail offline or hit loopback if redirected."
+                });
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("Windows hosts file could not be read due to permissions.");
+        }
+        catch { }
+    }
+
+    internal static void CheckWinRarNonArchiveHistory(List<FindingRecord> findings)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\WinRAR\ArcHistory");
+            if (key == null) return;
+
+            string[] suspiciousExts = { ".exe", ".dll", ".jar", ".ps1", ".bat", ".hta", ".vbs" };
+            foreach (var valName in key.GetValueNames())
+            {
+                if (key.GetValue(valName) is not string entry || string.IsNullOrWhiteSpace(entry)) continue;
+                string trimmed = entry.Trim();
+                if (suspiciousExts.Any(ext => trimmed.EndsWith(ext, StringComparison.OrdinalIgnoreCase)))
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "REG-WINRAR-NONARCHIVE-HISTORY",
+                        DetectionName = $"Executable/JAR Entry in WinRAR ArcHistory: {Path.GetFileName(trimmed)}",
+                        FindingTitle = $"Executable/JAR Entry in WinRAR ArcHistory: {Path.GetFileName(trimmed)}",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = Severity.Low,
+                        EvidenceStrength = EvidenceStrength.Weak,
+                        Confidence = ConfidenceLevel.Medium,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "Registry:WinRAR",
+                        FilePath = trimmed,
+                        Interpretation = $"WinRAR ArcHistory references non-archive executable/JAR path '{trimmed}'.",
+                        AlternativeLegitimateExplanations = "Opening an executable Java JAR or self-extracting installer in WinRAR to browse assets.",
+                        WhatIsProven = "WinRAR recorded this file path in user history.",
+                        WhatIsNotProven = "Does not prove execution or cheat behavior.",
+                        RecommendedReview = "Check whether the referenced file matches any cheat artifact."
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    internal static void CheckDisallowedCertificates(List<FindingRecord> findings)
+    {
+        try
+        {
+            using var store = new X509Store(StoreName.Disallowed, StoreLocation.CurrentUser);
+            store.Open(OpenFlags.ReadOnly);
+            if (store.Certificates.Count > 0)
+            {
+                var subjects = store.Certificates.Cast<X509Certificate2>()
+                    .Take(5)
+                    .Select(c => c.GetNameInfo(X509NameType.SimpleName, false))
+                    .Where(s => !string.IsNullOrWhiteSpace(s))
+                    .ToList();
+
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-DISALLOWED-CERTS",
+                    DetectionName = $"Untrusted/Disallowed Certificates in CurrentUser Store ({store.Certificates.Count})",
+                    FindingTitle = $"Untrusted/Disallowed Certificates in CurrentUser Store ({store.Certificates.Count})",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Informational,
+                    Severity = Severity.Informational,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "CertificateStore:Disallowed",
+                    Interpretation = $"User Disallowed certificate store contains {store.Certificates.Count} revoked/blocked certificate(s): {string.Join(", ", subjects)}.",
+                    AlternativeLegitimateExplanations = "Windows Update Certificate Revocation List (CTL) sync or revoked third-party software certs.",
+                    WhatIsProven = "Disallowed certificates exist in CurrentUser store.",
+                    WhatIsNotProven = "Does not indicate user tampering without matching specific security-tool publishers.",
+                    RecommendedReview = "Informational check: confirm no screenshare tool signer certificate was manually blocked."
+                });
+            }
+        }
+        catch { }
+    }
+
+    internal static void CheckDefenderExclusions(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            using var excl = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths");
+            if (excl == null) return;
+
+            var userExclusions = new List<string>();
+            foreach (var name in excl.GetValueNames())
+            {
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                string lower = name.ToLowerInvariant();
+                if (lower.Contains(@"\users\") || lower.Contains(@"\downloads") || lower.Contains(@"\temp") ||
+                    lower.Contains(@"\desktop") || lower.Contains(@".minecraft") || lower.Contains("cheat"))
+                {
+                    userExclusions.Add(name);
+                }
+            }
+
+            if (userExclusions.Count > 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-DEFENDER-EXCLUSION",
+                    DetectionName = $"User/Staging Microsoft Defender Exclusion(s) ({userExclusions.Count})",
+                    FindingTitle = $"User/Staging Microsoft Defender Exclusion(s) ({userExclusions.Count})",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "Registry:DefenderExclusions",
+                    FilePath = userExclusions[0],
+                    Interpretation = $"Windows Defender path exclusions include user-writable/game directories: {string.Join("; ", userExclusions.Take(5))}.",
+                    AlternativeLegitimateExplanations = "Player excluded .minecraft or modding workspace for FPS/build performance.",
+                    WhatIsProven = "Listed paths are excluded from Microsoft Defender scanning.",
+                    WhatIsNotProven = "Exclusions alone do not prove presence or execution of cheat binaries.",
+                    RecommendedReview = "Inspect excluded directories for hidden or packed executables."
+                });
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("Windows Defender Exclusions registry key requires Administrator privileges.");
+        }
+        catch (System.Security.SecurityException)
+        {
+            limitations.Add("Windows Defender Exclusions registry key requires Administrator privileges.");
+        }
+        catch { }
+    }
+
+    private static bool TryExtractXmlDataTime(string xml, string dataName, out DateTime utcTime)
+    {
+        utcTime = default;
+        string needle = $"Name='{dataName}'>";
+        int idx = xml.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+        if (idx < 0)
+        {
+            needle = $"Name=\"{dataName}\">";
+            idx = xml.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+        }
+        if (idx < 0) return false;
+        int start = idx + needle.Length;
+        int end = xml.IndexOf('<', start);
+        if (end <= start) return false;
+        return DateTime.TryParse(xml[start..end], null, System.Globalization.DateTimeStyles.AdjustToUniversal, out utcTime);
+    }
+
+    private static readonly IntPtr HKEY_LOCAL_MACHINE = unchecked((IntPtr)0x80000002);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegOpenKeyExW(IntPtr hKey, string lpSubKey, uint ulOptions, int samDesired, out IntPtr phkResult);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegQueryInfoKeyW(
+        IntPtr hKey,
+        IntPtr lpClass,
+        IntPtr lpcchClass,
+        IntPtr lpReserved,
+        IntPtr lpcSubKeys,
+        IntPtr lpcbMaxSubKeyLen,
+        IntPtr lpcbMaxClassLen,
+        IntPtr lpcValues,
+        IntPtr lpcbMaxValueNameLen,
+        IntPtr lpcbMaxValueLen,
+        IntPtr lpcbSecurityDescriptor,
+        out long lpftLastWriteTime);
+
+    [DllImport("advapi32.dll")]
+    private static extern int RegCloseKey(IntPtr hKey);
+
+    private static DateTimeOffset? TryGetRegistryKeyLastWriteUtc(IntPtr rootHive, string subKey)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        if (RegOpenKeyExW(rootHive, subKey, 0, 0x20019 /* KEY_READ */, out IntPtr hKey) != 0)
+            return null;
+        try
+        {
+            if (RegQueryInfoKeyW(hKey, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                    IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out long ft) == 0 && ft > 0)
+            {
+                return DateTimeOffset.FromFileTime(ft).ToUniversalTime();
+            }
+            return null;
+        }
+        finally
+        {
+            _ = RegCloseKey(hKey);
+        }
+    }
+
+    internal static void CheckCriticalTelemetryServices(List<FindingRecord> findings, List<string> limitations)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        string[] services = { "SysMain", "EventLog", "DPS", "PcaSvc" };
+        IntPtr scm = OpenSCManagerW(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
+        if (scm == IntPtr.Zero)
+        {
+            limitations.Add("Service Control Manager query unavailable.");
+            return;
+        }
+
+        try
+        {
+            foreach (var svcName in services)
+            {
+                IntPtr hSvc = OpenServiceW(scm, svcName, 0x0004 /* SERVICE_QUERY_STATUS */);
+                if (hSvc == IntPtr.Zero) continue;
+
+                try
+                {
+                    int needed = 0;
+                    var status = new SERVICE_STATUS_PROCESS();
+                    if (QueryServiceStatusEx(hSvc, 0 /* SC_STATUS_PROCESS_INFO */, ref status, Marshal.SizeOf<SERVICE_STATUS_PROCESS>(), out needed))
+                    {
+                        if (status.dwCurrentState == 1 /* SERVICE_STOPPED */)
+                        {
+                            bool criticalEvent = svcName.Equals("EventLog", StringComparison.OrdinalIgnoreCase);
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
+                                DetectionName = $"Windows Forensic Telemetry Service Stopped: {svcName}",
+                                FindingTitle = $"Windows Forensic Telemetry Service Stopped: {svcName}",
+                                Category = FindingCategory.ExecutionArtifacts,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = criticalEvent ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                                Severity = criticalEvent ? Severity.High : Severity.Medium,
+                                EvidenceStrength = criticalEvent ? EvidenceStrength.Strong : EvidenceStrength.Weak,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                EvidenceSource = "ServiceControlManager",
+                                Interpretation = $"Windows service '{svcName}' is currently STOPPED (dwCurrentState=1). Stopped SysMain disables Prefetch recording; stopped PcaSvc/DPS/EventLog limits execution logs.",
+                                AlternativeLegitimateExplanations = "Windows debloat/gaming optimization scripts frequently stop SysMain (Superfetch) and DPS.",
+                                WhatIsProven = $"Service '{svcName}' is in SERVICE_STOPPED state at scan time.",
+                                WhatIsNotProven = "A stopped SysMain or DPS service does NOT prove cheat execution or deliberate tampering.",
+                                RecommendedReview = "Check PowerShell history and Startup/Services start type for intentional disabling."
+                            });
+                        }
+                    }
+                }
+                finally
+                {
+                    _ = CloseServiceHandle(hSvc);
+                }
+            }
+        }
+        finally
+        {
+            _ = CloseServiceHandle(scm);
+        }
+    }
+
+    internal static void CheckUrlZonesAndBrowserPolicies(List<FindingRecord> findings)
+    {
+        // ZoneMap Restricted Domains (Zone = 4) & Enterprise Browser URLBlocklist
+        foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
+        {
+            foreach (var baseSub in new[]
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains",
+                @"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings\ZoneMap\Domains"
+            })
+            {
+                try
+                {
+                    using var domains = hive.OpenSubKey(baseSub);
+                    if (domains == null) continue;
+                    foreach (var dom in domains.GetSubKeyNames())
+                    {
+                        if (!WatchedHostsDomains.Any(w => dom.Equals(w, StringComparison.OrdinalIgnoreCase) || dom.EndsWith("." + w, StringComparison.OrdinalIgnoreCase)))
+                            continue;
+                        using var dk = domains.OpenSubKey(dom);
+                        if (dk == null) continue;
+                        bool isRestricted = (dk.GetValue("*") is int s && s == 4) || (dk.GetValue("https") is int hs && hs == 4);
+                        if (isRestricted)
+                        {
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "ANTIFORENSIC-ZONEMAP-BLOCK",
+                                DetectionName = $"Security/Mod Domain Forced to Restricted Zone (Zone=4): {dom}",
+                                FindingTitle = $"Security/Mod Domain Forced to Restricted Zone: {dom}",
+                                Category = FindingCategory.NetworkAnomaly,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                EvidenceSource = $"Registry:{hive.Name}",
+                                FilePath = dom,
+                                Interpretation = $"Windows Internet Settings ZoneMap places '{dom}' into Restricted Sites (Zone 4).",
+                                AlternativeLegitimateExplanations = "Corporate IE/Windows security baseline policy.",
+                                WhatIsProven = $"ZoneMap value 4 exists for {dom}.",
+                                WhatIsNotProven = "Does not prove malicious intent.",
+                                RecommendedReview = "Check whether downloads or verification links are blocked by local Internet Zones."
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        string[] browserPolicyRoots =
+        {
+            @"SOFTWARE\Policies\Google\Chrome\URLBlocklist",
+            @"SOFTWARE\Policies\Microsoft\Edge\URLBlocklist",
+            @"SOFTWARE\Policies\BraveSoftware\Brave\URLBlocklist"
+        };
+        foreach (var polPath in browserPolicyRoots)
+        {
+            try
+            {
+                using var k = Registry.LocalMachine.OpenSubKey(polPath);
+                if (k == null) continue;
+                foreach (var vn in k.GetValueNames())
+                {
+                    string entry = k.GetValue(vn)?.ToString() ?? string.Empty;
+                    if (WatchedHostsDomains.Any(w => entry.Contains(w, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "ANTIFORENSIC-BROWSER-URLBLOCK",
+                            DetectionName = $"Browser Enterprise URLBlocklist Blocks Security/Mod Domain: {entry}",
+                            FindingTitle = $"Browser URLBlocklist Blocks Domain: {entry}",
+                            Category = FindingCategory.NetworkAnomaly,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.Suspicious,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = "Registry:URLBlocklist",
+                            FilePath = entry,
+                            Interpretation = $"Browser URLBlocklist policy ({polPath}) blocks '{entry}'.",
+                            AlternativeLegitimateExplanations = "Enterprise or parental browser policy.",
+                            WhatIsProven = "Registry URLBlocklist contains matching domain pattern.",
+                            WhatIsNotProven = "Does not establish cheating.",
+                            RecommendedReview = "Confirm why security/mod domain is blocked in browser policy."
+                        });
+                    }
+                }
+            }
+            catch { }
+        }
+    }
+
+    internal static void CheckConsoleHostHistoryTampering(List<FindingRecord> findings)
+    {
+        try
+        {
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string histPath = Path.Combine(appData, @"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt");
+            if (File.Exists(histPath))
+            {
+                var attrs = File.GetAttributes(histPath);
+                if ((attrs & FileAttributes.ReadOnly) != 0 || (attrs & FileAttributes.Hidden) != 0)
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-POWERSHELL-HISTORY-TAMPERING",
+                        DetectionName = "PowerShell ConsoleHost_history.txt Marked ReadOnly/Hidden",
+                        FindingTitle = "PowerShell ConsoleHost_history.txt Marked ReadOnly/Hidden",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "FileSystem:PSReadLine",
+                        FilePath = histPath,
+                        Interpretation = $"PSReadLine history file carries attributes '{attrs}', preventing new PowerShell commands from being logged or hiding history.",
+                        AlternativeLegitimateExplanations = "User deliberately freezing PowerShell history for privacy.",
+                        WhatIsProven = $"File attributes on ConsoleHost_history.txt include {attrs}.",
+                        WhatIsNotProven = "Does not prove cheat commands were executed.",
+                        RecommendedReview = "Clear ReadOnly/Hidden inspection or correlate with Event Logs."
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS_PROCESS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+        public uint dwProcessId;
+        public uint dwServiceFlags;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenSCManagerW(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr OpenServiceW(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool QueryServiceStatusEx(IntPtr hService, int InfoLevel, ref SERVICE_STATUS_PROCESS lpBuffer, int cbBufSize, out int pcbBytesNeeded);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+}

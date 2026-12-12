@@ -1,56 +1,49 @@
-# Architecture — Standalone Windows Minecraft Forensic Suite
+# Architecture — Standalone Windows CMD Minecraft Forensic Tool
 
 ## 1. System Overview
 
-**Minecraft SS Forensics** is a standalone, offline-first forensic investigation tool for Windows 10 and 11. Built to audit competitive Minecraft players during screenshare (SS) investigations, it operates with strict consent gates, non-invasive read-only data collection, and cryptographic integrity protection.
+**Minecraft SS Forensics** is a standalone, offline-first **CMD-only** forensic investigation tool for Windows 10 and 11. Built to audit competitive Minecraft sessions during screenshare (SS) checks, it operates from Windows CMD or PowerShell with strict consent gates, read-only data collection, validated evidence-graph correlation, and cryptographic integrity sealing.
 
-The suite consists of two specialized binaries:
-1. **`MinecraftSsForensics.exe` (Scanner)**: Player-facing application that collects consented local forensic evidence, correlates multiple telemetry layers, and produces an immutable, cryptographically sealed report.
-2. **`MinecraftSsForensics.Viewer.exe` (Viewer)**: Staff-facing forensic workstation that opens, verifies the seal, searches, filters, and renders complete audit findings without internet access.
+The distribution ships one self-contained Windows console executable:
+- **`MinecraftSsForensics.exe`**: Unified CMD scanner, verifier (`verify`), and inspector (`inspect`), plus interactive terminal interface with zero desktop GUI dependencies.
 
 ```mermaid
 flowchart TD
-    subgraph Host["Target Windows Workstation (Player PC)"]
-        PlayerUI["Player Scanner (MinecraftSsForensics.exe)"]
-        Consent["Consent Gate (Opt-in Scopes: Filesystem, Executions, Registry, USB, Browser)"]
+    subgraph Host["Target Windows Workstation (CMD / PowerShell)"]
+        PlayerCLI["Unified CMD Executable (MinecraftSsForensics.exe)"]
+        Consent["Explicit Consent Gate (--consent / Interactive Y/N)"]
         
-        subgraph CoreEngine["Forensic Collection Engine"]
-            FileCollector["File & Mods Scanner (Multi-Volume, $I/$R Recycle Bin, Deep Hash)"]
-            ProcCollector["Process & Memory Auditor (javaw.exe, Modules, Authenticode)"]
-            HistCollector["Historical Execution (Prefetch SCCA/MAM, BAM/DAM DOS Translation)"]
-            RegCollector["Registry Scanner (UserAssist 72-Byte FILETIME, RecentDocs UTF-16LE)"]
-            UsbCollector["USB History (USBSTOR + SetupAPI.dev.log Correlation)"]
-            BrowserCollector["Browser History (SQLite WebKit Epoch, Known Cheat Domains Only)"]
-            ServiceCollector["Services & Drivers (Event ID 7045, WinVerifyTrust)"]
-            BytecodeAnalyzer["Static Bytecode Analyzer (Constant Pool Methodrefs & Mixins)"]
+        subgraph CoreEngine["Forensic Collection & Analysis Engine"]
+            ModCollector["Mod & Nested Archive Inspector (Depth<=4, Polyglot, Provenance, Bytecode)"]
+            ProcCollector["Process, Handle & Memory Auditor (PEB x64/WoW64, Handles, Bounded RAM Strings)"]
+            FileCollector["Staging, PE Binary & NTFS ADS Scanner (Downloads, Desktop, Temp, $Recycle.Bin)"]
+            HistCollector["Historical Execution (Prefetch MAM, BAM/DAM DOS Paths, PSReadLine)"]
+            RegCollector["Registry, Anti-Forensics & Network (UserAssist, Event 104/1102/4616, IFEO, Hosts, DNS)"]
+            ServiceCollector["Services & Drivers (Event 7045, BYOVD/Input Profiles, WinVerifyTrust)"]
+            BrowserCollector["Chromium History (Opt-In Only: --browser, Known Cheat Domains)"]
         end
 
-        subgraph Correlation["Correlation & Policy Layer"]
-            Correlator["Evidence Correlation Engine (8 Software States, 9 Evidence States)"]
-            PolicyEngine["Gamemode Policy Engine (Casual, Competitive, Strict HCF)"]
-            SealValidator["Report Integrity Validator (SHA256-CANONICAL-V2 Recursive Normalizer)"]
+        subgraph Correlation["Graph Correlation & Policy Engine"]
+            Correlator["EvidenceGraph & Correlation Engine"]
+            PolicyEngine["Gamemode Policy Engine"]
+            SealValidator["ReportIntegrityValidator (SHA256-CANONICAL-V2)"]
         end
 
-        subgraph Export["Sealed Forensic Artifacts"]
-            JsonArtifact["Report File (.json with SHA256-CANONICAL-V2 Seal)"]
-            HtmlArtifact["Self-Contained Offline HTML (.html with XSS Escaping)"]
-            MdArtifact["Diagnostic Markdown (.md for LLM Analysis)"]
+        subgraph Export["CMD Summary & Sanitized Artifacts"]
+            TerminalOut["Terminal Renderer (Findings, Coverage, Limitations)"]
+            JsonArtifact["Sealed JSON (.json)"]
+            TxtArtifact["Plain Text (.txt)"]
+            CsvArtifact["RFC-4180 CSV (.csv)"]
+            MdHtml["Markdown / HTML (.md / .html)"]
         end
     end
 
-    subgraph StaffStation["Staff Review Station (Offline / Remote)"]
-        StaffUI["Staff Report Viewer (MinecraftSsForensics.Viewer.exe)"]
-        VerifySeal["Re-Compute & Validate SHA256-CANONICAL-V2 Seal"]
-    end
-
-    PlayerUI --> Consent
+    PlayerCLI --> Consent
     Consent --> CoreEngine
     CoreEngine --> Correlation
     Correlator --> PolicyEngine
     PolicyEngine --> SealValidator
     SealValidator --> Export
-    JsonArtifact -->|Manual Discord / Ticket Send| StaffUI
-    StaffUI --> VerifySeal
 ```
 
 ---
@@ -120,4 +113,4 @@ To prevent offline report tampering (e.g., players editing JSON to delete detect
    - ISO 8601 UTC timestamps formatted to `yyyy-MM-ddTHH:mm:ss.fffffffZ`.
    - White-space stripped to zero indentation.
 3. **Verification**:
-   - The Staff Viewer strips the seal container, reconstructs the canonical normalized string, recomputes the SHA-256 hash, and compares digests in constant time (`CryptographicOperations.FixedTimeEquals`).
+   - Staff run `MinecraftSsForensics.exe verify <report.json>` (or option `[V]` inside interactive CMD mode) to reconstruct the canonical JSON representation, recompute the SHA-256 digest, and compare hashes in constant time (`CryptographicOperations.FixedTimeEquals`).

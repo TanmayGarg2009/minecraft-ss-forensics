@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using MinecraftSsForensics.Scanner.Cheats;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Process;
 
@@ -104,12 +105,29 @@ public class ServiceAndDriverScanner
                     string cleanPath = imagePath.Trim().Trim('"');
                     if (cleanPath.StartsWith(@"\??\")) cleanPath = cleanPath[4..];
                     if (cleanPath.StartsWith(@"\\?\")) cleanPath = cleanPath[4..];
+                    if (cleanPath.StartsWith(@"system32\", StringComparison.OrdinalIgnoreCase) ||
+                        cleanPath.StartsWith(@"SysWOW64\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cleanPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), cleanPath);
+                    }
+                    else if (cleanPath.StartsWith(@"\SystemRoot\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cleanPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), cleanPath[@"\SystemRoot\".Length..]);
+                    }
 
                     // Check if service executable resides in a user-writable directory
                     string lowerPath = cleanPath.ToLowerInvariant();
+                    string lowerKey = subKeyName.ToLowerInvariant();
+                    string lowerBase = Path.GetFileNameWithoutExtension(lowerPath);
                     bool isUserDir = userWritablePatterns.Any(p => lowerPath.Contains(p));
 
-                    if (isUserDir)
+                    var reviewDrv = CheatDetectionDatabase.KnownReviewDrivers.FirstOrDefault(d =>
+                        lowerKey.Equals(d.Token, StringComparison.OrdinalIgnoreCase) ||
+                        lowerBase.Equals(d.Token, StringComparison.OrdinalIgnoreCase) ||
+                        lowerBase.StartsWith(d.Token, StringComparison.OrdinalIgnoreCase) ||
+                        lowerKey.StartsWith(d.Token, StringComparison.OrdinalIgnoreCase));
+
+                    if (isUserDir || reviewDrv.Token != null)
                     {
                         var record = new ServiceOrDriverRecord
                         {
@@ -118,7 +136,7 @@ public class ServiceAndDriverScanner
                             ImagePath = cleanPath,
                             ServiceType = serviceType,
                             StartType = startType,
-                            IsInUserDirectory = true,
+                            IsInUserDirectory = isUserDir,
                             Source = "Registry:Services"
                         };
 
@@ -135,7 +153,7 @@ public class ServiceAndDriverScanner
                         records.Add(record);
 
                         // If an unsigned or untrusted driver or service is registered in a user directory, flag as suspicious
-                        if (!record.IsTrustedSignature)
+                        if (isUserDir && !record.IsTrustedSignature)
                         {
                             findings.Add(new FindingRecord
                             {
@@ -163,6 +181,36 @@ public class ServiceAndDriverScanner
                                 RecommendedReview = "Examine binary exports and driver certificate.",
                                 EvidenceStrengtheningFinding = "Service ImagePath matches a known vulnerable driver hash (e.g. gdrv.sys, mhyprot2.sys, kprocesshacker.sys).",
                                 EvidenceWeakeningFinding = "Service belongs to an established software vendor and is signed with a valid certificate."
+                            });
+                        }
+
+                        bool isInboxMicrosoft = record.IsTrustedSignature &&
+                            (record.SignerSubject?.Contains("Microsoft", StringComparison.OrdinalIgnoreCase) ?? false);
+
+                        if (reviewDrv.Token != null && !isInboxMicrosoft)
+                        {
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = reviewDrv.IsByovd ? "DRV-KNOWN-BYOVD-DRIVER" : "DRV-INPUT-MACRO-DRIVER",
+                                DetectionName = $"{(reviewDrv.IsByovd ? "Potentially Vulnerable (BYOVD) Driver" : "Virtual/Filter Input Driver")} Registered: {subKeyName}",
+                                FindingTitle = $"{(reviewDrv.IsByovd ? "Potentially Vulnerable (BYOVD) Driver" : "Virtual/Filter Input Driver")} Registered: {subKeyName}",
+                                Category = FindingCategory.ProcessInjection,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = reviewDrv.IsByovd ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
+                                Severity = reviewDrv.IsByovd ? Severity.Medium : Severity.Low,
+                                EvidenceStrength = EvidenceStrength.Weak,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                EvidenceSource = "Registry:Services",
+                                FilePath = cleanPath,
+                                Interpretation = $"Registered service/driver '{subKeyName}' matched known driver review profile: {reviewDrv.Description}. Signed={record.IsTrustedSignature}.",
+                                TechnicalExplanation = $"Service ImagePath='{cleanPath}', Signer='{record.SignerSubject ?? "None"}', StartType={startType}.",
+                                AlternativeLegitimateExplanations = reviewDrv.IsByovd
+                                    ? "Official hardware monitoring, RGB software, or OEM BIOS update utility (e.g., MSI Afterburner, FanControl, Gigabyte Control Center)."
+                                    : "Standard gamepad remapper (DS4Windows/ViGEm), multi-keyboard tool, or accessibility software.",
+                                WhatIsProven = $"Service '{subKeyName}' is registered in Windows Service Control Manager.",
+                                WhatIsNotProven = "Driver registration on Windows does NOT prove malicious exploitation or Minecraft macro/cheat usage.",
+                                RecommendedReview = "Verify whether legitimate peripheral or hardware monitoring utility explains this driver."
                             });
                         }
                     }

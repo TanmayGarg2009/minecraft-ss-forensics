@@ -32,6 +32,41 @@ public class CompositeModVerifier : IModVerifier
         AllowNetworkRequests = allowNetworkRequests;
     }
 
+    public async Task PreloadBatchVerificationsAsync(IEnumerable<DiscoveredMod> mods, CancellationToken ct = default)
+    {
+        if (!AllowNetworkRequests)
+            return;
+
+        var uncached = new List<DiscoveredMod>();
+        foreach (var mod in mods)
+        {
+            if (string.IsNullOrEmpty(mod.Hashes.Sha256) || _cache.TryGet(mod.Hashes.Sha256, out _))
+                continue;
+            uncached.Add(mod);
+        }
+
+        if (uncached.Count == 0)
+            return;
+
+        try
+        {
+            var batchMap = await _modrinth.VerifyBatchByHashesAsync(uncached, ct);
+            foreach (var mod in uncached)
+            {
+                if (!string.IsNullOrEmpty(mod.Hashes.Sha512) &&
+                    !string.IsNullOrEmpty(mod.Hashes.Sha256) &&
+                    batchMap.TryGetValue(mod.Hashes.Sha512, out var verResult))
+                {
+                    _cache.Set(mod.Hashes.Sha256, verResult);
+                }
+            }
+        }
+        catch
+        {
+            // Per-mod verification path remains intact as fallback
+        }
+    }
+
     public async Task<ModVerificationResult> VerifyModAsync(DiscoveredMod mod, CancellationToken ct = default)
     {
         // 1. Check if archive is invalid/unreadable

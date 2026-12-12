@@ -4,9 +4,9 @@ SSing Tool is a Windows user-mode evidence collection and correlation applicatio
 
 ## Supported methods
 
-- Process inspection using Windows process APIs and WMI where available. Captures a targeted set of processes, not a complete system inventory. Minecraft classification requires a known game/client process name or recognized Minecraft/loader launch marker on Java command lines; other launchers or obfuscated/custom launch configurations may be missed.
-- Loaded module enumeration through .NET process module APIs. Collection can be denied, partial, or unavailable across bitness/protected-process boundaries. Hashing and file metadata are best-effort. A module present in a process is not proof of malicious intent.
-- Optional bounded read-only scanning of private executable virtual-memory regions for `MZ` PE headers. It can miss manual mapping that removes/relocates headers, may encounter access limitations, and does not inspect or dump arbitrary memory. It does not establish what code did.
+- Process inspection using Windows process APIs, WMI, and PEB (`x64`/`WoW64`) fallback where available, plus `@argfile` and Java environment-variable inspection. Captures a targeted set of processes, not a complete system inventory. Minecraft classification requires a known game/client process name or recognized Minecraft/loader launch marker on Java command lines; obfuscated or non-standard launchers may be missed.
+- Loaded module enumeration through .NET `Process.Modules` and bounded open-handle enumeration via `NtQuerySystemInformation`. Collection can be denied, partial, or unavailable across bitness/protected-process boundaries. A module or open handle is not proof of cheating.
+- Bounded read-only virtual-memory probes: private executable `MZ` header check plus opt-outable (`--skip-string-scan`) printable ASCII/UTF-16 scan (`<= 128 MB`, timeout-guarded) for high-specificity cheat indicators. Memory strings can originate from server chat, MOTDs, logs, or normal libraries, and manual mappers that wipe headers or encrypt strings can evade detection.
 - Java agent and launch-argument observation. Startup arguments do not prove the agent file existed, loaded successfully, or changed game behavior. Dynamically attached agents may have no startup argument.
 - Mod metadata and static archive/class constant-pool inspection. This can identify loader metadata and known strings/classes, but obfuscation causes misses and benign references can cause false positives. A mod installed in a profile is not proof it loaded in a match.
 - Windows Prefetch/BAM/PCA/registry and service/driver collection where implemented and accessible. These sources are incomplete, configuration-dependent, and may be absent, malformed, permission-limited, stale, or ambiguous. Their absence does not prove deletion or non-execution.
@@ -19,9 +19,9 @@ SSing Tool is a Windows user-mode evidence collection and correlation applicatio
 - Universal cheat, malware, injector, rootkit, kernel, hypervisor, hidden-process, or manually mapped code detection.
 - Proof that a feature was toggled or used during a match from a file, mod, string, hash, parent process, Java agent argument, unsigned module, browser visit, or historical OS record alone.
 - Comprehensive class-level JVM telemetry, runtime method tracing, server-side game evidence, network packet capture, loaded-JAR verification, or dynamic attach-agent detection.
-- Complete NTFS USN/MFT/ADS forensic parsing or comprehensive Amcache/PCA/BAM coverage across all Windows versions.
-- HID/macro device identification or attribution of USB storage use to a specific application.
-- Online verification in CLI mode. GUI online verification is opt-in and limited to configured mod hash providers.
+- Complete NTFS USN journal `$UsnJrnl` record parsing or full Amcache/ShimCache parsing across all Windows versions.
+- HID/macro device identification or attribution of USB storage use or virtual input drivers to a specific application.
+- Online verification unless explicitly enabled via `--online` (or interactive prompt); external verification relies on third-party Modrinth hash availability.
 - Guaranteed removal of temporary files after abrupt process termination or system failure.
 
 ## Verdict interpretation

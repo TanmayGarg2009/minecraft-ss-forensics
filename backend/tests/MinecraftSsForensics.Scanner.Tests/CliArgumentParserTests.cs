@@ -42,4 +42,40 @@ public class CliArgumentParserTests
             Assert.NotEmpty(result.ErrorMessage);
         }
     }
+
+    [Fact]
+    public void Parse_AllFormat_IncludesPlainTextAndSupportedExporters()
+    {
+        var result = ScanCliOptions.Parse(new[] { "scan", "--consent", "--format", "all" });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Options);
+        Assert.Contains("txt", result.Options.Formats);
+        Assert.Contains("json", result.Options.Formats);
+        Assert.Contains("csv", result.Options.Formats);
+        Assert.Contains("markdown", result.Options.Formats);
+        Assert.Contains("html", result.Options.Formats);
+    }
+
+    [Fact]
+    public void Parse_SupportsOnlineBrowserPolicyAndSkipSwitches()
+    {
+        var result = ScanCliOptions.Parse(new[]
+        {
+            "scan", "--consent", "--mode", "QUICK", "--policy", "Sword PvP",
+            "--format", "json,txt", "--online", "--browser",
+            "--skip-string-scan", "--skip-anti-forensics", "--quiet"
+        });
+
+        Assert.True(result.Success);
+        Assert.NotNull(result.Options);
+        Assert.Equal("QUICK", result.Options.ScanMode);
+        Assert.Equal("Sword PvP", result.Options.Gamemode);
+        Assert.Equal(new[] { "json", "txt" }, result.Options.Formats);
+        Assert.True(result.Options.EnableOnlineVerification);
+        Assert.True(result.Options.IncludeBrowserHistory);
+        Assert.True(result.Options.SkipStringScan);
+        Assert.True(result.Options.SkipAntiForensics);
+        Assert.True(result.Options.Quiet);
+    }
 }

@@ -1,78 +1,62 @@
-# Player Guide — Running a Forensic Scan
+# Player Guide — Running a CMD Forensic Scan
 
-Welcome to the **Minecraft SS Forensics** player guide. This document explains how to download, review, run, and export your forensic report when requested by server staff or tournament referees.
+Welcome to the **Minecraft SS Forensics** player guide. This document explains how to download, verify, run, and export your forensic report from Windows CMD or PowerShell when requested by server staff or tournament referees.
 
 ---
 
 ## 1. Prerequisites
 
 - **Operating System**: Windows 10 or Windows 11 (64-bit).
-- **Permissions**: Standard User (No administrator privileges required for basic scans; elevated privileges enable full system prefetch and driver audits).
-- **Network**: Internet connection is completely optional (offline scans are fully supported).
+- **Permissions**: Standard User (No administrator privileges required for basic scans; running CMD/PowerShell as Administrator enables `C:\Windows\Prefetch`, `Security` Event Log 1102/4616, and Defender exclusion visibility).
+- **Network**: Internet connection is optional (`--online` Modrinth hash verification is strictly opt-in).
 
 ---
 
-## 2. Launching the Scanner
+## 2. Launching the CMD Scanner
 
-You can run the scanner using the pre-compiled graphical executable, the verified PowerShell one-line launcher, or via the headless command line.
+**Minecraft SS Forensics** runs purely in CMD / PowerShell with zero desktop GUI windows.
 
-### Option A: Direct Executable Launch (GUI)
-1. Download `MinecraftSsForensics.exe` from the official release page.
-2. Double-click `MinecraftSsForensics.exe` to launch.
-3. If Windows SmartScreen displays an *Unrecognized App* banner:
-   - Click **More info**.
-   - Click **Run anyway**.
-   *(This occurs because community open-source releases do not hold costly commercial EV code-signing certificates).*
-
-### Option B: Verified PowerShell One-Line Launcher
-Open Windows PowerShell (Run as Administrator recommended for full prefetch access) and paste:
+### Option A: Verified PowerShell One-Line Download & Scan Command
+Open Windows PowerShell (Run as Administrator recommended for full Prefetch/Event Log visibility) and paste:
 
 ```powershell
-& { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:TEMP\MinecraftForensics"; New-Item -ItemType Directory -Path $dir -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $shaUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256"; $exeUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe"; Write-Host "Fetching integrity manifest..." -ForegroundColor Cyan; $expected = ([regex]'[0-9a-fA-F]{64}').Match((New-Object System.Net.WebClient).DownloadString($shaUrl)).Value.ToLowerInvariant(); Write-Host "Connecting to download stream..." -ForegroundColor Cyan; $req = [System.Net.HttpWebRequest]::Create($exeUrl); $res = $req.GetResponse(); $total = $res.ContentLength; $stream = $res.GetResponseStream(); $fs = [System.IO.File]::Create($exe); $buffer = New-Object byte[] 131072; $downloaded = 0; $sw = [System.Diagnostics.Stopwatch]::StartNew(); $lastUpdate = 0; while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { $fs.Write($buffer, 0, $read); $downloaded += $read; if ($sw.ElapsedMilliseconds - $lastUpdate -gt 250) { $lastUpdate = $sw.ElapsedMilliseconds; $pct = [math]::Round(($downloaded / $total) * 100, 1); $speed = if ($sw.Elapsed.TotalSeconds -gt 0) { ($downloaded / 1MB) / $sw.Elapsed.TotalSeconds } else { 0 }; $eta = if ($speed -gt 0) { [math]::Round((($total - $downloaded) / 1MB) / $speed) } else { 0 }; $curMb = [math]::Round($downloaded / 1MB, 1); $totMb = [math]::Round($total / 1MB, 1); $spdMb = [math]::Round($speed, 1); Write-Progress -Activity "Downloading Minecraft SS Forensics ($totMb MB)" -Status "$pct% ($curMb MB / $totMb MB) at $spdMb MB/s - ETA: ${eta}s" -PercentComplete $pct } }; $fs.Close(); $stream.Close(); $res.Close(); Write-Progress -Activity "Downloading Minecraft SS Forensics" -Completed; Write-Host "Verifying SHA-256 integrity..." -ForegroundColor Cyan; if ((Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expected) { Write-Host "SHA-256 Verified Authentic! Launching scanner..." -ForegroundColor Green; Start-Process -FilePath $exe } else { Write-Error "SHA-256 verification failed!" } }
+& { $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:LOCALAPPDATA\MinecraftSsForensics"; $out = "$env:USERPROFILE\Documents\SS_Reports"; New-Item -ItemType Directory -Path $dir,$out -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $sha = ([regex]'[0-9a-fA-F]{64}').Match((Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256" -UseBasicParsing).Content).Value.ToLowerInvariant(); if (-not $sha) { throw "Missing published SHA-256" }; Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe" -OutFile $exe -UseBasicParsing; if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Remove-Item $exe -Force; throw "SHA-256 verification failed" }; Write-Host "SHA-256 verified ($sha). Starting CMD scan..." -ForegroundColor Green; & $exe scan --consent --output $out --mode FULL --gamemode "Crystal PvP" --format "json,txt,csv" }
 ```
 
 > [!NOTE]
-> This command verifies the SHA-256 cryptographic hash of the downloaded binary before launching it. It never executes unverified remote code or uses `Invoke-Expression`.
+> This command verifies the SHA-256 cryptographic hash of the downloaded binary before running it. It never executes unverified remote code or uses `Invoke-Expression`.
 
-### Option C: Headless CLI Scanner
-For automated or script-driven investigations:
+### Option B: Interactive CMD Mode
+1. Download `MinecraftSsForensics.exe` (and `MinecraftSsForensics.exe.sha256` if verifying manually).
+2. Run `MinecraftSsForensics.exe` from CMD or PowerShell.
+3. Follow the interactive prompts to review consent, select scan mode (`QUICK` / `FULL`), choose the policy, choose optional opt-ins (`--browser`, `--online`), inspect findings via `[M]` / `[F]` / `[C]`, and export reports.
+
+### Option C: Direct Headless CLI Flags
+For scripted or one-command scans:
 ```cmd
-MinecraftSsForensics.exe scan --output C:\SS_Reports --mode FULL --gamemode "Crystal PvP" --format all
+MinecraftSsForensics.exe scan --consent --output C:\SS_Reports --mode FULL --gamemode "Crystal PvP" --format json,txt,csv,markdown
 ```
 
 ---
 
 ## 3. Configuring the Scan & Privacy Consent
 
-When the scanner opens, you will see the **Forensic Consent & Scope Gate**:
+Before collection starts (interactively or via `--consent`), you control the scope:
 
-1. **Review Scopes**:
-   - `Filesystem Scanning`: Scans standard Minecraft folders (`.minecraft/mods`), common launchers (Prism, Lunar, Badlion), Downloads, and Recycle Bin.
-   - `Running Processes`: Checks active `javaw.exe` instances, loaded modules, and working directories.
-   - `Historical Execution`: Audits Windows Prefetch and BAM/DAM records for execution timestamps.
-   - `USB History`: Audits USB storage device connection records.
-   - `Sensitive Browser Audit`: **Unchecked by default**. If enabled, scans only for specific cheat domains (`vape.gg`, `drip.gg`, etc.). General browsing history, passwords, and personal web traffic are never collected.
-2. **Select Policy Mode**:
-   - Choose the ruleset specified by your server (e.g., *Crystal PvP*, *Sword PvP*, *UHC*, or *Casual*).
-3. **Click Start Forensic Scan**.
+1. **Standard Local Scope**:
+   - Minecraft folders & nested JAR archives, active processes, JVM flags, open handles, bounded memory strings (opt out via `--skip-string-scan`), staging discovery (`Downloads`, `Desktop`, `%TEMP%`, `$Recycle.Bin`), Prefetch/BAM/UserAssist/PSReadLine, USB history, services/drivers, anti-forensic checks (`--skip-anti-forensics`), and offline DNS cache.
+2. **Optional Sensitive/Network Scopes (OFF by default)**:
+   - `Browser History` (`--browser`): Queries ONLY known cheat domains in local Chromium databases; never reads passwords, cookies, or general web traffic.
+   - `Online Mod Verification` (`--online`): Queries ONLY cryptographic mod file hashes (`SHA-512`) against Modrinth; never uploads local files or directories.
+3. **Policy Mode**: Choose the ruleset requested by staff (`Crystal PvP`, `Sword PvP`, `UHC`, or `Default`).
 
 ---
 
-## 4. Reviewing Results & Exporting Reports
+## 4. Reviewing Results & Sharing Reports
 
-Once the scan finishes:
-1. Review the executive summary cards:
-   - **Verdict**: Overall compliance with the selected policy.
-   - **Verified Mods**: Legitimately matched mods from Modrinth/CurseForge.
-   - **Unverified Artifacts**: Custom or modified JAR files requiring manual staff review.
-   - **Correlated Violations**: Any detected prohibited cheats or macro tools.
-2. Click **Export Report**:
-   - **Save Portable JSON (`.json`)**: Raw sealed forensic payload.
-   - **Save Interactive HTML (`.html`)**: Self-contained browser report with interactive sorting.
-   - **Save Findings CSV (`.csv`)**: Tabular findings formatted to RFC-4180 for spreadsheets.
-   - **Save Markdown (`.md`)**: Human- and LLM-readable structured summary.
-3. Save the file to your Desktop or Documents folder.
-4. Provide the exported report file to the staff member or tournament referee via Discord or your ticket system.
+Once the CMD scan completes:
+1. Review the printed console summary: verdict, collection outcomes, limitations/access denials, verified/unverified mods, and prioritized findings.
+2. Share the saved sanitized report (`.json` for cryptographic seal verification plus optional `.txt`, `.csv`, `.md`, or `.html`) via Discord or your ticket system.
 
 > [!TIP]
-> The exported `.json` file contains a cryptographic seal (`SHA256-CANONICAL-V2`). Do not open or modify the file in text editors, as altering any character will break the seal and flag the report as tampered.
+> The exported `.json` file contains a cryptographic seal (`SHA256-CANONICAL-V2`). Do not open and re-save `.json` in text editors, as modifying formatting or fields will break the seal during `MinecraftSsForensics.exe verify <report.json>`.

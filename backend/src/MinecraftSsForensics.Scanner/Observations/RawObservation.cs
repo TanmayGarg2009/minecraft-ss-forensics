@@ -29,7 +29,8 @@ public record RawObservation : IObservation
         long sizeBytes,
         string sha256,
         DateTimeOffset? modifiedUtc,
-        string provenance = "FileSystemDiscovery")
+        string provenance = "FileSystemDiscovery",
+        IDictionary<string, string>? extraProperties = null)
     {
         var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -41,6 +42,14 @@ public record RawObservation : IObservation
         if (modifiedUtc.HasValue)
         {
             dict["ModifiedUtc"] = modifiedUtc.Value.ToString("O");
+        }
+
+        if (extraProperties != null)
+        {
+            foreach (var kv in extraProperties)
+            {
+                dict[kv.Key] = kv.Value;
+            }
         }
 
         return new RawObservation

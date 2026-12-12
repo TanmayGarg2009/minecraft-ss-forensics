@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [3.0.0] - 2026-12-12
+
+### Pure CMD-Only Unified Tool, Deep Archive/PE/JVM Forensics & Anti-Forensic Telemetry
+This release unifies scanning, seal verification (`verify`), and report inspection (`inspect`) into a single 100% CMD-only Windows console executable (`MinecraftSsForensics.exe`), eliminates GUI/WPF shipping dependencies, and deepens static, process, staging, driver, DNS, and anti-forensic collection while upholding strict evidentiary boundaries.
+
+#### 1. 100% CMD-Only Architecture & Plain-Text Exporting
+- **Unified Console Executable**: Pure console `Exe` (`MinecraftSsForensics.exe`) offering interactive CMD menus (`[Y/N]` consent, `[M]/[F]/[C]` drill-down, `[V]` seal verification) and scriptable CLI verbs (`scan`, `verify`, `inspect`, `list-policies`).
+- **Control & Bidi Hardening**: Added `ConsoleReportRenderer.SanitizeForConsole` and `TxtReportExporter` (`.txt`) alongside sanitized `.json`, `.csv`, `.md`, and `.html` exporters.
+- **Consent & Opt-In Granularity**: Enforced `--consent` and explicit opt-ins (`--browser`, `--online`, `--skip-string-scan`, `--skip-anti-forensics`, `--mode`, `--policy`, `--format`).
+
+#### 2. Deep Archive, Provenance, & Mod Verification
+- **Confusable Unicode Normalization**: Extended `NormalizeUnicodeEvasion` across `FormKD`, zero-width/bidi/format characters, and Cyrillic/Greek homoglyph folding.
+- **Nested JARs & Polyglot Archives**: Added bounded recursive inspection (`depth <= 4`), local `PK` header delta polyglot detection, disguised magic probing, duplicate ZIP entry checks, embedded executable scanning, hollow-shell & fake-popular-mod heuristics, and versioned subfolder (`mods/<ver>/`) + concealed `.jar`/`.disabled` scanning.
+- **Bytecode Obfuscation & Security Primitives**: Added `NeedsReview` flagging for obfuscator markers and sensitive capabilities (`Runtime.exec`, webhooks, `defineClass`, Attach API, JDK namespace squatting) without falsely labeling obfuscation as cheating.
+- **Launcher Provenance & Modrinth Downloads**: Parsed offline `.pw.toml` and `minecraftinstance.json` provenance alongside `:Zone.Identifier`; flagged low-download (`< 2,000`) exact-hash Modrinth matches for manual review.
+
+#### 3. Process, Handle, PE Binary, Anti-Forensic & Driver Coverage
+- **JVM & PEB Expansion**: Added WoW64 PEB CWD + PEB command-line fallback, `@argfile` expansion, `-agentpath`/`-agentlib` (JDWP), `-Xbootclasspath`/`--patch-module`, `-Dfabric.addMods` inspection, `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS` scanning, `NtQuerySystemInformation` open-handle JAR tracking, bounded read-only memory string scanning (`<= 128 MB`), and post-launch mod modification checks (`MOD-MODIFIED-AFTER-LAUNCH`).
+- **Clean-Room PE & Staging Analyzer (`PeBinaryAnalyzer`)**: Parsed PE32/PE32+ import tables (`WriteProcessMemory`, `CreateRemoteThread`, `SendInput`, `JNI_GetCreatedJavaVMs`), section Shannon entropy, packer sections, clicker/stager scripts, and secondary NTFS Alternate Data Streams (`FindFirstStreamW`).
+- **Deep Bytecode & Library Tampering**: Extended `StaticBytecodeAnalyzer` with dynamic `Mixins.addConfiguration`, `ScriptEngine.eval`, and reflective `addUrlFwd` capabilities; added instance `libraries/*.jar` unexpected-manifest/cheat checks and `MANIFEST.MF` `Premain-Class`/`Agent-Class` inspection.
+- **Boot & Tamper Resilience**: Added `latest.log` `[CHAT]`/nickname cross-checking on read-only memory string hits, active cheat named-pipe detection (`\\.\pipe\`), HotSpot `hs_err_pid*.log` agent inspection, and process-hollowing/PE import filtering refinements (preventing false positives on benign MSVC CRT installers and GLFW input callbacks).
+- **Multi-Launcher Discovery, Batch Verification & Active Session Correlation**: Added SKlauncher, ATLauncher, TLauncher, Badlion, and LabyMod discovery plus runtime `--gameDir` ingestion from live `javaw.exe` command lines; added opt-in Modrinth batch `/v2/version_files` + `/v2/projects` verification with explicit consent binding; scoped `MOD-DUPLICATE-ID` per profile folder; tightened `Walksy Crystal Optimizer` aliases away from `WalksyLib`; wired EvidenceGraph finding-to-artifact provenance edges; and added triple-corroborated `PROC-CHEAT-CORROBORATED-ACTIVE` session linking.
+- **Anti-Forensics, Drivers & Offline DNS (`AntiForensicScanner`, `DnsCacheScanner`)**: Added `EnablePrefetcher` + post-boot key timestamp check, empty-Prefetch-when-enabled review, read-only `.pf` detection, read-only `ServiceControlManager` checks (`SysMain`, `EventLog`, `DPS`, `PcaSvc`), Event IDs `104`/`1102`/`4616`/`3079` (with boot grace/servicing filters), IFEO hooks, `SettingsPageVisibility`/`DisallowRun`/Firewall/`NotFileMru`/`USBSTOR` policies, `ZoneMap`/`URLBlocklist` blocks, `PSReadLine`/`latest.log` ReadOnly/Hidden tampering checks, `hosts` sinkholes, WinRAR `ArcHistory`, Disallowed certs, Defender exclusions, BYOVD/input filter driver review profiles, and offline `MSFT_DNSClientCache` matching.
+
+---
+
 ## [2.2.0] - 2026-11-06
 
 ### Headless CLI Mode, Deep Memory Audits, Provenance & Expanded Test Suite

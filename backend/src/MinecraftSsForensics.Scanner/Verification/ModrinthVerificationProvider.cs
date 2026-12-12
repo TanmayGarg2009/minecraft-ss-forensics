@@ -46,65 +46,33 @@ public class ModrinthVerificationProvider
 
             using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            var root = doc.RootElement;
+            var parsed = ParseVersionElement(doc.RootElement, mod.Hashes.Sha512);
 
-            string? projectId = root.TryGetProperty("project_id", out var pid) ? pid.GetString() : null;
-            string? versionId = root.TryGetProperty("id", out var vid) ? vid.GetString() : null;
-            string? versionNumber = root.TryGetProperty("version_number", out var vn) ? vn.GetString() : null;
-
-            List<string> gameVersions = new();
-            if (root.TryGetProperty("game_versions", out var gv) && gv.ValueKind == JsonValueKind.Array)
+            string? projectName = null;
+            string? projectSlug = null;
+            long? downloadCount = null;
+            if (!string.IsNullOrWhiteSpace(parsed.ProjectId))
             {
-                foreach (var v in gv.EnumerateArray()) gameVersions.Add(v.GetString() ?? "");
-            }
-
-            List<string> loaders = new();
-            if (root.TryGetProperty("loaders", out var ld) && ld.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var l in ld.EnumerateArray()) loaders.Add(l.GetString() ?? "");
-            }
-
-            // Inspect files array to match this exact file
-            string? matchedFileName = null;
-            long? expectedSize = null;
-            if (root.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var f in files.EnumerateArray())
+                try
                 {
-                    if (f.TryGetProperty("hashes", out var hashes) &&
-                        hashes.TryGetProperty("sha512", out var hash512) &&
-                        hash512.GetString()?.Equals(mod.Hashes.Sha512, StringComparison.OrdinalIgnoreCase) == true)
+                    using var projResp = await _httpClient.GetAsync($"{BaseUrl}/project/{Uri.EscapeDataString(parsed.ProjectId)}", ct);
+                    if (projResp.IsSuccessStatusCode)
                     {
-                        matchedFileName = f.TryGetProperty("filename", out var fn) ? fn.GetString() : null;
-                        expectedSize = f.TryGetProperty("size", out var sz) ? sz.GetInt64() : null;
-                        break;
+                        using var projStream = await projResp.Content.ReadAsStreamAsync(ct);
+                        using var projDoc = await JsonDocument.ParseAsync(projStream, cancellationToken: ct);
+                        var pRoot = projDoc.RootElement;
+                        if (pRoot.TryGetProperty("title", out var tProp)) projectName = tProp.GetString();
+                        if (pRoot.TryGetProperty("slug", out var sProp)) projectSlug = sProp.GetString();
+                        if (pRoot.TryGetProperty("downloads", out var dProp) && dProp.TryGetInt64(out long dl)) downloadCount = dl;
                     }
+                }
+                catch
+                {
+                    // Optional secondary enrichment unavailable
                 }
             }
 
-            // Check if local filename matches official published filename
-            bool filenameMatches = string.Equals(mod.FileName, matchedFileName, StringComparison.OrdinalIgnoreCase);
-
-            string explanation = filenameMatches
-                ? $"Exact cryptographic SHA-512 match confirmed against official Modrinth release for project {projectId} (version {versionNumber})."
-                : $"Exact SHA-512 match confirmed against Modrinth project {projectId}, but local file is renamed: '{mod.FileName}' (Official: '{matchedFileName}').";
-
-            return new ModVerificationResult
-            {
-                State = ModVerificationState.VERIFIED_EXACT_RELEASE,
-                Provider = "Modrinth",
-                ProjectId = projectId,
-                VersionId = versionId,
-                VersionNumber = versionNumber,
-                MatchedFileName = matchedFileName,
-                ExpectedHash = mod.Hashes.Sha512,
-                ExpectedSizeBytes = expectedSize ?? mod.FileSizeBytes,
-                SupportedGameVersions = gameVersions,
-                SupportedLoaders = loaders,
-                ProjectUrl = projectId != null ? $"https://modrinth.com/mod/{projectId}" : null,
-                Explanation = explanation,
-                Limitations = "Verified against published Modrinth release artifact. Does not inspect runtime behavior outside the JAR boundaries."
-            };
+            return BuildVerificationResult(mod, parsed, projectName, projectSlug, downloadCount);
         }
         catch (HttpRequestException ex)
         {
@@ -126,5 +94,185 @@ public class ModrinthVerificationProvider
                 Limitations = "Verification lookup was not completed."
             };
         }
+    }
+
+    /// <summary>
+    /// Verifies a collection of mods against Modrinth's batch /v2/version_files and /v2/projects endpoints
+    /// to avoid sequential per-mod HTTP overhead and rate limits.
+    /// </summary>
+    public async Task<Dictionary<string, ModVerificationResult>> VerifyBatchByHashesAsync(
+        IEnumerable<DiscoveredMod> mods,
+        CancellationToken ct = default)
+    {
+        var resultsBySha512 = new Dictionary<string, ModVerificationResult>(StringComparer.OrdinalIgnoreCase);
+        var uniqueMods = mods
+            .Where(m => m.Metadata.ParseSuccess && !string.IsNullOrWhiteSpace(m.Hashes.Sha512))
+            .GroupBy(m => m.Hashes.Sha512!, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        if (uniqueMods.Count == 0)
+            return resultsBySha512;
+
+        var parsedByHash = new Dictionary<string, (DiscoveredMod Mod, ParsedModrinthVersion Version)>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            foreach (var chunk in uniqueMods.Chunk(100))
+            {
+                ct.ThrowIfCancellationRequested();
+                var payload = new { hashes = chunk.Select(m => m.Hashes.Sha512!).ToArray(), algorithm = "sha512" };
+                using var response = await _httpClient.PostAsJsonAsync($"{BaseUrl}/version_files", payload, ct);
+                if (!response.IsSuccessStatusCode)
+                    continue;
+
+                using var stream = await response.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    continue;
+
+                var byHash = chunk.ToDictionary(m => m.Hashes.Sha512!, StringComparer.OrdinalIgnoreCase);
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    if (!byHash.TryGetValue(prop.Name, out var matchedMod) || prop.Value.ValueKind != JsonValueKind.Object)
+                        continue;
+
+                    parsedByHash[prop.Name] = (matchedMod, ParseVersionElement(prop.Value, prop.Name));
+                }
+            }
+
+            // Batch-fetch project metadata (title, slug, downloads) in chunks of 100
+            var projectMeta = new Dictionary<string, (string? Name, string? Slug, long? Downloads)>(StringComparer.OrdinalIgnoreCase);
+            var projectIds = parsedByHash.Values
+                .Select(x => x.Version.ProjectId)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Cast<string>()
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            foreach (var idChunk in projectIds.Chunk(100))
+            {
+                try
+                {
+                    string idsJson = Uri.EscapeDataString(JsonSerializer.Serialize(idChunk));
+                    using var projResp = await _httpClient.GetAsync($"{BaseUrl}/projects?ids={idsJson}", ct);
+                    if (!projResp.IsSuccessStatusCode) continue;
+
+                    using var projStream = await projResp.Content.ReadAsStreamAsync(ct);
+                    using var projDoc = await JsonDocument.ParseAsync(projStream, cancellationToken: ct);
+                    if (projDoc.RootElement.ValueKind != JsonValueKind.Array) continue;
+
+                    foreach (var pRoot in projDoc.RootElement.EnumerateArray())
+                    {
+                        string? id = pRoot.TryGetProperty("id", out var idP) ? idP.GetString() : null;
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        string? pName = pRoot.TryGetProperty("title", out var tProp) ? tProp.GetString() : null;
+                        string? pSlug = pRoot.TryGetProperty("slug", out var sProp) ? sProp.GetString() : null;
+                        long? pDl = pRoot.TryGetProperty("downloads", out var dProp) && dProp.TryGetInt64(out long dl) ? dl : null;
+                        projectMeta[id] = (pName, pSlug, pDl);
+                    }
+                }
+                catch
+                {
+                    // Secondary project enrichment failure does not invalidate hash verification
+                }
+            }
+
+            foreach (var (hash512, entry) in parsedByHash)
+            {
+                (string? pName, string? pSlug, long? pDl) metaTuple = default;
+                if (!string.IsNullOrWhiteSpace(entry.Version.ProjectId))
+                    projectMeta.TryGetValue(entry.Version.ProjectId, out metaTuple);
+
+                resultsBySha512[hash512] = BuildVerificationResult(
+                    entry.Mod,
+                    entry.Version,
+                    metaTuple.pName,
+                    metaTuple.pSlug,
+                    metaTuple.pDl);
+            }
+        }
+        catch
+        {
+            // Return whatever batch entries succeeded cleanly; uncached mods fall back cleanly to normal pipeline
+        }
+
+        return resultsBySha512;
+    }
+
+    private sealed record ParsedModrinthVersion(
+        string? ProjectId,
+        string? VersionId,
+        string? VersionNumber,
+        List<string> GameVersions,
+        List<string> Loaders,
+        string? MatchedFileName,
+        long? ExpectedSize);
+
+    private static ParsedModrinthVersion ParseVersionElement(JsonElement root, string sha512)
+    {
+        string? projectId = root.TryGetProperty("project_id", out var pid) ? pid.GetString() : null;
+        string? versionId = root.TryGetProperty("id", out var vid) ? vid.GetString() : null;
+        string? versionNumber = root.TryGetProperty("version_number", out var vn) ? vn.GetString() : null;
+
+        List<string> gameVersions = new();
+        if (root.TryGetProperty("game_versions", out var gv) && gv.ValueKind == JsonValueKind.Array)
+            foreach (var v in gv.EnumerateArray()) gameVersions.Add(v.GetString() ?? "");
+
+        List<string> loaders = new();
+        if (root.TryGetProperty("loaders", out var ld) && ld.ValueKind == JsonValueKind.Array)
+            foreach (var l in ld.EnumerateArray()) loaders.Add(l.GetString() ?? "");
+
+        string? matchedFileName = null;
+        long? expectedSize = null;
+        if (root.TryGetProperty("files", out var files) && files.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in files.EnumerateArray())
+            {
+                if (f.TryGetProperty("hashes", out var hashes) &&
+                    hashes.TryGetProperty("sha512", out var hash512) &&
+                    hash512.GetString()?.Equals(sha512, StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    matchedFileName = f.TryGetProperty("filename", out var fn) ? fn.GetString() : null;
+                    expectedSize = f.TryGetProperty("size", out var sz) ? sz.GetInt64() : null;
+                    break;
+                }
+            }
+        }
+
+        return new ParsedModrinthVersion(projectId, versionId, versionNumber, gameVersions, loaders, matchedFileName, expectedSize);
+    }
+
+    private static ModVerificationResult BuildVerificationResult(
+        DiscoveredMod mod,
+        ParsedModrinthVersion parsed,
+        string? projectName,
+        string? projectSlug,
+        long? downloadCount)
+    {
+        bool filenameMatches = string.Equals(mod.FileName, parsed.MatchedFileName, StringComparison.OrdinalIgnoreCase);
+        string explanation = filenameMatches
+            ? $"Exact cryptographic SHA-512 match confirmed against official Modrinth release for project {projectName ?? parsed.ProjectId} (version {parsed.VersionNumber})."
+            : $"Exact SHA-512 match confirmed against Modrinth project {projectName ?? parsed.ProjectId}, but local file is renamed: '{mod.FileName}' (Official: '{parsed.MatchedFileName}').";
+
+        return new ModVerificationResult
+        {
+            State = ModVerificationState.VERIFIED_EXACT_RELEASE,
+            Provider = "Modrinth",
+            ProjectId = parsed.ProjectId,
+            ProjectName = projectName,
+            ProjectSlug = projectSlug,
+            DownloadCount = downloadCount,
+            VersionId = parsed.VersionId,
+            VersionNumber = parsed.VersionNumber,
+            MatchedFileName = parsed.MatchedFileName,
+            ExpectedHash = mod.Hashes.Sha512,
+            ExpectedSizeBytes = parsed.ExpectedSize ?? mod.FileSizeBytes,
+            SupportedGameVersions = parsed.GameVersions,
+            SupportedLoaders = parsed.Loaders,
+            ProjectUrl = !string.IsNullOrEmpty(projectSlug ?? parsed.ProjectId) ? $"https://modrinth.com/mod/{projectSlug ?? parsed.ProjectId}" : null,
+            Explanation = explanation,
+            Limitations = "Verified against published Modrinth release artifact. Does not inspect runtime behavior outside the JAR boundaries."
+        };
     }
 }

@@ -1,6 +1,6 @@
 # Privacy Policy and Collection Scope
 
-Minecraft SS Forensics is a local Windows forensic utility. A normal scan is read-only and stores no results externally. The GUI requires explicit consent before starting a scan; headless CLI scans require the `--consent` acknowledgement. Neither grants administrator rights or installs services/drivers.
+Minecraft SS Forensics is a CMD-only Windows forensic utility. Scans are read-only and store no results externally. Both interactive terminal mode and automated CLI mode require explicit consent (`[Y]` prompt or `--consent`) before starting collection. Neither silently elevates privileges or installs services/drivers.
 
 ## Local collection
 
@@ -13,17 +13,17 @@ Depending on consent scope and source availability, the scanner may inspect:
 - Bounded executable/archive file discovery in selected user staging locations and Recycle Bin metadata.
 - USB storage device records. A USBSTOR entry is not proof that a device was used for cheating.
 
-The scanner does not read raw process memory into reports or transmit inventories. Memory inspection is limited to a read-only heuristic check of private executable regions for a PE `MZ` header. It is not comprehensive injection detection.
+The scanner does not persist raw process memory dumps into reports or transmit system inventories. Process memory inspection is strictly read-only and bounded to: (1) probing unbacked private executable regions for a PE `MZ` header, and (2) scanning readable private/mapped memory (`<= 128 MB`, timeout-guarded, disabled with `--skip-string-scan`) in-memory against high-specificity cheat indicators, recording only matched indicator names and region addresses. It does not dump arbitrary heap text or chat logs into reports.
 
 ## Optional sensitive data and network behavior
 
-- Browser-history inspection is off by default and requires the separate GUI checkbox or CLI `--browser` option. It copies selected Chromium history databases to a temporary directory, queries only known domain matches, and deletes its temporary copies on completion where possible. Results can indicate a URL match only; they do not prove download, execution, or cheating.
-- Online mod hash verification is opt-in in the GUI. CLI mode disables online verification. If enabled in the GUI, the application contacts configured public verification providers for file hash lookups; it does not upload files or raw memory.
-- No analytics, telemetry, account service, or remote report upload is implemented. Exported HTML reports are self-contained and do not require external web requests.
+- Browser-history inspection is off by default and requires explicit confirmation or the CLI `--browser` flag. It copies selected Chromium history databases to a temporary directory, queries only known domain matches, and deletes its temporary copies on completion where possible. Results indicate a URL match only; they do not prove download, execution, or cheating.
+- Online mod hash verification is off by default and requires explicit confirmation or the CLI `--online` flag. When enabled, the scanner sends ONLY file cryptographic hashes (`SHA-512` / project ID) to configured verification providers (Modrinth); it never uploads local files, directories, process lists, or raw memory.
+- No analytics, telemetry, account service, or remote report upload is implemented. Exported HTML/TXT/Markdown/CSV/JSON reports require zero external requests to view.
 
 ## Report privacy
 
-Exported JSON, HTML and Markdown are sanitized copies. User profile directory components and common command-line secrets are redacted; machine and account identifiers are replaced with placeholders. The source report held in memory is not changed by export. CSV applies path/command-line redaction to findings. Review every report before sharing: arbitrary text/artifact content may include personal data not covered by a specific redaction rule.
+Exported JSON, TXT, HTML, and Markdown are sanitized copies. User profile directory components, common command-line secrets, and tokens are redacted; machine and account identifiers are replaced with placeholders. The source report held in memory is not changed by export. CSV applies path/command-line redaction to findings. Review every report before sharing: arbitrary text/artifact content (such as PowerShell history snippets or downloaded filenames) may include personal data not covered by a specific pattern.
 
 Report SHA-256 integrity detects payload changes relative to the embedded digest; it does not authenticate the collector, prove the original machine, or establish chain of custody.
 

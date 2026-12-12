@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Installs and launches the Minecraft SS Forensics Standalone Scanner & Staff Viewer.
+    Installs and launches the Minecraft SS Forensics Standalone CMD Scanner.
 
 .DESCRIPTION
-    Downloads the verified, self-contained single-file Windows executable (MinecraftSsForensics.exe)
+    Downloads the verified, self-contained single-file Windows console executable (MinecraftSsForensics.exe)
     from GitHub Releases, verifies its cryptographic SHA-256 hash against published release checksums,
-    and launches the application.
+    and runs the scanner directly in the terminal.
 
 .PARAMETER Repository
     The GitHub repository in 'owner/repo' format. Defaults to 'minecraft-ss-forensics/minecraft-ss-forensics'.
@@ -91,7 +91,7 @@ try {
 catch {
     Write-Host "[!] Could not fetch from GitHub Releases: $_" -ForegroundColor Yellow
     Write-Host "[*] Attempting local build check if running inside repository..." -ForegroundColor Yellow
-    $LocalReleaseExe = Join-Path $PSScriptRoot "release\win-x64\MinecraftSsForensics.Scanner.App.exe"
+    $LocalReleaseExe = Join-Path $PSScriptRoot "release\win-x64\MinecraftSsForensics.exe"
     if (Test-Path $LocalReleaseExe) {
         Copy-Item -Path $LocalReleaseExe -Destination $ExePath -Force
         Write-Host "[+] Copied local compiled binary to $ExePath" -ForegroundColor Green
@@ -101,8 +101,8 @@ catch {
     }
 }
 
-# 4. Launch executable
+# 4. Launch executable directly in console (CMD-only)
 if (-not $SkipLaunch -and (Test-Path $ExePath)) {
-    Write-Host "[*] Launching Minecraft SS Forensics Scanner & Staff Viewer..." -ForegroundColor Cyan
-    Start-Process -FilePath $ExePath
+    Write-Host "[*] Launching Minecraft SS Forensics CMD Scanner..." -ForegroundColor Cyan
+    & $ExePath
 }

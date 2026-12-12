@@ -664,6 +664,8 @@ public class GraphSerializationBridge
             };
             graph.AddNode(clusterEntity);
 
+            bool hasIncomingEdge = false;
+
             // Connect related observations
             foreach (var evId in finding.RelatedEvidenceIds)
             {
@@ -679,11 +681,13 @@ public class GraphSerializationBridge
                         AssertedRelationship = "Observation corroborates finding cluster",
                         Provenance = finding.EvidenceSource
                     });
+                    hasIncomingEdge = true;
                 }
             }
 
-            // Connect process if finding references TargetProcessId
-            if (finding.TargetProcessId.HasValue && procIdsByPid.TryGetValue(finding.TargetProcessId.Value, out var candidateIds))
+            // Connect process if finding references TargetProcessId or ProcessId
+            int? linkedPid = finding.TargetProcessId ?? (finding.ProcessId > 0 ? finding.ProcessId : null);
+            if (linkedPid.HasValue && procIdsByPid.TryGetValue(linkedPid.Value, out var candidateIds))
             {
                 if (candidateIds.Count == 1)
                 {
@@ -697,7 +701,73 @@ public class GraphSerializationBridge
                         AssertedRelationship = "Process entity associated with finding cluster",
                         Provenance = finding.EvidenceSource
                     });
+                    hasIncomingEdge = true;
                 }
+            }
+
+            // Connect matching File / JarArchive / LoadedModule / Installation entity by FilePath or SHA-256
+            if (!string.IsNullOrWhiteSpace(finding.FilePath) || !string.IsNullOrWhiteSpace(finding.FileSha256))
+            {
+                foreach (var node in graph.Nodes)
+                {
+                    if (node.Type is not (EntityType.JarArchive or EntityType.File or EntityType.LoadedModule or EntityType.MinecraftInstallation))
+                        continue;
+
+                    bool pathMatch = !string.IsNullOrWhiteSpace(finding.FilePath) &&
+                        ((node.Properties.TryGetValue("FilePath", out var fp) && string.Equals(fp, finding.FilePath, StringComparison.OrdinalIgnoreCase)) ||
+                         (node.Properties.TryGetValue("RootPath", out var rp) && string.Equals(rp, finding.FilePath, StringComparison.OrdinalIgnoreCase)));
+
+                    bool hashMatch = !string.IsNullOrWhiteSpace(finding.FileSha256) &&
+                        node.Properties.TryGetValue("Sha256", out var sh) &&
+                        string.Equals(sh, finding.FileSha256, StringComparison.OrdinalIgnoreCase);
+
+                    if (pathMatch || hashMatch)
+                    {
+                        graph.AddEdge(new GraphEdge
+                        {
+                            SourceEntityId = node.EntityId,
+                            TargetEntityId = clusterEntity.EntityId,
+                            Type = EdgeType.DerivedFrom,
+                            Confidence = finding.Confidence,
+                            AssertedRelationship = "Artifact entity supports finding cluster",
+                            Provenance = finding.EvidenceSource
+                        });
+                        hasIncomingEdge = true;
+                    }
+                }
+            }
+
+            // Ensure every finding cluster retains an auditable provenance observation source
+            if (!hasIncomingEdge && !graph.GetIncomingEdges(clusterEntity.EntityId).Any(e => e.Type == EdgeType.DerivedFrom || e.Type == EdgeType.Corroborates))
+            {
+                string anchorId = $"obs:finding:{finding.FindingId}";
+                if (!graph.ContainsNode(anchorId))
+                {
+                    graph.AddNode(new GraphEntity
+                    {
+                        EntityId = anchorId,
+                        Type = EntityType.RawObservation,
+                        FirstObservedUtc = (finding.ObservedTimestamp.HasValue && finding.ObservedTimestamp.Value != default) ? finding.ObservedTimestamp.Value : scanTime,
+                        LastObservedUtc = scanTime,
+                        ProvenanceSources = { finding.EvidenceSource },
+                        Properties =
+                        {
+                            ["RuleId"] = finding.RuleId,
+                            ["SourceCollector"] = finding.EvidenceSource,
+                            ["FilePath"] = finding.FilePath ?? string.Empty
+                        }
+                    });
+                }
+
+                graph.AddEdge(new GraphEdge
+                {
+                    SourceEntityId = anchorId,
+                    TargetEntityId = clusterEntity.EntityId,
+                    Type = EdgeType.DerivedFrom,
+                    Confidence = finding.Confidence,
+                    AssertedRelationship = "Collector observation supports finding cluster",
+                    Provenance = finding.EvidenceSource
+                });
             }
         }
     }

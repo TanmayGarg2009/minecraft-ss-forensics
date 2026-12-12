@@ -6,107 +6,207 @@ using MinecraftSsForensics.Scanner.Policy;
 
 namespace MinecraftSsForensics.Scanner.Cli;
 
-public sealed record ScanCliOptions(
-    string OutputDirectory,
-    string ScanMode,
-    string Gamemode,
-    string? CustomDirectory,
-    IReadOnlyList<string> Formats,
-    bool IncludeBrowserHistory)
+public sealed class ScanCliOptions
 {
     private static readonly HashSet<string> AllowedFormats = new(StringComparer.OrdinalIgnoreCase)
     {
-        "json", "html", "csv", "markdown"
+        "json", "html", "csv", "markdown", "txt"
     };
 
-    public static (bool Success, ScanCliOptions? Options, string ErrorMessage) Parse(string[] args)
+    public string OutputDirectory { get; init; } = Path.Combine(Environment.CurrentDirectory, "reports");
+    public string ScanMode { get; init; } = "FULL";
+    public string Gamemode { get; init; } = "Crystal PvP";
+    public string? Policy { get; init; }
+    public string? CustomDirectory { get; init; }
+    public bool Consent { get; init; }
+    public bool IncludeBrowserHistory { get; init; }
+    public bool EnableOnlineVerification { get; init; }
+    public bool SkipMods { get; init; }
+    public bool SkipProcessScan { get; init; }
+    public bool SkipExecution { get; init; }
+    public bool SkipUsb { get; init; }
+    public bool SkipRegistry { get; init; }
+    public bool SkipBrowser { get; init; }
+    public bool SkipTemp { get; init; }
+    public bool SkipServices { get; init; }
+    public bool SkipRecycleBin { get; init; }
+    public bool SkipJava { get; init; }
+    public bool SkipStringScan { get; init; }
+    public bool SkipAntiForensics { get; init; }
+    public bool IncludeScreenshots { get; init; }
+    public bool ScanAllProfiles { get; init; } = true;
+    public bool Quiet { get; init; }
+    public string? CaseId { get; init; }
+    public IReadOnlyList<string> Formats { get; init; } = new[] { "json", "txt", "csv", "markdown" };
+
+    public sealed record ParseResult(bool Success, ScanCliOptions? Options, string ErrorMessage);
+
+    public static ParseResult Parse(string[] args)
     {
-        if (args.Length == 0 || !args[0].Equals("scan", StringComparison.OrdinalIgnoreCase))
-            return (false, null, "A 'scan' command is required.");
+        if (args == null || args.Length == 0 || !args[0].Equals("scan", StringComparison.OrdinalIgnoreCase))
+            return new ParseResult(false, null, "A 'scan' command is required.");
 
         string output = Path.Combine(Environment.CurrentDirectory, "reports");
         string mode = "FULL";
         string gamemode = "Crystal PvP";
+        string? policy = null;
         string? directory = null;
-        string format = "all";
+        string format = "json,txt,csv,markdown";
         bool consent = false;
         bool browser = false;
+        bool online = false;
+        bool skipMods = false, skipProc = false, skipExec = false, skipUsb = false, skipReg = false,
+             skipBrowser = false, skipTemp = false, skipSvc = false, skipBin = false,
+             skipJava = false, skipStr = false, skipAnti = false, screenshots = false,
+             allProfiles = true, quiet = false;
+        string? caseId = null;
 
         for (int i = 1; i < args.Length; i++)
         {
-            string option = args[i];
-            if (option.Equals("--consent", StringComparison.OrdinalIgnoreCase))
+            string opt = args[i];
+            switch (opt.ToLowerInvariant())
             {
-                consent = true;
-                continue;
-            }
-            if (option.Equals("--browser", StringComparison.OrdinalIgnoreCase))
-            {
-                browser = true;
-                continue;
-            }
-
-            bool takesValue = option is "-o" or "--output" or "-m" or "--mode" or "-g" or "--gamemode" or "-d" or "--dir" or "-f" or "--format";
-            if (!takesValue)
-                return (false, null, $"Unknown scan option '{option}'.");
-            if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
-                return (false, null, $"Option '{option}' requires a value.");
-
-            string value = args[++i];
-            switch (option.ToLowerInvariant())
-            {
-                case "-o":
+                case "--consent":
+                case "--yes":
+                    consent = true;
+                    break;
+                case "--browser":
+                    browser = true;
+                    break;
+                case "--online":
+                case "--enable-online-verification":
+                    online = true;
+                    break;
+                case "--skip-mods": skipMods = true; break;
+                case "--skip-process-scan": skipProc = true; break;
+                case "--skip-execution": skipExec = true; break;
+                case "--skip-usb": skipUsb = true; break;
+                case "--skip-registry": skipReg = true; break;
+                case "--skip-browser": skipBrowser = true; break;
+                case "--skip-temp":
+                case "--skip-discovery": skipTemp = true; break;
+                case "--skip-services": skipSvc = true; break;
+                case "--skip-recycle-bin": skipBin = true; break;
+                case "--skip-java": skipJava = true; break;
+                case "--skip-string-scan":
+                case "--skip-memory": skipStr = true; break;
+                case "--skip-antiforensics":
+                case "--skip-anti-forensics": skipAnti = true; break;
+                case "--include-screenshots": screenshots = true; break;
+                case "--all-profiles": allProfiles = true; break;
+                case "--quiet":
+                case "-q":
+                    quiet = true;
+                    break;
                 case "--output":
-                    output = value;
+                case "-o":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--output' requires a value.");
+                    output = args[++i];
                     break;
-                case "-m":
                 case "--mode":
-                    mode = value.ToUpperInvariant();
+                case "-m":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--mode' requires a value.");
+                    mode = args[++i].ToUpperInvariant();
                     if (mode is not ("QUICK" or "FULL"))
-                        return (false, null, "Scan mode must be QUICK or FULL.");
+                        return new ParseResult(false, null, "Scan mode must be QUICK or FULL.");
                     break;
-                case "-g":
                 case "--gamemode":
-                    if (!IsKnownGamemode(value))
-                        return (false, null, $"Unknown gamemode '{value}'. Choose a registered policy name.");
-                    gamemode = value;
+                case "-g":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--gamemode' requires a value.");
+                    gamemode = args[++i];
+                    if (!IsKnownPolicy(gamemode))
+                        return new ParseResult(false, null, $"Unknown gamemode '{gamemode}'. Choose a registered policy name.");
                     break;
-                case "-d":
+                case "--policy":
+                case "-p":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--policy' requires a value.");
+                    policy = args[++i];
+                    if (!IsKnownPolicy(policy))
+                        return new ParseResult(false, null, $"Unknown policy '{policy}'. Choose a registered policy id or name.");
+                    break;
                 case "--dir":
-                    directory = value;
+                case "-d":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--dir' requires a value.");
+                    directory = args[++i];
                     break;
-                case "-f":
+                case "--case-id":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--case-id' requires a value.");
+                    caseId = args[++i];
+                    break;
                 case "--format":
-                    format = value;
+                case "-f":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--format' requires a value.");
+                    format = args[++i];
                     break;
+                default:
+                    return new ParseResult(false, null, $"Unknown scan option '{opt}'.");
             }
         }
 
         if (!consent)
-            return (false, null, "Scanning requires explicit consent. Include --consent after reviewing the collection scope.");
+            return new ParseResult(false, null, "Scanning requires explicit consent. Include --consent after reviewing the collection scope.");
 
         string[] formats = format.Equals("all", StringComparison.OrdinalIgnoreCase)
-            ? new[] { "json", "html", "csv", "markdown" }
+            ? new[] { "json", "txt", "csv", "markdown", "html" }
             : format.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Select(x => x.Equals("md", StringComparison.OrdinalIgnoreCase) ? "markdown" : x.ToLowerInvariant())
+                .Select(x => x.Equals("md", StringComparison.OrdinalIgnoreCase) ? "markdown" :
+                             x.Equals("text", StringComparison.OrdinalIgnoreCase) ? "txt" : x.ToLowerInvariant())
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
         if (formats.Length == 0 || formats.Any(x => !AllowedFormats.Contains(x)))
-            return (false, null, "Report formats must be json, html, csv, markdown, or all (comma-separated). ");
-        if (directory != null && !Directory.Exists(directory))
-            return (false, null, $"Custom Minecraft directory does not exist: {directory}");
+            return new ParseResult(false, null, "Report formats must be json, txt, csv, markdown, html, or all (comma-separated).");
 
-        return (true, new ScanCliOptions(output, mode, gamemode, directory, formats, browser), string.Empty);
+        if (directory != null && !Directory.Exists(directory))
+            return new ParseResult(false, null, $"Custom Minecraft directory does not exist: {directory}");
+
+        if (skipBrowser) browser = false;
+
+        return new ParseResult(true, new ScanCliOptions
+        {
+            OutputDirectory = output,
+            ScanMode = mode,
+            Gamemode = policy ?? gamemode,
+            Policy = policy,
+            CustomDirectory = directory,
+            Consent = true,
+            IncludeBrowserHistory = browser,
+            EnableOnlineVerification = online,
+            SkipMods = skipMods,
+            SkipProcessScan = skipProc,
+            SkipExecution = skipExec,
+            SkipUsb = skipUsb,
+            SkipRegistry = skipReg,
+            SkipBrowser = skipBrowser,
+            SkipTemp = skipTemp,
+            SkipServices = skipSvc,
+            SkipRecycleBin = skipBin,
+            SkipJava = skipJava,
+            SkipStringScan = skipStr,
+            SkipAntiForensics = skipAnti,
+            IncludeScreenshots = screenshots,
+            ScanAllProfiles = allProfiles,
+            Quiet = quiet,
+            CaseId = caseId,
+            Formats = formats
+        }, string.Empty);
     }
 
-    private static bool IsKnownGamemode(string requested)
+    private static bool IsKnownPolicy(string requested)
     {
         var registry = new ModPolicyRegistry();
         return registry.GetAllPolicies().Any(p =>
             p.Gamemode.Equals(requested, StringComparison.OrdinalIgnoreCase) ||
             p.PolicyName.Equals(requested, StringComparison.OrdinalIgnoreCase) ||
             p.PolicyId.Equals(requested, StringComparison.OrdinalIgnoreCase) ||
+            p.PolicyId.Replace('-', '_').Equals(requested, StringComparison.OrdinalIgnoreCase) ||
             (p.Gamemode.EndsWith(" PvP", StringComparison.OrdinalIgnoreCase) &&
              p.Gamemode[..^4].Equals(requested, StringComparison.OrdinalIgnoreCase)));
     }

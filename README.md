@@ -1,54 +1,52 @@
-# Minecraft SS Forensics — Standalone Windows Forensic Scanner & Staff Viewer
+# Minecraft SS Forensics — Standalone CMD Forensic Scanner
 
-[![Tests](https://img.shields.io/badge/Automated%20Tests-196%20Passing-emerald)](backend/tests/MinecraftSsForensics.Scanner.Tests)
 [![.NET Version](https://img.shields.io/badge/.NET-8.0%20LTS-purple)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-blue)](https://microsoft.com/windows)
-[![Architecture](https://img.shields.io/badge/Architecture-100%25%20Standalone%20%2F%20Zero--Server-orange)](ARCHITECTURE.md)
+[![Interface](https://img.shields.io/badge/Interface-CMD%20Only%20(Zero%20GUI)-green)](README.md)
+[![Architecture](https://img.shields.io/badge/Architecture-100%25%20Standalone%20%2F%20Serverless-orange)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-An open-source, consent-based, high-integrity Minecraft screenshare (SS) forensic investigation suite for Windows 10 and Windows 11. Built specifically for Minecraft server staff, anti-cheat teams, and competitive leagues.
+An open-source, consent-based, **100% CMD-only** Minecraft screenshare (SS) forensic investigation utility for Windows 10 and Windows 11. Built for server staff, tournament referees, and competitive PvP communities.
 
-**100% Standalone & Serverless**: Operates with zero reliance on backend web APIs, databases, cloud storage, or user accounts. Everything runs locally on Windows.
+**Pure Console Execution (No GUI)**: All interactive menus, progress output, report inspection, and cryptographic seal verification execute strictly inside Windows CMD / PowerShell (`MinecraftSsForensics.exe`). Zero desktop windows, overlays, or GUI installers are launched.
+
+**100% Standalone & Offline-First**: Operates locally with zero required backend servers, accounts, or telemetry uploads. External Modrinth hash verification is strictly opt-in (`--online`).
 
 ---
 
-## 1. Dual Standalone Workflows
+## 1. CMD-Only Dual Workflows (Player & Staff)
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Player as Player (Under Investigation)
-    participant App as MinecraftSsForensics.exe
+    participant CLI as MinecraftSsForensics.exe (CMD)
     actor Staff as Server Staff / Referee
-    participant Viewer as MinecraftSsForensics.Viewer.exe
 
-    Note over Player,App: 1. Player Workflow
-    Player->>App: Launch Standalone Executable (GUI or Headless CLI)
-    Player->>App: Review Scope & Consent (Browser Audit is Opt-In)
-    Player->>App: Run Forensic Scan (Quick or Full)
-    App->>App: Audit Mods, Hashes, Bytecode, Process Modules & Registry
-    App->>App: Correlate Multi-Source Telemetry (8 Software States)
-    App->>App: Compute SHA256-CANONICAL-V2 Cryptographic Seal
-    App->>Player: Prompt Where to Save Report Files (.json / .html / .csv / .md)
-    Player->>Staff: Send Report File via Discord / Ticket
+    Note over Player,CLI: 1. Player Workflow (Interactive CMD or CLI Flags)
+    Player->>CLI: Launch in CMD / PowerShell
+    CLI->>Player: Prompt Explicit Consent, Mode (QUICK/FULL), Policy & Optional Opt-ins
+    CLI->>CLI: Inspect Mods (Nested JAR/Bytecode/Mixin/Security), PE Binaries, Processes, Handles, History & Anti-Forensics
+    CLI->>CLI: Build Validated Evidence Graph & Correlate Evidence States
+    CLI->>CLI: Compute SHA256-CANONICAL-V2 Seal
+    CLI->>Player: Render CMD Summary & Save Sanitized Reports (.json / .txt / .csv / .md / .html)
+    Player->>Staff: Share Sanitized Report (.json / .txt)
 
-    Note over Staff,Viewer: 2. Staff Workflow
-    Staff->>Viewer: Launch Dedicated Staff Report Viewer
-    Staff->>Viewer: Open Player's Report (.json)
-    Viewer->>Viewer: Verify SHA256-CANONICAL-V2 Cryptographic Seal
-    Viewer->>Staff: Present 5-Second Executive Summary & Correlated States
-    Staff->>Staff: Inspect Bytecode Capabilities, JNA Provenance & Drivers
-    Staff->>Viewer: (Optional) Open Self-Contained Interactive HTML / CSV Report
+    Note over Staff,CLI: 2. Staff Verification & Inspection (CMD)
+    Staff->>CLI: MinecraftSsForensics.exe verify <report.json>
+    CLI->>Staff: Confirm Cryptographic SHA256-CANONICAL-V2 Integrity Seal
+    Staff->>CLI: MinecraftSsForensics.exe inspect <report.json>
+    CLI->>Staff: Render Full Differentiated Findings & Coverage Matrix in CMD
 ```
 
 ---
 
 ## 2. Key Forensic & Architectural Features
 
-### A. Dedicated Applications & CLI Modes
-- **Player Scanner (`MinecraftSsForensics.exe`)**: Guided graphical interface with explicit consent scopes, gamemode policy selection, real-time progress updates, and multi-format report exports.
-- **Headless CLI Scanner (`MinecraftSsForensics.exe scan --consent`)**: Non-interactive local scan mode. Explicit `--consent` acknowledgement is required; network verification is disabled in CLI mode.
-- **Dedicated Staff Viewer (`MinecraftSsForensics.Viewer.exe`)**: Standalone forensic workstation with automatic cryptographic seal verification, multi-axis search and filtering, deep evidence correlation viewers, and instant HTML/CSV/Markdown export.
+### A. Pure CMD Scanner, Verifier & Inspector
+- **Interactive Terminal Mode (`MinecraftSsForensics.exe`)**: Guided CMD menu with explicit `[Y/N]` consent prompt, privilege awareness, policy selection, browser/online opt-ins, category drill-down (`[M]/[F]/[C]`), seal verifier (`[V]`), and pure-text/JSON/CSV/Markdown/HTML exports.
+- **Automation CLI (`MinecraftSsForensics.exe scan --consent`)**: Scriptable command-line execution with granular `--skip-*` switches and clean exit codes.
+- **Terminal Report Tools (`verify` & `inspect`)**: Staff verify cryptographic seals (`MinecraftSsForensics.exe verify report.json`) and inspect detailed reports (`MinecraftSsForensics.exe inspect report.json`) directly in CMD without any separate viewer binary.
 
 ### B. Evidentiary Standards & Distinct Evidence States
 Never collapses evidence into a simplistic "cheating detected" flag. Strictly distinguishes:
@@ -69,79 +67,88 @@ Configurable server gamemode policies evaluate findings under distinct enforceme
 - **`ALLOWED`**, **`RESTRICTED`**, **`NEEDS_REVIEW`**, **`UNKNOWN`**.
 
 ### D. Native Win32 P/Invoke & Deep System Inspection
-- **Process Working Directory Resolution**: Reads remote `PEB.ProcessParameters.CurrentDirectory` via `NtQueryInformationProcess` to establish true Minecraft working directories.
-- **Read-only memory indicator**: Attempts bounded inspection of unbacked private executable memory regions for an `MZ` header. This is a heuristic indicator, not comprehensive reflective-injection detection; it may miss erased/relocated PE headers and cannot establish intent.
-- **Authenticode Verification (`WinVerifyTrust`)**: Validates embedded PKCS#7 and catalog digital signatures using `WINTRUST_ACTION_GENERIC_VERIFY_V2`.
-- **Windows Prefetch**: Parses supported Prefetch records and attempts XPRESS-HUFF decompression where available. Collection may be unavailable or partial due to permissions, OS configuration, compression variants, or malformed records; it is not an exhaustive execution log.
-- **NTFS ADS Provenance**: Parses `:Zone.Identifier` alternate data streams to verify original download URLs and domains (Modrinth, CurseForge, Discord, GitHub, or file lockers).
-- **Concealed Attribute Detection**: Flags executable and archive files in user staging directories marked with `Hidden` or `System` attributes.
-- **Unicode Evasion Normalization**: Converts full-width homoglyphs (`0xFF01..0xFF5E`) to standard ASCII to defeat visual string evasion in cheat filenames and packages.
-- **BAM path handling**: Collects supported BAM records and attempts volume-path normalization where supported; unavailable paths remain unresolved and are not treated as proof of deletion.
-- **Recycle Bin Reconstruction**: Parses Version 1 and Version 2 `$I` index headers, recovering deleted filenames, deletion timestamps, and paired `$R` file hashes.
-- **Chromium History Reading**: Sandboxed SQLite parser extracting domain visit timestamps using real WebKit microsecond conversion without timestamp fabrication.
+- **Process Identity & Launch Parsing**: Resolves command line (WMI + PEB fallback), remote `PEB.ProcessParameters.CurrentDirectory` (x64 & WoW64), parent PID/name, `@argfile` expansions, `-javaagent`/`-agentpath`/`-agentlib` (JDWP), `-Xbootclasspath`/`--patch-module`, `-Dfabric.addMods`/`-Dloader.addMods`, `-Djdk.attach.allowAttachSelf`, and `JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS` environment overrides.
+- **Open File Handles & Loaded Modules**: Bounded `NtQuerySystemInformation` file-handle enumeration (catching locked off-mods JARs) paired with `Process.Modules` + Win32 `WinVerifyTrust` (`WINTRUST_ACTION_GENERIC_VERIFY_V2`) Authenticode trust and JNA/LWJGL provenance checks.
+- **Bounded Read-Only Memory Probes**: Inspects unbacked private executable memory regions for `MZ` headers AND runs a bounded (`<= 128 MB`, timeout-guarded) read-only printable ASCII/UTF-16LE scan for high-specificity cheat indicators (`--skip-string-scan` disables this). Never reads arbitrary dumps into reports.
+- **Deep Archive, Nested JAR & Bytecode Analysis**: Depth-bounded (`<= 4` levels) recursive nested JAR inspection, polyglot/unindexed `PK` header detection, disguised magic probing, duplicate ZIP entry checks, fake-popular-mod heuristics, hollow-shell heuristics, obfuscator markers (`NeedsReview`), security capability flags (`Runtime.exec`, webhooks, dynamic `defineClass`, Attach API), and constant-pool combat/crystal/packet inspection.
+- **Windows Staging & PE Binary Forensics**: Scans `Downloads`, `Desktop`, `%TEMP%`, and `$Recycle.Bin` (`$I`/`$R` v1/v2) for filenames, `Hidden`/`System` attributes, secondary non-`Zone.Identifier` NTFS Alternate Data Streams (`MZ`/`PK` magic), clicker/stager scripts, staged JAR bytecode, and PE32/PE32+ import tables/section entropy/packer sections (`PeBinaryAnalyzer`).
+- **Execution History, Anti-Forensics & Drivers**: Parses Windows Prefetch (MAM decompression), BAM/DAM NT device paths (`QueryDosDevice`), UserAssist 72-byte entries, PSReadLine PowerShell history, registry persistence, USB history, offline Windows DNS cache (`MSFT_DNSClientCache`), BYOVD/input-filter drivers, Prefetch `EnablePrefetcher` / read-only `.pf` checks, Event IDs `104`/`1102`/`4616`/`3079`/`501`, IFEO hooks, GPO/CMD `AutoRun` restrictions, `hosts` redirects, and WinRAR `ArcHistory`.
+- **Launcher Provenance & Unicode Confusable Folding**: Parses `:Zone.Identifier` ADS plus Modrinth/Prism `.pw.toml` and CurseForge `minecraftinstance.json` metadata; normalizes `FormKD`, zero-width/bidi/tag characters, and Cyrillic/Greek homoglyphs (`NormalizeUnicodeEvasion`).
+- **Chromium History (Opt-In Only)**: Sandboxed SQLite reader matching known cheat domains with exact WebKit microsecond conversion.
 
-### E. Java Bytecode Constant Pool Analysis
-Analyzes Java class file constant pools in memory without execution (`StaticBytecodeAnalyzer`), detecting structural capabilities:
-- Crystal placement and breaking automation (`EndCrystalEntity`, `autoCrystal`, `interactBlock`).
-- Combat automation and reach extensions (`killAura`, `triggerBot`, `extendedReach`).
-- Packet manipulation and spoofing (`PlayerMoveC2SPacket`, `C03PacketPlayer`, `sendPacket`).
-- Synthetic hardware input simulation (`java/awt/Robot`, `setKeyBindState`, `glfwSetCursorPos`).
-- Dynamic native library loading and Mixin injection targets.
-
-### F. Cryptographic Report Sealing (`SHA256-CANONICAL-V2`)
-Every report is sealed with a deterministic SHA-256 digest computed across its canonical recursive JSON payload. Any modification to a single field, count, or character in the report will fail verification in the Staff Viewer.
+### E. Cryptographic Report Sealing (`SHA256-CANONICAL-V2`)
+Every report is sealed with a deterministic SHA-256 digest computed across its canonical recursive JSON payload. Any modification to a single field, count, or character fails verification via `MinecraftSsForensics.exe verify <report.json>`.
 
 ---
 
 ## 3. Forensic Detection Coverage Matrix
 
-| Category | Data Source / Mechanism | Observable Artifacts | Forensics Proves | What It Does NOT Prove | Limitations & Caveats | Required Permissions |
+| Category | Data Source / Mechanism | What Is Actually Observed | What Can Be Concluded | What Cannot Be Concluded | Required Permissions | Known Limitations |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Active Minecraft Process** | Win32 Toolhelp32 & PEB Inspection | PID, command line, JVM args, CWD, creation time | Genuine game process identity and working directory | Does not prove absence of external injected threads | Process termination or PID reuse requires timestamp correlation | Standard User |
-| **Loaded Native Modules** | `EnumProcessModulesEx` + Authenticode | Mapped DLLs, digital signatures, module paths | DLLs physically mapped into `javaw.exe` memory | Does not prove malicious intent if signed/standard | Does not detect unmapped manual syscall injectors | Standard User |
-| **Memory Injections** | `VirtualQueryEx` + Memory Scanning | Unbacked executable pages with PE `MZ` headers | Direct reflective DLL / manual PE injection | Does not confuse benign HotSpot JIT code cache | ReadProcessMemory boundaries apply; protected processes | Standard User (own PID) |
-| **Mod Verification** | ZIP manifest + Modrinth/CurseForge Hashes | Fabric/Forge metadata, file SHA-256 | Exact integrity and origin of mod binaries | Does not prove execution in the current match | Unlisted custom private mods flagged for review | Standard User |
-| **Download Provenance** | NTFS `:Zone.Identifier` (ADS) | `HostUrl`, `ReferrerUrl`, ZoneId | Origin URL where mod was downloaded from | Does not prove mod was not altered post-download | Absent on FAT32/exFAT or files downloaded via CLI tools | Standard User |
-| **Disk Artifacts** | User staging search + Recycle Bin | Staged cheats, `$I`/`$R` deleted files, hashes | Physical file presence or prior deletion | Does not prove execution without Prefetch/BAM | Shift+Delete and secure file wipers leave no index | Standard User |
-| **Concealed Files** | Filesystem attribute inspection | Files with `Hidden` or `System` attributes | Attempt to conceal executables from Explorer | Does not prove malicious code without binary inspection | Some archive extraction tools preserve attributes | Standard User |
-| **Execution History** | Windows Prefetch (`RtlDecompressBufferEx`) | Execution run count, first/last run timestamps | Program was launched on the Windows operating system | Does not prove in-game advantage without timeline match | Administrator required to read `C:\Windows\Prefetch` | Administrator |
-| **Registry History** | BAM / DAM (`SYSTEM\CurrentControlSet\Services\bam`) | Program execution path and timestamp | Program executed on host system | Does not capture command-line arguments | Timestamps only reflect execution start/stop | Administrator |
-| **Evasion Defenses** | Full-width Unicode & ZipBomb guards | Homoglyphs, high compression ratios, traversal | Obfuscated strings, evasion patterns | Does not prove intention if corrupted archive | Static analysis only; cannot evaluate runtime unpackers | Standard User |
+| **Active Minecraft Process** | Process APIs, WMI & PEB (`x64`/`WoW64`) + `@argfile` | PID, start time, image hash, parent PID, redacted cmdline, CWD, JVM flags | Genuine game process identity, launch directory, and configured JVM parameters | Does not prove external cheats were injected or toggled | Standard User | Protected processes or short-lived child helpers can limit visibility |
+| **Loaded Modules & Handles** | `Process.Modules`, `WinVerifyTrust`, `NtQuerySystemInformation` | Mapped DLLs, Authenticode trust, temp JNA metadata, open `.jar`/`.dll` handles | Module or file handle was present inside the observed process instance | Does not prove malicious intent or gameplay cheating | Standard User | Cannot observe unmapped kernel-only or syscall-only techniques |
+| **Read-Only Memory Indicators** | `VirtualQueryEx` + `ReadProcessMemory` (`<= 128 MB`) | Private executable `MZ` regions; high-specificity ASCII/UTF-16 string matches | Presence of unbacked PE signature or specific string in readable process memory | String hits can stem from chat/MOTD/logs; never standalone cheat proof | Standard User (own PID) | Relocated/erased PE headers, packed strings, or protected pages can be missed |
+| **Mods, Nested JARs & Bytecode** | Recursive ZIP (`depth <= 4`), Class constant pools, Opt-in Modrinth (`--online`) | Mod manifests, SHA-256/512, nested JARs, embedded EXEs, obfuscation & capability symbols | Archive contents, static capabilities, and exact hash identity (if verified) | Installed/staged JARs and obfuscation do NOT prove active match execution | Standard User | Heavy bytecode obfuscation or dynamic remote loaders may obscure logic |
+| **Staged PEs, Scripts & NTFS ADS** | `PeBinaryAnalyzer`, script scanner, `FindFirstStreamW` | PE imports/entropy/packer sections, script cradles, `:Zone.Identifier`, hidden ADS (`MZ`/`PK`) | Binary/script/stream existence, structure, and download source URL | File or ADS presence on disk does NOT prove execution | Standard User | Bounded file sizes/budgets; non-NTFS volumes lack ADS |
+| **Execution History & Anti-Forensics** | Prefetch, BAM/DAM, UserAssist, PSReadLine, Event 104/1102/4616/7045, IFEO, hosts | Prefetch run counts/timestamps, BAM paths, cleared logs, IFEO keys, `hosts` sinkholes | Historical host execution or configuration/log changes at recorded timestamps | Missing telemetry never proves deletion; timestamps need match correlation | Mixed (`Standard` / `Admin` for `Prefetch` & `Security` log) | Disabled telemetry, rotation, or standard-user ACLs produce partial coverage |
+| **Drivers & DNS Cache** | `HKLM\Services` + `WinVerifyTrust`, `MSFT_DNSClientCache` | Registered user-dir/input/BYOVD drivers, offline host DNS resolver entries | Driver registration or host DNS resolution within active TTL | Dual-use hardware drivers or link previews do NOT prove cheating | Standard User (Defender exclusions require Admin) | No kernel-mode rootkit/hypervisor visibility; flushed DNS clears cache |
+| **Browser History (`--browser`)** | Sandboxed SQLite copy + parameterized query | Domain URL and WebKit visit timestamp matching known cheat sites | Browser profile recorded URL row matching domain | Does not prove software download, installation, or use | Standard User | Chromium-based browsers only; disabled unless `--browser` is specified |
 
 ---
 
 ## 4. Quick Start
 
-### Option A: Secure One-Line Launcher for Players (GUI)
-Run in Windows PowerShell (Administrator recommended for full prefetch access):
+### Option A: Verified One-Line PowerShell Installer & CMD Scan
+Run in Windows PowerShell (Run as Administrator recommended for `C:\Windows\Prefetch` and `Security` Event Log visibility):
 ```powershell
-& { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:TEMP\MinecraftForensics"; New-Item -ItemType Directory -Path $dir -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $shaUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256"; $exeUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe"; Write-Host "Fetching integrity manifest..." -ForegroundColor Cyan; $expected = ([regex]'[0-9a-fA-F]{64}').Match((New-Object System.Net.WebClient).DownloadString($shaUrl)).Value.ToLowerInvariant(); Write-Host "Connecting to download stream..." -ForegroundColor Cyan; $req = [System.Net.HttpWebRequest]::Create($exeUrl); $res = $req.GetResponse(); $total = $res.ContentLength; $stream = $res.GetResponseStream(); $fs = [System.IO.File]::Create($exe); $buffer = New-Object byte[] 131072; $downloaded = 0; $sw = [System.Diagnostics.Stopwatch]::StartNew(); $lastUpdate = 0; while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) { $fs.Write($buffer, 0, $read); $downloaded += $read; if ($sw.ElapsedMilliseconds - $lastUpdate -gt 250) { $lastUpdate = $sw.ElapsedMilliseconds; $pct = [math]::Round(($downloaded / $total) * 100, 1); $speed = if ($sw.Elapsed.TotalSeconds -gt 0) { ($downloaded / 1MB) / $sw.Elapsed.TotalSeconds } else { 0 }; $eta = if ($speed -gt 0) { [math]::Round((($total - $downloaded) / 1MB) / $speed) } else { 0 }; $curMb = [math]::Round($downloaded / 1MB, 1); $totMb = [math]::Round($total / 1MB, 1); $spdMb = [math]::Round($speed, 1); Write-Progress -Activity "Downloading Minecraft SS Forensics ($totMb MB)" -Status "$pct% ($curMb MB / $totMb MB) at $spdMb MB/s - ETA: ${eta}s" -PercentComplete $pct } }; $fs.Close(); $stream.Close(); $res.Close(); Write-Progress -Activity "Downloading Minecraft SS Forensics" -Completed; Write-Host "Verifying SHA-256 integrity..." -ForegroundColor Cyan; if ((Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant() -eq $expected) { Write-Host "SHA-256 Verified Authentic! Launching scanner..." -ForegroundColor Green; Start-Process -FilePath $exe } else { Write-Error "SHA-256 verification failed!" } }
+& { $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:LOCALAPPDATA\MinecraftSsForensics"; $out = "$env:USERPROFILE\Documents\SS_Reports"; New-Item -ItemType Directory -Path $dir,$out -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $sha = ([regex]'[0-9a-fA-F]{64}').Match((Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256" -UseBasicParsing).Content).Value.ToLowerInvariant(); if (-not $sha) { throw "Missing published SHA-256" }; Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe" -OutFile $exe -UseBasicParsing; if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Remove-Item $exe -Force; throw "SHA-256 verification failed" }; Write-Host "SHA-256 verified ($sha). Starting CMD scan..." -ForegroundColor Green; & $exe scan --consent --output $out --mode FULL --gamemode "Crystal PvP" --format "json,txt,csv" }
 ```
-*(Notice: Never pipes remote scripts into `iex`. Downloads the binary, verifies the SHA-256 hash against the published release manifest, and launches safely).*
+*(Never uses `Invoke-Expression` or `iex`. Downloads the signed/checksummed binary release asset, verifies its SHA-256 digest locally, runs it inside the console, and writes sealed reports to `Documents\SS_Reports`).*
 
-### Option B: Headless CLI Scanner
-For a local scan and reports in all supported formats:
-```powershell
-& ".\release\win-x64\MinecraftSsForensics.exe" scan --consent --output "$env:USERPROFILE\Documents\SS_Reports" --mode FULL --gamemode "Crystal PvP" --format all
+### Option B: Direct CLI Commands (CMD / PowerShell)
+```cmd
+:: Full interactive CMD session
+MinecraftSsForensics.exe
+
+:: Automated headless scan with optional Modrinth online verification & browser check
+MinecraftSsForensics.exe scan --consent --output "%USERPROFILE%\Documents\SS_Reports" --mode FULL --gamemode "Crystal PvP" --format all
+
+:: List available gamemode policy rulesets
+MinecraftSsForensics.exe list-policies
+
+:: Staff cryptographic integrity seal check (in CMD)
+MinecraftSsForensics.exe verify "%USERPROFILE%\Documents\SS_Reports\forensic_report.json"
+
+:: Staff full terminal evidence inspection (in CMD)
+MinecraftSsForensics.exe inspect "%USERPROFILE%\Documents\SS_Reports\forensic_report.json"
 ```
 
-The required `--consent` flag acknowledges that the CLI will collect the configured process/module, Minecraft mod, execution-artifact, registry, USB-storage, service/driver and bounded file-discovery data locally. Browser history remains excluded unless `--browser` is also supplied. Online mod verification is disabled in CLI mode. Exit codes: `0` no prohibited indicators within inspected coverage, `1` execution/export error, `2` invalid arguments or suspicious/inconclusive assessment.
+The required `--consent` flag acknowledges local read-only collection of process/module/handle, bounded memory string, Minecraft mod/JAR, PE/staging, historical execution, registry, USB, driver, anti-forensic, and local DNS cache evidence. Both `--browser` and `--online` are opt-in and off by default. Exit codes: `0` no prohibited indicators within inspected coverage, `1` execution/export/tamper error, `2` invalid arguments or suspicious/violation/inconclusive assessment.
 
 #### CLI Command Reference:
-| Option | Shorthand | Description | Default |
+| Option / Subcommand | Shorthand | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `--consent` | | Required acknowledgement of the CLI collection scope | Required |
+| `scan` (or `--scan`) | | Execute automated forensic scan | Interactive CMD |
+| `verify <report.json>` | | Validate report `SHA256-CANONICAL-V2` integrity seal | |
+| `inspect <report.json>` | | Verify seal and print full structured report in CMD | |
+| `list-policies` | | Print supported gamemode rulesets | |
+| `--consent` / `--yes` | | Required acknowledgement of collection scope | Required |
 | `--mode <QUICK\|FULL>` | `-m` | Scan mode depth | `FULL` |
-| `--gamemode <name>` | `-g` | Gamemode policy (`Crystal PvP`, `Sword PvP`, `UHC`, `Default`) | `Crystal PvP` |
-| `--dir <path>` | `-d` | Custom Minecraft installation path | Auto-detected |
-| `--format <types>` | `-f` | Export format(s): `json`, `html`, `csv`, `markdown`, or `all` | `all` |
-| `--browser` | | Include sensitive browser history audit | `false` |
-| `--help` | `-h` | Display command-line help | |
+| `--gamemode <name>` | `-g` | Alias for `--policy` (`Crystal PvP`, `Sword PvP`, `UHC`, `Default`) | `Crystal PvP` |
+| `--policy <name>` | `-p` | Active gamemode ruleset | `Crystal PvP` |
+| `--dir <path>` | `-d` | Custom Minecraft installation directory | Auto-detected |
+| `--format <types>` | `-f` | Export format(s): `json`, `txt`, `csv`, `markdown`, `html`, or `all` | `json,txt,csv,markdown` |
+| `--browser` | | Opt in to Chromium cheat-domain history check | `false` |
+| `--online` | | Opt in to Modrinth/provider hash lookup | `false` |
+| `--skip-string-scan` | | Disable bounded JVM memory string scan | `false` |
+| `--skip-anti-forensics` | | Disable anti-forensic/tampering checks | `false` |
+| `--quiet` | `-q` | Suppress interactive banners | `false` |
+| `--help` / `--version` | `-h` / `-v` | Display help or version | |
 
-### Option C: For Staff Reviewers
-1. Launch `MinecraftSsForensics.Viewer.exe`.
-2. Click **Open Report File (.json)** and select the player's report.
-3. Review the verified cryptographic seal, verdict summary, and correlated evidence tabs.
+### Option C: For Staff Reviewers (CMD)
+1. Collect the player's sealed `.json` (or companion `.txt`) report.
+2. Run `MinecraftSsForensics.exe verify <report.json>` to confirm zero tampering (`SHA256-CANONICAL-V2`).
+3. Run `MinecraftSsForensics.exe inspect <report.json>` to review differentiated evidence categories, collection completeness, and confidence notes directly in CMD.
 
 ---
 
@@ -186,7 +193,7 @@ dotnet test backend/MinecraftSsForensics.sln -c Release -m:1
 
 ## 7. Detection boundaries
 
-A running Java process is treated as Minecraft only when its name is a supported Minecraft client or its command line contains a recognized Minecraft client/loader launch marker. Generic Java servers and unrelated Java applications are not assumed to be Minecraft. Loaded module enumeration and read-only memory inspection depend on Windows access rights and process architecture; unknown or unsigned DLLs alone are not proof of injection or cheating. Historical artifacts are best-effort sources, not exhaustive logs. Minecraft mods are inventoried and classified separately from proof that a mod loaded during a specific match.
+A running Java process is treated as Minecraft only when its name is a supported Minecraft client or its command line contains a recognized Minecraft client/loader launch marker. Generic Java servers and unrelated Java applications are not assumed to be Minecraft. Loaded module enumeration, open handle enumeration, and bounded read-only memory inspection depend on Windows access rights and process architecture; unknown DLLs, packed installers, dual-use drivers, or strings in memory alone are not proof of cheating. Historical artifacts are best-effort sources, not exhaustive logs. Minecraft mods are inventoried and classified separately from proof that a mod loaded during a specific match.
 
 ## 8. License
 

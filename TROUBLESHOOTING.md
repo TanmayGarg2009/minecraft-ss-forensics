@@ -13,12 +13,11 @@ This guide addresses common issues encountered by players running scans and staf
 2. Click **Run anyway**.
 3. You can verify the executable's SHA-256 hash against the release checksums published on GitHub before running.
 
-### Q: Prefetch or Driver Audit is marked `NOT_AVAILABLE`
-**Reason**: Windows restricts access to `C:\Windows\Prefetch` and low-level system event logs to administrative users.  
+### Q: Prefetch, Security Log (1102/4616), or Defender Exclusions are marked Unavailable / Limited
+**Reason**: Windows restricts access to `C:\Windows\Prefetch`, the `Security` event log, and Defender exclusion keys to elevated Administrators.
 **Resolution**:
-- Close the scanner.
-- Right-click `MinecraftSsForensics.exe` and select **Run as Administrator**.
-- Rerun the scan.
+- Open **Windows CMD** or **PowerShell** via **Run as Administrator**.
+- Re-run `MinecraftSsForensics.exe`.
 
 ### Q: The scan hangs or takes a very long time
 **Reason**: Deep directory scanning across multiple secondary or network drives with millions of files.  
@@ -30,19 +29,19 @@ This guide addresses common issues encountered by players running scans and staf
 
 ## 2. Staff Troubleshooting
 
-### Q: Viewer displays `⚠ TAMPER DETECTED: Report payload does not match cryptographic seal`
+### Q: `verify` displays `TAMPER DETECTED` / Digest Mismatch
 **Reason**: The report JSON file has been altered after it was generated. This happens when:
-1. A player manually edited fields in the JSON to hide a detected cheat.
+1. A player manually edited fields in the JSON to hide a detected artifact.
 2. A text editor reformatted lines or modified timestamp precision.
-3. The file was partially truncated or corrupted during transfer.  
-**Action**: **Do not accept tampered reports**. Request that the player rerun the scan and send the unaltered file directly.
+3. The file was truncated or corrupted during transfer.
+**Action**: **Do not accept tampered reports**. Request that the player re-run the scan and send the unaltered `.json` directly.
 
 ### Q: BAM shows device paths like `\Device\HarddiskVolume3\...`
-**Reason**: Background Activity Moderator records volume identifiers rather than DOS drive letters.  
-**Resolution**: The scanner automatically translates these paths to `C:\`, `D:\`, etc. via `QueryDosDevice`. If an unmapped volume appears, it indicates a removable drive or partition that has since been unmounted.
+**Reason**: Background Activity Moderator records kernel volume identifiers rather than DOS drive letters.
+**Resolution**: The scanner automatically translates these paths to `C:\`, `D:\`, etc. via `QueryDosDevice`. An unmapped volume usually represents a detached USB/external drive or mounted image.
 
-### Q: Mod is marked `UNKNOWN` but player claims it is legitimate
-**Reason**: The mod was compiled locally, downloaded from an unofficial mirror, or represents a private guild build.  
+### Q: Mod is marked `UNKNOWN` or `NeedsReview` (obfuscation / security capability / low Modrinth downloads)
+**Reason**: The mod may be a private build, commercial cosmetic/anticheat mod, obfuscated utility, or a valid utility downloaded offline.
 **Action**:
-- Check the **Bytecode Capabilities** tab in the viewer.
-- If it contains no suspicious APIs (`Robot`, `cursor`, `packet`, `autoCrystal`), mark as approved for casual play or request the player provide the original source link.
+- Inspect the mod's findings and `WhatIsNotProven` guidance in `MinecraftSsForensics.exe inspect <report.json>`.
+- Re-scan with `--online` (with player consent) to verify SHA-512 identity against Modrinth, and confirm obfuscation/reflection flags are not assumed guilty without cheat class/policy corroboration.

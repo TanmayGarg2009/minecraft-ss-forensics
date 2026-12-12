@@ -2,15 +2,24 @@ using System;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using MinecraftSsForensics.Scanner.Archive;
 using MinecraftSsForensics.Scanner.Cheats;
 using MinecraftSsForensics.Scanner.Collectors;
+using MinecraftSsForensics.Scanner.Engine;
 using MinecraftSsForensics.Scanner.Export;
+using MinecraftSsForensics.Scanner.Hashing;
+using MinecraftSsForensics.Scanner.LogsAndHistory;
+using MinecraftSsForensics.Scanner.Lookalike;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Policy;
 using MinecraftSsForensics.Scanner.Process;
+using MinecraftSsForensics.Scanner.Verification;
 using Xunit;
 
 namespace MinecraftSsForensics.Scanner.Tests;
@@ -224,5 +233,831 @@ public class AdvancedForensicsAndCoverageTests
         // PID -9999 or non-existent PID should safely return null without throwing exceptions
         string? cwd = ProcessScanner.TryGetProcessCurrentDirectory(-9999);
         Assert.Null(cwd);
+    }
+
+    [Fact]
+    public void NormalizeUnicodeEvasion_FoldsCyrillicGreekAndZeroWidthHomoglyphs_WithoutFalsePositives()
+    {
+        // Mix Cyrillic 'а','е','о' + Zero-Width Space inside a cheat name
+        string confusable = "d\u043E\u043Emsd\u0430y\u200Bcli\u0435nt.jar";
+        string folded = CheatDetectionDatabase.NormalizeUnicodeEvasion(confusable);
+        Assert.Equal("doomsdayclient.jar", folded);
+
+        var match = CheatDetectionDatabase.MatchFileName(confusable);
+        Assert.NotNull(match);
+        Assert.Equal("Doomsday Client", match.Name);
+
+        // Benign short words must NOT match high-specificity memory indicators
+        Assert.Null(CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator("Spark Profiler Mod"));
+        Assert.Null(CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator("DonutSMP Resource Pack"));
+    }
+
+    [Fact]
+    public async Task SafeArchiveInspector_DetectsUndeclaredNestedJar_EmbeddedExe_AndDisguisedMagic()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"deep_jar_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string jarPath = Path.Combine(tempDir, "sodium-fake.jar");
+
+        try
+        {
+            // Build inner nested JAR bytes containing an obfuscated single-letter class name
+            byte[] innerJarBytes;
+            using (var innerMs = new MemoryStream())
+            {
+                using (var innerZip = new ZipArchive(innerMs, ZipArchiveMode.Create, leaveOpen: true))
+                {
+                    var cls = innerZip.CreateEntry("a/b.class");
+                    await using var cs = cls.Open();
+                    // Minimal valid Java class header (CAFEBABE)
+                    await cs.WriteAsync(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                }
+                innerJarBytes = innerMs.ToArray();
+            }
+
+            using (var zip = ZipFile.Open(jarPath, ZipArchiveMode.Create))
+            {
+                var modJson = zip.CreateEntry("fabric.mod.json");
+                await using (var mw = new StreamWriter(modJson.Open()))
+                {
+                    await mw.WriteAsync("""{"schemaVersion":1,"id":"sodium","version":"0.5.0","name":"Sodium"}""");
+                }
+
+                // Undeclared nested JAR (not declared in fabric.mod.json jars[])
+                var nested = zip.CreateEntry("META-INF/hidden/payload.jar");
+                await using (var ns = nested.Open())
+                    await ns.WriteAsync(innerJarBytes);
+
+                // Embedded PE executable inside JAR
+                var exeEntry = zip.CreateEntry("assets/helper.exe");
+                await using (var es = exeEntry.Open())
+                    await es.WriteAsync(new byte[] { 0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00 });
+
+                // Disguised ZIP archive named .png
+                var pngEntry = zip.CreateEntry("assets/icon.png");
+                await using (var ps = pngEntry.Open())
+                    await ps.WriteAsync(new byte[] { 0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00 });
+            }
+
+            var inspector = new SafeArchiveInspector();
+            var meta = await inspector.InspectModJarAsync(jarPath);
+
+            Assert.True(meta.ParseSuccess);
+            Assert.Contains(meta.UndeclaredNestedJars, x => x.Contains("payload.jar"));
+            Assert.Contains(meta.EmbeddedExecutables, x => x.Contains("helper.exe"));
+            Assert.Contains(meta.DisguisedMagicEntries, x => x.Contains("icon.png"));
+            Assert.True(meta.IsFakePopularModIdentity);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void PeBinaryAnalyzer_ExtractsPackerSection_HighEntropy_AndCheatStrings()
+    {
+        string tempExe = Path.Combine(Path.GetTempPath(), $"synthetic_pe_{Guid.NewGuid():N}.exe");
+        try
+        {
+            byte[] buf = new byte[4096];
+            // DOS header MZ + e_lfanew = 0x80
+            buf[0] = 0x4D; buf[1] = 0x5A;
+            BitConverter.GetBytes(0x80).CopyTo(buf, 0x3C);
+
+            // PE signature at 0x80
+            buf[0x80] = 0x50; buf[0x81] = 0x45; buf[0x82] = 0x00; buf[0x83] = 0x00;
+            // COFF header: Machine=AMD64 (0x8664), NumberOfSections=1, SizeOfOptionalHeader=240 (0xF0)
+            BitConverter.GetBytes((ushort)0x8664).CopyTo(buf, 0x84);
+            BitConverter.GetBytes((ushort)1).CopyTo(buf, 0x86);
+            BitConverter.GetBytes((ushort)0xF0).CopyTo(buf, 0x94);
+
+            // Optional header PE32+ magic (0x20B) at 0x98
+            BitConverter.GetBytes((ushort)0x020B).CopyTo(buf, 0x98);
+            BitConverter.GetBytes((uint)16).CopyTo(buf, 0x98 + 108);
+
+            // Section header at 0x98 + 0xF0 = 0x188: ".vmp0"
+            int secOff = 0x188;
+            Encoding.ASCII.GetBytes(".vmp0\0\0\0").CopyTo(buf, secOff);
+            BitConverter.GetBytes((uint)0x800).CopyTo(buf, secOff + 8);   // VirtualSize
+            BitConverter.GetBytes((uint)0x1000).CopyTo(buf, secOff + 12); // VirtualAddress
+            BitConverter.GetBytes((uint)2048).CopyTo(buf, secOff + 16);   // RawSize
+            BitConverter.GetBytes((uint)1024).CopyTo(buf, secOff + 20);   // RawAddress
+
+            // Fill raw section [1024..3072) with high-entropy bytes + cheat marker string
+            var rng = new Random(42);
+            for (int i = 1024; i < 3000; i++) buf[i] = (byte)rng.Next(0, 256);
+            buf[3000] = 0;
+            Encoding.ASCII.GetBytes("doomsdayclient/module").CopyTo(buf, 3001);
+            buf[3022] = 0;
+
+            File.WriteAllBytes(tempExe, buf);
+
+            var pe = PeBinaryAnalyzer.AnalyzeFile(tempExe);
+            Assert.True(pe.IsValidPe);
+            Assert.True(pe.Is64Bit);
+            Assert.Contains(".vmp0", pe.PackerSections);
+            Assert.True(pe.MaxSectionEntropy >= 7.2);
+            Assert.True(pe.HasHighEntropyPacking);
+            Assert.Contains("doomsdayclient", pe.MatchedCheatStrings);
+        }
+        finally
+        {
+            if (File.Exists(tempExe)) File.Delete(tempExe);
+        }
+    }
+
+    [Fact]
+    public void FileDiscoveryScanner_DetectsClickerScript_AndHiddenNtfsAds()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"staging_scan_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string scriptPath = Path.Combine(tempDir, "helper.ps1");
+        string notesPath = Path.Combine(tempDir, "notes.txt");
+
+        try
+        {
+            File.WriteAllText(scriptPath, """
+                # autoclick helper
+                Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern uint SendInput(...); [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);'
+                """);
+            File.WriteAllText(notesPath, "innocent notes");
+
+            bool adsWritten = false;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                try
+                {
+                    File.WriteAllBytes($"{notesPath}:hidden.exe", new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+                    adsWritten = true;
+                }
+                catch { /* Non-NTFS filesystem */ }
+            }
+
+            var discovery = new FileDiscoveryScanner();
+            discovery.ScanDirectoryForArtifacts(tempDir, out var findings);
+
+            var scriptFinding = Assert.Single(findings.Where(f => f.RuleId == "FILE-SCRIPT-STAGER-OR-CLICKER"));
+            Assert.Contains("does NOT prove execution", scriptFinding.WhatIsNotProven);
+
+            if (adsWritten)
+            {
+                var adsFinding = Assert.Single(findings.Where(f => f.RuleId == "FILE-HIDDEN-NTFS-ADS"));
+                Assert.Contains("MZ", adsFinding.Interpretation);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void AntiForensicScanner_CheckHostsFile_DetectsBlockedModAndRepoDomains()
+    {
+        string tempHosts = Path.Combine(Path.GetTempPath(), $"hosts_{Guid.NewGuid():N}.txt");
+        try
+        {
+            File.WriteAllText(tempHosts, """
+                # localhost
+                127.0.0.1 localhost
+                0.0.0.0 api.modrinth.com
+                127.0.0.1 github.com
+                """);
+
+            var findings = new System.Collections.Generic.List<FindingRecord>();
+            var limitations = new System.Collections.Generic.List<string>();
+            AntiForensicScanner.CheckHostsFile(findings, limitations, tempHosts);
+
+            var f = Assert.Single(findings);
+            Assert.Equal("ANTIFORENSIC-HOSTS-BLOCK", f.RuleId);
+            Assert.Contains("api.modrinth.com", f.Interpretation);
+            Assert.Contains("github.com", f.Interpretation);
+        }
+        finally
+        {
+            if (File.Exists(tempHosts)) File.Delete(tempHosts);
+        }
+    }
+
+    [Fact]
+    public void TxtReportExporter_SanitizesPathsAndRendersLimitations()
+    {
+        var report = new StandaloneReport
+        {
+            ScanMode = "FULL",
+            TargetSystem = new TargetSystemInfo
+            {
+                OsName = "Windows 11",
+                Architecture = "X64"
+            },
+            PolicyEvaluation = new PolicyEvaluationSummary
+            {
+                AppliedGamemode = "Crystal PvP",
+                AppliedPolicyName = "Crystal PvP Competitive"
+            },
+            ScanCompletedAt = DateTimeOffset.UtcNow
+        };
+        report.TechnicalLimitations.Add("Prefetch requires Admin");
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "TEST-RULE",
+            FindingTitle = "Test Finding",
+            Classification = FindingClassification.NeedsReview,
+            Severity = Severity.Medium,
+            EvidenceSource = "TestSource",
+            FilePath = @"C:\Users\AlicePlayer\Downloads\test.jar",
+            Interpretation = "Located in C:\\Users\\AlicePlayer\\Downloads\\test.jar",
+            WhatIsNotProven = "Does not prove execution"
+        });
+
+        string txt = TxtReportExporter.ExportToText(report);
+
+        Assert.Contains("MINECRAFT SS FORENSICS - TERMINAL FORENSIC REPORT", txt);
+        Assert.DoesNotContain("AlicePlayer", txt);
+        Assert.Contains("[REDACTED_USER]", txt);
+        Assert.Contains("Prefetch requires Admin", txt);
+        Assert.Contains("Does not prove execution", txt);
+    }
+
+    [Fact]
+    public async Task ModrinthVerificationProvider_PopulatesDownloadCountAndSlug()
+    {
+        string sha512 = new string('a', 128);
+        var handler = new StubModrinthHttpHandler(sha512);
+        using var client = new HttpClient(handler);
+        var provider = new ModrinthVerificationProvider(client);
+
+        var mod = new DiscoveredMod
+        {
+            FileName = "custom-mod.jar",
+            FileSizeBytes = 1024,
+            Hashes = new FileHashResult { Sha512 = sha512 }
+        };
+
+        var result = await provider.VerifyByHashAsync(mod);
+
+        Assert.NotNull(result);
+        Assert.Equal(ModVerificationState.VERIFIED_EXACT_RELEASE, result.State);
+        Assert.Equal("LowDLTestMod", result.ProjectName);
+        Assert.Equal("lowdl-mod", result.ProjectSlug);
+        Assert.Equal(150, result.DownloadCount);
+        Assert.Equal("https://modrinth.com/mod/lowdl-mod", result.ProjectUrl);
+    }
+
+    [Fact]
+    public async Task FileDiscoveryScanner_DistinguishesServerAnticheatPluginFromClientCheatJar()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ac_plugin_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string jarPath = Path.Combine(tempDir, "TestAntiCheat.jar");
+
+        try
+        {
+            using (var zip = ZipFile.Open(jarPath, ZipArchiveMode.Create))
+            {
+                var pYml = zip.CreateEntry("plugin.yml");
+                await using (var pw = new StreamWriter(pYml.Open()))
+                    await pw.WriteAsync("name: TestAntiCheat\nversion: 1.0\nmain: com.example.anticheat.Plugin");
+
+                var cls = zip.CreateEntry("com/example/anticheat/KillAuraCheck.class");
+                await using var cs = cls.Open();
+                // Minimal constant pool containing "KillAuraCheck" UTF8 string so StaticBytecodeAnalyzer parses it
+                byte[] utf = Encoding.UTF8.GetBytes("KillAuraCheck");
+                var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+                bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                bw.Write((byte)0x00); bw.Write((byte)0x02); // cp_count = 2
+                bw.Write((byte)1); // CONSTANT_Utf8
+                bw.Write((byte)(utf.Length >> 8)); bw.Write((byte)(utf.Length & 0xFF));
+                bw.Write(utf);
+                await cs.WriteAsync(ms.ToArray());
+            }
+
+            var scanner = new FileDiscoveryScanner();
+            scanner.ScanDirectoryForArtifacts(tempDir, out var findings);
+
+            var acFinding = Assert.Single(findings.Where(f => f.RuleId == "FILE-STAGED-ANTICHEAT-PLUGIN"));
+            Assert.Equal(FindingClassification.Informational, acFinding.Classification);
+            Assert.Equal(Severity.Informational, acFinding.Severity);
+            Assert.DoesNotContain(findings, f => f.RuleId == "FILE-STAGED-CHEAT-JAR");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void ProcessScanner_CrossCheckMemoryHitsAgainstLatestLogs_IdentifiesChatFalsePositives()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"chatlog_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(tempDir, "logs"));
+        string logPath = Path.Combine(tempDir, "logs", "latest.log");
+
+        try
+        {
+            File.WriteAllText(logPath, """
+                [12:00:01] [Render thread/INFO]: [CHAT] <PlayerOne> someone talked about killaura in chat
+                [12:00:05] [Render thread/INFO]: Starting integrated server
+                """);
+
+            var proc = new DiscoveredProcess
+            {
+                ProcessId = 1234,
+                ProcessName = "javaw",
+                CurrentWorkingDirectory = tempDir,
+                MemoryCheatStringHits = new()
+                {
+                    "Indicator 'killaura' near 0x1000 [ASCII]",
+                    "Indicator 'prestigeclient' near 0x2000 [ASCII]"
+                }
+            };
+
+            ProcessScanner.CrossCheckMemoryHitsAgainstLatestLogs(proc);
+
+            Assert.Contains("killaura", proc.ChatFilteredMemoryHits);
+            Assert.DoesNotContain("prestigeclient", proc.ChatFilteredMemoryHits);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task SafeArchiveInspector_DetectsDynamicMixinInjection_AndScriptEngineEval()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"bytecode_sec_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string jarPath = Path.Combine(tempDir, "dynmod.jar");
+
+        try
+        {
+            using (var zip = ZipFile.Open(jarPath, ZipArchiveMode.Create))
+            {
+                var cls = zip.CreateEntry("com/test/DynamicLoader.class");
+                await using var cs = cls.Open();
+                string[] pool =
+                {
+                    "org/spongepowered/asm/mixin/Mixins",
+                    "addConfiguration",
+                    "javax/script/ScriptEngineManager",
+                    "javax/script/ScriptEngine",
+                    "eval",
+                    "net/lenni0451/reflect/ClassLoaders"
+                };
+
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+                bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                ushort cpCount = (ushort)(pool.Length + 1);
+                bw.Write((byte)(cpCount >> 8)); bw.Write((byte)(cpCount & 0xFF));
+                foreach (var s in pool)
+                {
+                    byte[] utf = Encoding.UTF8.GetBytes(s);
+                    bw.Write((byte)1);
+                    bw.Write((byte)(utf.Length >> 8)); bw.Write((byte)(utf.Length & 0xFF));
+                    bw.Write(utf);
+                }
+                await cs.WriteAsync(ms.ToArray());
+            }
+
+            var meta = await new SafeArchiveInspector().InspectModJarAsync(jarPath);
+            Assert.True(meta.BytecodeAnalysis.HasDynamicMixinInjection);
+            Assert.True(meta.BytecodeAnalysis.HasScriptEngineEval);
+            Assert.True(meta.BytecodeAnalysis.HasReflectiveClassloaderBypass);
+            Assert.Contains(meta.SecurityBehaviorFlags, s => s.Contains("Mixins.addConfiguration"));
+            Assert.Contains(meta.SecurityBehaviorFlags, s => s.Contains("ScriptEngine"));
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void CheatDetectionDatabase_DetectsExpandedExternalAndCommunityCheatIndicators()
+    {
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("dev/zprestige/prestige/api/mixin/K.class"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("net/onyx/module/Module.class"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("net/mommymarlow/marlowclient/Mod.class"));
+        Assert.Equal("cocaineclicker", CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator("cocaineclicker.modules.misc"));
+        Assert.Equal("slinky_library.dll", CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator("couldn't find slinky_library.dll in memory"));
+        Assert.Equal("shadow clicker", CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator("Shadow Clicker active"));
+    }
+
+    [Fact]
+    public async Task ModrinthVerificationProvider_VerifyBatchByHashes_PopulatesVersionAndProjects()
+    {
+        string sha512A = new string('b', 128);
+        var handler = new StubBatchModrinthHttpHandler(sha512A);
+        using var client = new HttpClient(handler);
+        var provider = new ModrinthVerificationProvider(client);
+
+        var mod = new DiscoveredMod
+        {
+            FileName = "dynamic-fps-3.7.3.jar",
+            FileSizeBytes = 2048,
+            Hashes = new FileHashResult { Sha256 = new string('c', 64), Sha512 = sha512A },
+            Metadata = new ModMetadata { ParseSuccess = true, ModId = "dynamic_fps" }
+        };
+
+        var results = await provider.VerifyBatchByHashesAsync(new[] { mod });
+        Assert.True(results.TryGetValue(sha512A, out var result));
+        Assert.Equal(ModVerificationState.VERIFIED_EXACT_RELEASE, result.State);
+        Assert.Equal("Dynamic FPS", result.ProjectName);
+        Assert.Equal("dynamic-fps", result.ProjectSlug);
+        Assert.Equal(25000000, result.DownloadCount);
+        Assert.Equal("https://modrinth.com/mod/dynamic-fps", result.ProjectUrl);
+    }
+
+    [Fact]
+    public void InstallationLocator_DiscoversSkLauncherInstances()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"sk_loc_{Guid.NewGuid():N}");
+        string appData = Path.Combine(tempRoot, "AppData");
+        string modsDir = Path.Combine(appData, ".sklauncher", "instances", "fabric-1-21", "mods");
+        Directory.CreateDirectory(modsDir);
+
+        try
+        {
+            var locator = new InstallationLocator(appData, tempRoot, tempRoot);
+            var instances = locator.DiscoverInstallations();
+            Assert.Contains(instances, i =>
+                i.LauncherType == "SKlauncher" &&
+                i.ModsPath.Equals(modsDir, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true);
+        }
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_RuntimeProcessGameDirectory_IsAuditedDuringModScan()
+    {
+        string tempGameDir = Path.Combine(Path.GetTempPath(), $"rt_gamedir_{Guid.NewGuid():N}");
+        string modsDir = Path.Combine(tempGameDir, "mods");
+        Directory.CreateDirectory(modsDir);
+        string cheatJar = Path.Combine(modsDir, "custom-helper.jar");
+
+        try
+        {
+            using (var zip = ZipFile.Open(cheatJar, ZipArchiveMode.Create))
+            {
+                var fj = zip.CreateEntry("fabric.mod.json");
+                await using (var sw = new StreamWriter(fj.Open()))
+                    await sw.WriteAsync("{\"schemaVersion\":1,\"id\":\"helper\",\"name\":\"Custom Helper\"}");
+
+                var cls = zip.CreateEntry("dev/zprestige/prestige/TestClient.class");
+                await using var cs = cls.Open();
+                byte[] utf = Encoding.UTF8.GetBytes("dev/zprestige/prestige");
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+                bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                bw.Write((byte)0x00); bw.Write((byte)0x02);
+                bw.Write((byte)1);
+                bw.Write((byte)(utf.Length >> 8)); bw.Write((byte)(utf.Length & 0xFF));
+                bw.Write(utf);
+                await cs.WriteAsync(ms.ToArray());
+            }
+
+            var stubProc = new StubProcessScanner(new DiscoveredProcess
+            {
+                ProcessId = 42424,
+                ProcessName = "javaw",
+                IsGameProcess = true,
+                GameDirectory = tempGameDir,
+                RedactedCommandLine = $"javaw.exe net.minecraft.client.main.Main --gameDir \"{tempGameDir}\""
+            });
+
+            var emptyLocator = new InstallationLocator(
+                Path.Combine(tempGameDir, "missing1"),
+                Path.Combine(tempGameDir, "missing2"),
+                Path.Combine(tempGameDir, "missing3"));
+
+            var engine = new StandaloneScannerEngine(
+                processScanner: stubProc,
+                installationLocator: emptyLocator);
+
+            var consent = new ConsentScopeConfig
+            {
+                ConsentGiven = true,
+                ConsentTimestamp = DateTimeOffset.UtcNow,
+                InspectMinecraftMods = true,
+                InspectProcessesAndModules = true,
+                InspectExecutionArtifacts = false,
+                InspectRegistryArtifacts = false,
+                InspectUsbHistory = false,
+                InspectBrowserHistory = false,
+                InspectFileDiscovery = false,
+                InspectServicesAndDrivers = false,
+                InspectAntiForensics = false,
+                InspectDnsCache = false
+            };
+
+            var report = await engine.ExecuteScanAsync(consent, scanMode: "QUICK");
+            Assert.Contains(report.ModInventory, m => m.FileName.Equals("custom-helper.jar", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(report.Findings, f => f.RuleId == "CHEAT-BYTECODE-CLASS");
+        }
+        finally
+        {
+            if (Directory.Exists(tempGameDir)) Directory.Delete(tempGameDir, true);
+        }
+    }
+
+    [Fact]
+    public async Task StaticBytecodeAnalyzer_GlfwCallbackAndNonCipherDefineClass_DoNotFalsePositive()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"fp_bytecode_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string jarPath = Path.Combine(tempDir, "legit-perf.jar");
+
+        try
+        {
+            using (var zip = ZipFile.Open(jarPath, ZipArchiveMode.Create))
+            {
+                var fj = zip.CreateEntry("fabric.mod.json");
+                await using (var sw = new StreamWriter(fj.Open()))
+                    await sw.WriteAsync("{\"schemaVersion\":1,\"id\":\"legitperf\",\"name\":\"Legit Perf\"}");
+
+                var cls = zip.CreateEntry("com/example/PerfIdle.class");
+                await using var cs = cls.Open();
+                string[] strs = { "glfwSetMouseButtonCallback", "defineClass", "java/util/Base64" };
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+                bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                bw.Write((byte)0x00); bw.Write((byte)(strs.Length + 1));
+                foreach (var s in strs)
+                {
+                    byte[] utf = Encoding.UTF8.GetBytes(s);
+                    bw.Write((byte)1);
+                    bw.Write((byte)(utf.Length >> 8)); bw.Write((byte)(utf.Length & 0xFF));
+                    bw.Write(utf);
+                }
+                await cs.WriteAsync(ms.ToArray());
+            }
+
+            var meta = await new SafeArchiveInspector().InspectModJarAsync(jarPath);
+            Assert.NotNull(meta.BytecodeAnalysis);
+            Assert.False(meta.BytecodeAnalysis.HasCryptoDynamicLoader);
+            Assert.DoesNotContain(meta.BytecodeAnalysis.DetectedCapabilities, c => c.CapabilityType == BytecodeCapabilityType.InputSimulation);
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void FileDiscoveryScanner_MsvcCrtSetupWithHighEntropy_DoesNotTriggerInjectionCapability()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"crt_setup_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string exePath = Path.Combine(tempDir, "MouseDriverSetup.exe");
+
+        try
+        {
+            byte[] buf = new byte[4096];
+            buf[0] = 0x4D; buf[1] = 0x5A;
+            BitConverter.GetBytes(0x80).CopyTo(buf, 0x3C);
+            buf[0x80] = 0x50; buf[0x81] = 0x45;
+            BitConverter.GetBytes((ushort)0x8664).CopyTo(buf, 0x84);
+            BitConverter.GetBytes((ushort)1).CopyTo(buf, 0x86);
+            BitConverter.GetBytes((ushort)0xF0).CopyTo(buf, 0x94);
+            BitConverter.GetBytes((ushort)0x020B).CopyTo(buf, 0x98);
+            BitConverter.GetBytes((uint)16).CopyTo(buf, 0x98 + 108);
+
+            int secOff = 0x188;
+            Encoding.ASCII.GetBytes(".rsrc\0\0\0").CopyTo(buf, secOff);
+            BitConverter.GetBytes((uint)0x800).CopyTo(buf, secOff + 8);
+            BitConverter.GetBytes((uint)0x1000).CopyTo(buf, secOff + 12);
+            BitConverter.GetBytes((uint)2048).CopyTo(buf, secOff + 16);
+            BitConverter.GetBytes((uint)1024).CopyTo(buf, secOff + 20);
+
+            var rng = new Random(7);
+            for (int i = 1024; i < 3000; i++) buf[i] = (byte)rng.Next(0, 256);
+            Encoding.ASCII.GetBytes("IsDebuggerPresent\0ResumeThread\0SuspendThread\0").CopyTo(buf, 3000);
+            File.WriteAllBytes(exePath, buf);
+
+            var scanner = new FileDiscoveryScanner();
+            scanner.ScanDirectoryForArtifacts(tempDir, out var findings);
+            Assert.DoesNotContain(findings, f => f.RuleId == "FILE-PE-INJECTION-CAPABILITY");
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true);
+        }
+    }
+
+    [Fact]
+    public void LookalikeDetector_DuplicateModId_EmitsLowSeverity()
+    {
+        var detector = new LookalikeDetector();
+        var m1 = new DiscoveredMod
+        {
+            FileName = "voicechat-1.0.jar",
+            FilePath = "C:\\mc\\mods\\voicechat-1.0.jar",
+            Metadata = new ModMetadata { ModId = "voicechat", ModName = "Simple Voice Chat" }
+        };
+        var m2 = new DiscoveredMod
+        {
+            FileName = "voicechat-2.0.jar",
+            FilePath = "C:\\mc\\mods\\voicechat-2.0.jar",
+            Metadata = new ModMetadata { ModId = "voicechat", ModName = "Simple Voice Chat" }
+        };
+        var ver = new ModVerificationResult { State = ModVerificationState.UNKNOWN_OR_UNLISTED };
+        var findings = detector.AnalyzeMods(new[] { (m1, ver), (m2, ver) });
+        var dup = Assert.Single(findings.Where(f => f.RuleId == "MOD-DUPLICATE-ID"));
+        Assert.Equal("Low", dup.Severity);
+    }
+
+    [Fact]
+    public void LookalikeDetector_SameModIdAcrossDifferentInstances_DoesNotEmitDuplicateId()
+    {
+        var detector = new LookalikeDetector();
+        var m1 = new DiscoveredMod
+        {
+            FileName = "sodium-0.5.11.jar",
+            FilePath = "C:\\instanceA\\mods\\sodium-0.5.11.jar",
+            Metadata = new ModMetadata { ModId = "sodium", ModName = "Sodium" }
+        };
+        var m2 = new DiscoveredMod
+        {
+            FileName = "sodium-0.5.11.jar",
+            FilePath = "C:\\instanceB\\mods\\sodium-0.5.11.jar",
+            Metadata = new ModMetadata { ModId = "sodium", ModName = "Sodium" }
+        };
+        var ver = new ModVerificationResult { State = ModVerificationState.VERIFIED_EXACT_RELEASE };
+        var findings = detector.AnalyzeMods(new[] { (m1, ver), (m2, ver) });
+        Assert.DoesNotContain(findings, f => f.RuleId == "MOD-DUPLICATE-ID");
+    }
+
+    [Fact]
+    public void WalksyLib_VerifiedLibrary_NotProhibitedAsWalksyCrystalOptimizer()
+    {
+        Assert.Null(CheatDetectionDatabase.MatchFileName("WalksyLib-2.0.5+1.21-1.21.1.jar"));
+        Assert.Null(CheatDetectionDatabase.MatchClassOrPackage("me/walksy/lib/WalksyLib.class"));
+
+        var policyEngine = new ModPolicyEngine();
+        var crystalPolicy = ModPolicyRegistry.CreateCrystalPvpPolicy();
+        var mod = new DiscoveredMod
+        {
+            FileName = "WalksyLib-2.0.5+1.21-1.21.1.jar",
+            Metadata = new ModMetadata { ParseSuccess = true, ModId = "walksy-lib", ModName = "Walksy Lib" }
+        };
+        var ver = new ModVerificationResult
+        {
+            State = ModVerificationState.VERIFIED_EXACT_RELEASE,
+            Provider = "Modrinth",
+            ProjectId = "walksy-lib",
+            ProjectSlug = "walksy-lib",
+            ProjectName = "Walksy Lib",
+            DownloadCount = 50000
+        };
+
+        var eval = policyEngine.EvaluateMod(mod, ver, crystalPolicy);
+        Assert.False(eval.Policy.IsProhibited());
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_RuntimeCheatModInActiveGameDirWithMemoryMatch_CorroboratesToStrongEvidenceMinecraft()
+    {
+        string tempGameDir = Path.Combine(Path.GetTempPath(), $"active_cheat_{Guid.NewGuid():N}");
+        string modsDir = Path.Combine(tempGameDir, "mods");
+        Directory.CreateDirectory(modsDir);
+        string cheatJar = Path.Combine(modsDir, "prestige-0.1.0.jar");
+
+        try
+        {
+            using (var zip = ZipFile.Open(cheatJar, ZipArchiveMode.Create))
+            {
+                var fj = zip.CreateEntry("fabric.mod.json");
+                await using (var sw = new StreamWriter(fj.Open()))
+                    await sw.WriteAsync("{\"schemaVersion\":1,\"id\":\"prestige\",\"name\":\"Prestige\"}");
+
+                var cls = zip.CreateEntry("dev/zprestige/prestige/client/Prestige.class");
+                await using var cs = cls.Open();
+                byte[] utf = Encoding.UTF8.GetBytes("dev/zprestige/prestige");
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+                bw.Write(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00, 0x00, 0x3D });
+                bw.Write((byte)0x00); bw.Write((byte)0x02);
+                bw.Write((byte)1);
+                bw.Write((byte)(utf.Length >> 8)); bw.Write((byte)(utf.Length & 0xFF));
+                bw.Write(utf);
+                await cs.WriteAsync(ms.ToArray());
+            }
+
+            var stubProc = new StubProcessScanner(new DiscoveredProcess
+            {
+                ProcessId = 51515,
+                ProcessName = "javaw",
+                IsGameProcess = true,
+                GameDirectory = tempGameDir,
+                RedactedCommandLine = $"javaw.exe net.minecraft.client.main.Main --gameDir \"{tempGameDir}\"",
+                MemoryCheatStringHits = new List<string> { "Indicator 'dev/zprestige' near 0x1000 [ASCII]" }
+            });
+
+            var emptyLocator = new InstallationLocator(
+                Path.Combine(tempGameDir, "m1"),
+                Path.Combine(tempGameDir, "m2"),
+                Path.Combine(tempGameDir, "m3"));
+
+            var engine = new StandaloneScannerEngine(
+                processScanner: stubProc,
+                installationLocator: emptyLocator);
+
+            var consent = new ConsentScopeConfig
+            {
+                ConsentGiven = true,
+                ConsentTimestamp = DateTimeOffset.UtcNow,
+                InspectMinecraftMods = true,
+                InspectProcessesAndModules = true,
+                InspectProcessMemoryStrings = true,
+                InspectExecutionArtifacts = false,
+                InspectRegistryArtifacts = false,
+                InspectUsbHistory = false,
+                InspectBrowserHistory = false,
+                InspectFileDiscovery = false,
+                InspectServicesAndDrivers = false,
+                InspectAntiForensics = false,
+                InspectDnsCache = false
+            };
+
+            var report = await engine.ExecuteScanAsync(consent, scanMode: "QUICK");
+            Assert.NotNull(report.EvidenceGraph);
+            Assert.True(report.EvidenceGraph.IsValid);
+            Assert.Contains(report.Findings, f => f.RuleId == "PROC-CHEAT-CORROBORATED-ACTIVE" && f.Severity == Severity.Critical);
+            Assert.Equal(InvestigationVerdict.StrongEvidenceMinecraft, report.Verdict.OverallAssessment);
+        }
+        finally
+        {
+            if (Directory.Exists(tempGameDir)) Directory.Delete(tempGameDir, true);
+        }
+    }
+
+    private sealed class StubProcessScanner : IProcessScanner
+    {
+        private readonly DiscoveredProcess _proc;
+        public StubProcessScanner(DiscoveredProcess proc) => _proc = proc;
+        public List<DiscoveredProcess> ScanProcesses(bool inspectModules = true) => new() { _proc };
+    }
+
+    private sealed class StubBatchModrinthHttpHandler : HttpMessageHandler
+    {
+        private readonly string _sha512;
+        public StubBatchModrinthHttpHandler(string sha512) => _sha512 = sha512;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            if (url.EndsWith("/version_files", StringComparison.OrdinalIgnoreCase))
+            {
+                string json = "{\"" + _sha512 + "\":{\"id\":\"verBatch\",\"project_id\":\"projBatch\",\"version_number\":\"3.7.3\",\"game_versions\":[\"1.21\"],\"loaders\":[\"fabric\"],\"files\":[{\"filename\":\"dynamic-fps-3.7.3.jar\",\"size\":2048,\"hashes\":{\"sha512\":\"" + _sha512 + "\"}}]}}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                });
+            }
+            if (url.Contains("/projects?ids="))
+            {
+                string projJson = "[{\"id\":\"projBatch\",\"slug\":\"dynamic-fps\",\"title\":\"Dynamic FPS\",\"downloads\":25000000}]";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(projJson, Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
+    }
+
+    private sealed class StubModrinthHttpHandler : HttpMessageHandler
+    {
+        private readonly string _sha512;
+        public StubModrinthHttpHandler(string sha512) => _sha512 = sha512;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string url = request.RequestUri?.ToString() ?? string.Empty;
+            if (url.Contains($"/version_file/{_sha512}"))
+            {
+                string json = "{\"id\":\"ver1\",\"project_id\":\"proj1\",\"version_number\":\"1.0.0\",\"game_versions\":[\"1.21.1\"],\"loaders\":[\"fabric\"],\"files\":[{\"filename\":\"custom-mod.jar\",\"size\":1024,\"hashes\":{\"sha512\":\"" + _sha512 + "\"}}]}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
+                });
+            }
+            if (url.Contains("/project/proj1"))
+            {
+                string projJson = "{\"id\":\"proj1\",\"slug\":\"lowdl-mod\",\"title\":\"LowDLTestMod\",\"downloads\":150}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(projJson, Encoding.UTF8, "application/json")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }
     }
 }

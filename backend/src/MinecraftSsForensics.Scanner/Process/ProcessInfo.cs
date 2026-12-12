@@ -18,6 +18,8 @@ public class DiscoveredProcess
     public bool HasStartTime => StartTime.HasValue;
     public string? RedactedCommandLine { get; set; }
     public string? CurrentWorkingDirectory { get; set; }
+    public string? GameDirectory { get; set; }
+    public string? ClientJarPath { get; set; }
     public string? JavaVersion { get; set; }
     public string? Architecture { get; set; }
     public bool IsGameProcess { get; set; }
@@ -25,6 +27,18 @@ public class DiscoveredProcess
     public bool IsCheatProcess { get; set; }
     public string? MatchedCheatName { get; set; }
     public List<string> JavaAgents { get; set; } = new();
+    public List<string> NativeAgents { get; set; } = new();
+    public List<string> BootClasspathOverrides { get; set; } = new();
+    public List<string> AdditionalModsPaths { get; set; } = new();
+    public List<string> ArgFilesReferenced { get; set; } = new();
+    public List<string> AdditionalClasspathJars { get; set; } = new();
+    public bool AllowsSelfAttach { get; set; }
+    public bool HasDebugAgent { get; set; }
+    public List<string> OpenHandleJarPaths { get; set; } = new();
+    public List<string> OpenLogPaths { get; set; } = new();
+    public List<string> MemoryCheatStringHits { get; set; } = new();
+    public List<string> ChatFilteredMemoryHits { get; set; } = new();
+    public string? MemoryStringScanNote { get; set; }
     public List<LoadedModuleInfo> LoadedModules { get; set; } = new();
     public bool HasAccessDenied { get; set; }
     public string? AccessLimitationNote { get; set; }

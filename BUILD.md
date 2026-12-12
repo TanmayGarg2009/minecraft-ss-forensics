@@ -31,7 +31,7 @@ dotnet build backend/MinecraftSsForensics.sln -c Release
 
 ## 3. Running Automated Tests
 
-The test suite contains 196 automated xUnit tests validating all forensic collectors, tamper resistance, policy compliance, and security controls:
+The test suite contains automated xUnit tests validating all forensic collectors, PE/archive analyzers, tamper resistance, policy compliance, CLI flags, and security controls:
 
 ```powershell
 $env:DOTNET_ROOT = "$env:USERPROFILE\.dotnet"; $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
@@ -39,36 +39,24 @@ $env:DOTNET_ROOT = "$env:USERPROFILE\.dotnet"; $env:PATH = "$env:DOTNET_ROOT;$en
 dotnet test backend/MinecraftSsForensics.sln -c Release --logger "console;verbosity=normal"
 ```
 
-Expected result:
-```
-Passed! - Failed: 0, Passed: 196, Skipped: 0, Total: 196
-```
-
 ---
 
-## 4. Automated Release Pipeline
+## 4. Automated Release Pipeline (CMD-Only Single-File Binary)
 
-Use `build.ps1` to restore, build, test, publish single-file win-x64 binaries, and generate SHA-256 manifests automatically:
+Use `build.ps1` to restore, build, test, publish the standalone single-file `win-x64` CMD executable (`MinecraftSsForensics.exe`), and generate SHA-256 manifests automatically:
 
 ```powershell
 .\build.ps1
 ```
 
-### Manual Publishing (Single-File Release Binaries)
+### Manual Publishing (Single-File Release Binary)
 
-To manually produce standalone, self-contained single-file executables with zero runtime dependencies:
+To manually produce the standalone, self-contained single-file CMD executable with zero runtime dependencies:
 
 ```powershell
 $env:DOTNET_ROOT = "$env:USERPROFILE\.dotnet"; $env:PATH = "$env:DOTNET_ROOT;$env:PATH"
 
-# 1. Publish Scanner Executable
 dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj `
-  -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-  -o release/win-x64
-
-# 2. Publish Staff Viewer Executable
-dotnet publish backend/src/MinecraftSsForensics.Viewer.App/MinecraftSsForensics.Viewer.App.csproj `
   -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o release/win-x64

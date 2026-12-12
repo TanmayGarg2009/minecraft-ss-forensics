@@ -3,11 +3,14 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using MinecraftSsForensics.Scanner.Archive;
 using MinecraftSsForensics.Scanner.Cheats;
 using MinecraftSsForensics.Scanner.Hashing;
 using MinecraftSsForensics.Scanner.Models;
+using MinecraftSsForensics.Scanner.Process;
 
 namespace MinecraftSsForensics.Scanner.Collectors;
 
@@ -29,10 +32,12 @@ public class RecycleBinMetadata
 public class FileDiscoveryScanner
 {
     private readonly IFileHasher _hasher;
+    private readonly SafeArchiveInspector _archiveInspector;
 
-    public FileDiscoveryScanner(IFileHasher? hasher = null)
+    public FileDiscoveryScanner(IFileHasher? hasher = null, SafeArchiveInspector? archiveInspector = null)
     {
         _hasher = hasher ?? new StreamingFileHasher();
+        _archiveInspector = archiveInspector ?? new SafeArchiveInspector();
     }
 
     public List<DiscoveredFileItem> DiscoverFiles(out List<FindingRecord> findings)
@@ -55,11 +60,15 @@ public class FileDiscoveryScanner
         string temp = Path.GetTempPath();
         if (Directory.Exists(temp)) targetFolders.Add(temp);
 
+        int peBudget = 80;
+        int jarBudget = 60;
+        int scriptBudget = 60;
+
         foreach (var folder in targetFolders)
         {
             try
             {
-                ScanDirectoryRecursive(folder, items, findings, currentDepth: 0, maxDepth: 2);
+                ScanDirectoryRecursive(folder, items, findings, currentDepth: 0, maxDepth: 2, ref peBudget, ref jarBudget, ref scriptBudget);
             }
             catch (UnauthorizedAccessException)
             {
@@ -77,7 +86,30 @@ public class FileDiscoveryScanner
         return items;
     }
 
-    private void ScanDirectoryRecursive(string currentDir, List<DiscoveredFileItem> items, List<FindingRecord> findings, int currentDepth, int maxDepth)
+    /// <summary>
+    /// Scans an explicit directory tree for staged binaries, packed/injection PEs, cheat JARs,
+    /// clicker/stager scripts, hidden/system files, and secondary NTFS Alternate Data Streams.
+    /// </summary>
+    public List<DiscoveredFileItem> ScanDirectoryForArtifacts(string directory, out List<FindingRecord> findings, int maxDepth = 2)
+    {
+        var items = new List<DiscoveredFileItem>();
+        findings = new List<FindingRecord>();
+        int peBudget = 80;
+        int jarBudget = 60;
+        int scriptBudget = 60;
+        ScanDirectoryRecursive(directory, items, findings, currentDepth: 0, maxDepth: maxDepth, ref peBudget, ref jarBudget, ref scriptBudget);
+        return items;
+    }
+
+    private void ScanDirectoryRecursive(
+        string currentDir,
+        List<DiscoveredFileItem> items,
+        List<FindingRecord> findings,
+        int currentDepth,
+        int maxDepth,
+        ref int peBudget,
+        ref int jarBudget,
+        ref int scriptBudget)
     {
         if (currentDepth > maxDepth || !Directory.Exists(currentDir)) return;
 
@@ -87,7 +119,14 @@ public class FileDiscoveryScanner
             foreach (var file in dirInfo.GetFiles("*.*", SearchOption.TopDirectoryOnly))
             {
                 string ext = file.Extension.ToLowerInvariant();
-                if (ext != ".jar" && ext != ".exe" && ext != ".dll") continue;
+                bool isScript = ext is ".ps1" or ".hta" or ".bat" or ".cmd" or ".vbs";
+                bool isBinary = ext is ".jar" or ".exe" or ".dll";
+                if (!isBinary && !isScript)
+                {
+                    if (OperatingSystem.IsWindows())
+                        InspectHiddenAlternateDataStreams(file, findings);
+                    continue;
+                }
 
                 bool isHidden = (file.Attributes & FileAttributes.Hidden) != 0;
                 bool isSystem = (file.Attributes & FileAttributes.System) != 0;
@@ -230,6 +269,189 @@ public class FileDiscoveryScanner
                         EvidenceWeakeningFinding = "File has never been executed (no Prefetch / BAM records) and last modified date is old."
                     });
                 }
+
+                // Deep staged JAR bytecode inspection (especially catches renamed cheat JARs in Downloads/Temp)
+                if (ext == ".jar" && jarBudget > 0 && file.Length <= 20 * 1024 * 1024)
+                {
+                    jarBudget--;
+                    try
+                    {
+                        var jarMeta = _archiveInspector.InspectModJarAsync(file.FullName).GetAwaiter().GetResult();
+                        if (jarMeta.MatchedCheatSignatures.Count > 0)
+                        {
+                            TryHashFile();
+                            bool isServerAnticheat =
+                                jarMeta.Loader.Contains("Bukkit", StringComparison.OrdinalIgnoreCase) ||
+                                jarMeta.MatchedCheatSignatures.Any(s => s.Contains("anticheat", StringComparison.OrdinalIgnoreCase));
+
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = isServerAnticheat ? "FILE-STAGED-ANTICHEAT-PLUGIN" : "FILE-STAGED-CHEAT-JAR",
+                                DetectionName = isServerAnticheat
+                                    ? $"Server Anti-Cheat Plugin JAR on Disk: {file.Name}"
+                                    : $"Staged Cheat JAR Bytecode on Disk: {file.Name} ({jarMeta.MatchedCheatSignatures[0]})",
+                                FindingTitle = isServerAnticheat
+                                    ? $"Server Anti-Cheat Plugin JAR on Disk: {file.Name}"
+                                    : $"Staged Cheat JAR Bytecode on Disk: {file.Name}",
+                                Category = FindingCategory.CheatArtifact,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = isServerAnticheat ? FindingClassification.Informational : FindingClassification.ConfirmedCheatArtifact,
+                                Severity = isServerAnticheat ? Severity.Informational : Severity.High,
+                                EvidenceStrength = isServerAnticheat ? EvidenceStrength.Weak : EvidenceStrength.Strong,
+                                Confidence = isServerAnticheat ? ConfidenceLevel.Medium : ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.BytecodeStructure,
+                                SoftwareState = isServerAnticheat ? SoftwareEvidenceState.SoftwarePresent : SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                                EvidenceSource = $"File System ({dirInfo.Name})",
+                                FilePath = file.FullName,
+                                FileSha256 = sha256,
+                                FileSizeBytes = file.Length,
+                                ObservedTimestamp = file.LastWriteTimeUtc,
+                                Interpretation = isServerAnticheat
+                                    ? $"Server plugin '{file.FullName}' ({jarMeta.Loader}) references cheat check identifiers ({string.Join(", ", jarMeta.MatchedCheatSignatures.Take(5))})."
+                                    : $"Staged JAR '{file.FullName}' contains internal cheat bytecode matching: {string.Join(", ", jarMeta.MatchedCheatSignatures.Take(8))}.",
+                                AlternativeLegitimateExplanations = isServerAnticheat
+                                    ? "Bukkit/Paper server anti-cheat plugin naturally contains check class names like KillAuraCheck or CrystalAuraCheck."
+                                    : "Archived test build in Downloads outside active mods/ folder.",
+                                WhatIsProven = "Bytecode signatures or check identifiers exist inside the JAR on disk.",
+                                WhatIsNotProven = isServerAnticheat
+                                    ? "Server-side plugin jars cannot run on a Fabric/Forge Minecraft client and are not client cheats."
+                                    : "Being in a staging folder does NOT prove it was loaded into the active Minecraft session without -DaddMods, open handles, or Prefetch.",
+                                RecommendedReview = isServerAnticheat
+                                    ? "Confirm whether this is a server plugin backup."
+                                    : "Check whether this archive was copied into mods/ or launched via -javaagent/-DaddMods."
+                            });
+                        }
+                    }
+                    catch { }
+                }
+
+                // Deep PE binary inspection for staged .exe / .dll (catches renamed injectors/clickers)
+                if ((ext == ".exe" || ext == ".dll") && peBudget > 0 && file.Length <= 25 * 1024 * 1024)
+                {
+                    peBudget--;
+                    var pe = PeBinaryAnalyzer.AnalyzeFile(file.FullName);
+                    if (pe.IsValidPe)
+                    {
+                        if (pe.MatchedCheatStrings.Count > 0)
+                        {
+                            TryHashFile();
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "FILE-PE-CHEAT-STRINGS",
+                                DetectionName = $"Cheat Indicators Inside Binary: {file.Name}",
+                                FindingTitle = $"Cheat Indicators Inside Binary: {file.Name}",
+                                Category = FindingCategory.CheatArtifact,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = FindingClassification.StrongIndicator,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.BytecodeStructure,
+                                SoftwareState = SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                                EvidenceSource = $"PeBinaryAnalyzer ({dirInfo.Name})",
+                                FilePath = file.FullName,
+                                FileSha256 = sha256,
+                                FileSizeBytes = file.Length,
+                                ObservedTimestamp = file.LastWriteTimeUtc,
+                                Interpretation = $"Executable/DLL '{file.Name}' contains high-specificity cheat string(s): {string.Join(", ", pe.MatchedCheatStrings)}.",
+                                AlternativeLegitimateExplanations = "Security research sample or anti-cheat string database.",
+                                WhatIsProven = "Matched ASCII/UTF-16 strings physically exist inside the PE file on disk.",
+                                WhatIsNotProven = "Does not prove execution or injection into Minecraft without runtime/Prefetch/BAM evidence.",
+                                RecommendedReview = "Correlate SHA-256 with Prefetch/BAM/UserAssist."
+                            });
+                        }
+                        else
+                        {
+                            var trust = OperatingSystem.IsWindows()
+                                ? AuthenticodeTrustValidator.VerifyFileTrust(file.FullName)
+                                : null;
+
+                            if (!(trust?.IsTrusted ?? false))
+                            {
+                                bool hasGenuineHollowingApi = pe.AntiDebugOrHollowImports.Any(i =>
+                                    i.Contains("SetThreadContext", StringComparison.OrdinalIgnoreCase) ||
+                                    i.Contains("UnmapViewOfSection", StringComparison.OrdinalIgnoreCase) ||
+                                    i.Contains("QueueUserAPC", StringComparison.OrdinalIgnoreCase));
+                                if (pe.InjectionImports.Count > 0 || pe.JvmAttachImports.Count > 0 ||
+                                    (hasGenuineHollowingApi && pe.HasHighEntropyPacking))
+                                {
+                                    TryHashFile();
+                                    findings.Add(new FindingRecord
+                                    {
+                                        RuleId = "FILE-PE-INJECTION-CAPABILITY",
+                                        DetectionName = $"Unsigned Staging Binary with Process-Injection / Hollowing Imports: {file.Name}",
+                                        FindingTitle = $"Unsigned Staging Binary with Process-Injection / Hollowing Imports: {file.Name}",
+                                        Category = FindingCategory.ProcessInjection,
+                                        EvidenceCategory = EvidenceCategory.Disk,
+                                        Classification = FindingClassification.NeedsReview,
+                                        Severity = Severity.Medium,
+                                        EvidenceStrength = EvidenceStrength.Weak,
+                                        Confidence = ConfidenceLevel.High,
+                                        DetectionMethod = DetectionMethod.Heuristic,
+                                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                        EvidenceSource = $"PeBinaryAnalyzer ({dirInfo.Name})",
+                                        FilePath = file.FullName,
+                                        FileSha256 = sha256,
+                                        FileSizeBytes = file.Length,
+                                        ObservedTimestamp = file.LastWriteTimeUtc,
+                                        Interpretation = $"Unsigned PE binary in staging folder imports process/hollowing/JVM manipulation APIs: {string.Join(", ", pe.InjectionImports.Concat(pe.JvmAttachImports).Concat(pe.AntiDebugOrHollowImports.Take(5)))}.",
+                                        AlternativeLegitimateExplanations = "Screen recorders, game overlays, debuggers, or unsigned third-party game launchers.",
+                                        WhatIsProven = "Unsigned PE binary contains import table entries for cross-process memory or JVM APIs.",
+                                        WhatIsNotProven = "API imports do NOT prove malicious intent or Minecraft injection.",
+                                        RecommendedReview = "Verify tool identity and check execution history (Prefetch/BAM)."
+                                    });
+                                }
+                                else if (pe.HasHighEntropyPacking &&
+                                         pe.InputMacroImports.Any(i =>
+                                             i.Equals("SendInput", StringComparison.OrdinalIgnoreCase) ||
+                                             i.Equals("mouse_event", StringComparison.OrdinalIgnoreCase) ||
+                                             i.Equals("keybd_event", StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    TryHashFile();
+                                    string packDesc = pe.PackerSections.Count > 0
+                                        ? $"packer={string.Join(",", pe.PackerSections)}; maxH={pe.MaxSectionEntropy:F2}"
+                                        : $"maxH={pe.MaxSectionEntropy:F2}";
+                                    findings.Add(new FindingRecord
+                                    {
+                                        RuleId = "FILE-PE-MACRO-PACKED",
+                                        DetectionName = $"Unsigned Packed Binary with Input-Automation APIs: {file.Name}",
+                                        FindingTitle = $"Unsigned Packed Binary with Input-Automation APIs: {file.Name}",
+                                        Category = FindingCategory.CheatArtifact,
+                                        EvidenceCategory = EvidenceCategory.Disk,
+                                        Classification = FindingClassification.NeedsReview,
+                                        Severity = Severity.Medium,
+                                        EvidenceStrength = EvidenceStrength.Weak,
+                                        Confidence = ConfidenceLevel.Medium,
+                                        DetectionMethod = DetectionMethod.Heuristic,
+                                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                        EvidenceSource = $"PeBinaryAnalyzer ({dirInfo.Name})",
+                                        FilePath = file.FullName,
+                                        FileSha256 = sha256,
+                                        FileSizeBytes = file.Length,
+                                        ObservedTimestamp = file.LastWriteTimeUtc,
+                                        Interpretation = $"Unsigned binary '{file.Name}' combines high entropy/packing ({packDesc}) with synthetic input APIs ({string.Join(", ", pe.InputMacroImports)}).",
+                                        AlternativeLegitimateExplanations = "Packed commercial mouse software utility or hotkey tool.",
+                                        WhatIsProven = "PE section entropy and imports indicate packed synthetic-input software on disk.",
+                                        WhatIsNotProven = "Does not prove use as an autoclicker or execution.",
+                                        RecommendedReview = "Check Prefetch/BAM and verify file provenance."
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Small stager / clicker / anti-forensic script analysis (.ps1/.hta/.bat/.cmd/.vbs <= 512 KB)
+                if (isScript && scriptBudget > 0 && file.Length > 0 && file.Length <= 512 * 1024)
+                {
+                    scriptBudget--;
+                    InspectStagerOrClickerScript(file, dirInfo.Name, findings, TryHashFile, () => sha256);
+                }
+
+                if (OperatingSystem.IsWindows())
+                {
+                    InspectHiddenAlternateDataStreams(file, findings);
+                }
             }
 
             if (currentDepth < maxDepth)
@@ -238,7 +460,7 @@ public class FileDiscoveryScanner
                 {
                     // Avoid infinite symlink recursion
                     if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth);
+                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget);
                 }
             }
         }
@@ -548,4 +770,179 @@ public class FileDiscoveryScanner
             return null;
         }
     }
+
+    private static void InspectStagerOrClickerScript(
+        FileInfo file,
+        string dirName,
+        List<FindingRecord> findings,
+        Action tryHashFile,
+        Func<string> getSha256)
+    {
+        try
+        {
+            using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            string text = sr.ReadToEnd();
+            string lower = text.ToLowerInvariant();
+
+            var triggers = new List<string>();
+
+            bool hasAutoClicker =
+                (lower.Contains("sendinput") || lower.Contains("mouse_event")) &&
+                (lower.Contains("getasynckeystate") || lower.Contains("cps") || lower.Contains("autoclick"));
+            if (hasAutoClicker || lower.Contains("shadowclicker") || lower.Contains("shadow clicker"))
+                triggers.Add("Synthetic clicker / ShadowClicker script patterns");
+
+            bool hasDownloadCradle =
+                (lower.Contains("invoke-expression") || lower.Contains("iex ") || lower.Contains("iex(") || lower.Contains("mshta")) &&
+                (lower.Contains("downloadstring") || lower.Contains("invoke-restmethod") || lower.Contains("irm ") ||
+                 lower.Contains("frombase64string") || lower.Contains("wscript.shell"));
+            if (hasDownloadCradle)
+                triggers.Add("Remote stager / obfuscated script cradle (IEX/MSHTA + download/decode)");
+
+            bool hasAntiForensics =
+                lower.Contains("wevtutil cl") ||
+                lower.Contains("clear-eventlog") ||
+                lower.Contains("fsutil usn deletejournal") ||
+                lower.Contains("stop-service sysmain") ||
+                lower.Contains("set-mppreference") && lower.Contains("exclusion");
+            if (hasAntiForensics)
+                triggers.Add("Anti-forensic log/USN/Prefetch/Defender manipulation commands");
+
+            if (triggers.Count == 0) return;
+
+            tryHashFile();
+            findings.Add(new FindingRecord
+            {
+                RuleId = "FILE-SCRIPT-STAGER-OR-CLICKER",
+                DetectionName = $"Suspicious Script / Stager Artifact: {file.Name}",
+                FindingTitle = $"Suspicious Script / Stager Artifact: {file.Name}",
+                Category = FindingCategory.CheatArtifact,
+                EvidenceCategory = EvidenceCategory.Disk,
+                Classification = hasAutoClicker || hasAntiForensics ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                Severity = hasAutoClicker || hasAntiForensics ? Severity.High : Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.MetadataRule,
+                SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                EvidenceSource = $"File System ({dirName})",
+                FilePath = file.FullName,
+                FileSha256 = getSha256(),
+                FileSizeBytes = file.Length,
+                ObservedTimestamp = file.LastWriteTimeUtc,
+                Interpretation = $"Script '{file.Name}' on disk matches: {string.Join("; ", triggers)}.",
+                AlternativeLegitimateExplanations = "Administrative automation script or downloaded open-source script repo.",
+                WhatIsProven = "Script file containing listed patterns exists at this disk path.",
+                WhatIsNotProven = "Presence of a script on disk does NOT prove execution unless corroborated by PowerShell history or process creation.",
+                RecommendedReview = "Check ConsoleHost_history.txt and inspect the script lines carefully."
+            });
+        }
+        catch { }
+    }
+
+    private static void InspectHiddenAlternateDataStreams(FileInfo file, List<FindingRecord> findings)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        IntPtr findHandle = IntPtr.Zero;
+        try
+        {
+            var data = new WIN32_FIND_STREAM_DATA();
+            findHandle = FindFirstStreamW(file.FullName, StreamInfoLevels.FindStreamInfoStandard, out data, 0);
+            if (findHandle == IntPtr.Zero || findHandle == new IntPtr(-1)) return;
+
+            Span<byte> hdr = stackalloc byte[4];
+            do
+            {
+                string? streamName = data.cStreamName;
+                if (string.IsNullOrWhiteSpace(streamName)) continue;
+
+                if (streamName.Equals("::$DATA", StringComparison.OrdinalIgnoreCase) ||
+                    streamName.Equals(":Zone.Identifier:$DATA", StringComparison.OrdinalIgnoreCase) ||
+                    streamName.Equals(":SmartScreen:$DATA", StringComparison.OrdinalIgnoreCase) ||
+                    streamName.Equals(":OECustomProperty:$DATA", StringComparison.OrdinalIgnoreCase) ||
+                    streamName.StartsWith(":com.dropbox", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string cleanStreamSuffix = streamName.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase)
+                    ? streamName[..^6]
+                    : streamName;
+                string fullAdsPath = file.FullName + cleanStreamSuffix;
+
+                string magicHint = "Unknown payload";
+                try
+                {
+                    using var fs = new FileStream(fullAdsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    int read = fs.Read(hdr);
+                    if (read >= 2 && hdr[0] == 0x4D && hdr[1] == 0x5A)
+                        magicHint = "PE Executable / DLL (MZ header)";
+                    else if (read >= 4 && hdr[0] == 0x50 && hdr[1] == 0x4B && hdr[2] == 0x03 && hdr[3] == 0x04)
+                        magicHint = "ZIP / JAR Archive (PK header)";
+                }
+                catch { }
+
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "FILE-HIDDEN-NTFS-ADS",
+                    DetectionName = $"Hidden NTFS Alternate Data Stream on {file.Name}: {cleanStreamSuffix}",
+                    FindingTitle = $"Hidden NTFS Alternate Data Stream on {file.Name}: {cleanStreamSuffix}",
+                    Category = FindingCategory.CheatArtifact,
+                    EvidenceCategory = EvidenceCategory.Disk,
+                    Classification = magicHint.Contains("MZ") || magicHint.Contains("PK") ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                    Severity = magicHint.Contains("MZ") || magicHint.Contains("PK") ? Severity.High : Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                    EvidenceSource = "NTFS:AlternateDataStreams",
+                    FilePath = fullAdsPath,
+                    FileSizeBytes = data.StreamSize,
+                    ObservedTimestamp = file.LastWriteTimeUtc,
+                    Interpretation = $"File '{file.Name}' carries non-standard NTFS Alternate Data Stream '{cleanStreamSuffix}' ({data.StreamSize:N0} bytes; Magic: {magicHint}).",
+                    WhyItMatters = "Secondary NTFS data streams hide payloads inside normal files without changing file size in Explorer.",
+                    AlternativeLegitimateExplanations = "Sync/DRM/antivirus custom metadata stream attached by a utility.",
+                    WhatIsProven = $"NTFS stream '{cleanStreamSuffix}' exists attached to '{file.FullName}'.",
+                    WhatIsNotProven = "Stream presence does not prove execution without process/runtime evidence.",
+                    RecommendedReview = "Inspect stream contents safely before concluding intent."
+                });
+            }
+            while (FindNextStreamW(findHandle, out data));
+        }
+        catch { }
+        finally
+        {
+            if (findHandle != IntPtr.Zero && findHandle != new IntPtr(-1))
+                _ = FindClose(findHandle);
+        }
+    }
+
+    private enum StreamInfoLevels
+    {
+        FindStreamInfoStandard = 0
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_STREAM_DATA
+    {
+        public long StreamSize;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)]
+        public string cStreamName;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstStreamW(
+        string lpFileName,
+        StreamInfoLevels InfoLevel,
+        out WIN32_FIND_STREAM_DATA lpFindStreamData,
+        uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool FindNextStreamW(
+        IntPtr hFindStream,
+        out WIN32_FIND_STREAM_DATA lpFindStreamData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr hFindFile);
 }

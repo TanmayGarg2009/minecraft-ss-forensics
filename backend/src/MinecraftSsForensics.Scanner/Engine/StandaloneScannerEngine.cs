@@ -51,9 +51,12 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
     private readonly BrowserHistoryScanner _browserScanner;
     private readonly FileDiscoveryScanner _fileDiscoveryScanner;
     private readonly ServiceAndDriverScanner _serviceScanner;
+    private readonly AntiForensicScanner _antiForensicScanner;
+    private readonly DnsCacheScanner _dnsCacheScanner;
     private readonly EvidenceCorrelationEngine _correlationEngine;
     private readonly ModPolicyEngine _policyEngine;
     private readonly Func<List<DiscoveredInstallation>>? _installationDiscoveryOverride;
+    private bool _onlineConsentActive;
 
     public StandaloneScannerEngine(
         IFileHasher? hasher = null,
@@ -85,6 +88,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         _browserScanner = browserScanner ?? new BrowserHistoryScanner();
         _fileDiscoveryScanner = fileDiscoveryScanner ?? new FileDiscoveryScanner(_hasher);
         _serviceScanner = serviceScanner ?? new ServiceAndDriverScanner();
+        _antiForensicScanner = new AntiForensicScanner();
+        _dnsCacheScanner = new DnsCacheScanner();
         _policyEngine = policyEngine ?? new ModPolicyEngine();
         _correlationEngine = correlationEngine ?? new EvidenceCorrelationEngine(_policyEngine);
         _installationDiscoveryOverride = installationDiscoveryOverride;
@@ -92,9 +97,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         if (verifier == null)
         {
             var cache = new VerificationCache();
-            var modrinth = new ModrinthVerificationProvider();
-            var curse = new CurseForgeVerificationProvider();
-            var github = new GitHubVerificationProvider();
+            var modrinth = new ModrinthVerificationProvider(isConsentGranted: () => _onlineConsentActive);
+            var curse = new CurseForgeVerificationProvider(isConsentGranted: () => _onlineConsentActive);
+            var github = new GitHubVerificationProvider(isConsentGranted: () => _onlineConsentActive);
             _verifier = new CompositeModVerifier(cache, modrinth, curse, github);
         }
         else
@@ -117,7 +122,10 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             throw new InvalidOperationException($"Scan aborted: {consentErr}");
         }
 
-        if (_verifier is CompositeModVerifier cmv) { cmv.AllowNetworkRequests = consent.ConsentGiven && consent.PerformOnlineVerification; }
+        _onlineConsentActive = consent.ConsentGiven && consent.PerformOnlineVerification;
+        if (_verifier is CompositeModVerifier cmv) { cmv.AllowNetworkRequests = _onlineConsentActive; }
+        try
+        {
         var stopwatch = Stopwatch.StartNew();
         DateTimeOffset scanStart = DateTimeOffset.UtcNow;
         var activePolicy = policy ?? _policyEngine.Registry.GetPolicy("Crystal PvP");
@@ -159,6 +167,41 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         var discoveredInstallations = _installationDiscoveryOverride != null
             ? _installationDiscoveryOverride()
             : _installationLocator.DiscoverInstallations(customDirectory, onlyCustomDirectory);
+
+        List<DiscoveredProcess>? preScannedProcesses = null;
+        if (consent.InspectProcessesAndModules)
+        {
+            preScannedProcesses = _processScanner is ProcessScanner concretePreScanner
+                ? concretePreScanner.ScanProcesses(inspectModules: true, inspectMemoryStrings: consent.InspectProcessMemoryStrings)
+                : _processScanner.ScanProcesses(inspectModules: true);
+
+            if (!onlyCustomDirectory && _installationDiscoveryOverride == null)
+            {
+                var knownDirs = new HashSet<string>(
+                    discoveredInstallations.Select(d =>
+                    {
+                        try { return Path.GetFullPath(d.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                        catch { return d.GameDirectory; }
+                    }),
+                    StringComparer.OrdinalIgnoreCase);
+
+                foreach (var p in preScannedProcesses)
+                {
+                    if (!p.IsGameProcess || string.IsNullOrWhiteSpace(p.GameDirectory))
+                        continue;
+
+                    string fullGd;
+                    try { fullGd = Path.GetFullPath(p.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                    catch { fullGd = p.GameDirectory; }
+
+                    if (knownDirs.Add(fullGd))
+                    {
+                        discoveredInstallations.Add(_installationLocator.CreateRuntimeDiscoveredInstance(fullGd));
+                    }
+                }
+            }
+        }
+
         var accessibleInstallations = new List<DiscoveredInstallation>();
         var reportedInstances = new Dictionary<string, MinecraftInstallationInfo>(StringComparer.OrdinalIgnoreCase);
 
@@ -216,7 +259,20 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             }
             else
             {
-                outcomes.Add(CollectionOutcome.SourceUnavailable($"Instance:{inst.InstanceId}", inst.AvailabilityNote ?? "Game directory is unavailable."));
+                bool isStaleLauncherProfile = !inst.DirectoryExists &&
+                    string.Equals(inst.DiscoverySource, "launcher_profiles.json", StringComparison.OrdinalIgnoreCase);
+                if (isStaleLauncherProfile)
+                {
+                    outcomes.Add(CollectionOutcome.PartiallySucceeded(
+                        $"Instance:{inst.InstanceId}",
+                        0,
+                        TimeSpan.Zero,
+                        inst.AvailabilityNote ?? "Stale profile directory in launcher_profiles.json no longer exists on disk."));
+                }
+                else
+                {
+                    outcomes.Add(CollectionOutcome.SourceUnavailable($"Instance:{inst.InstanceId}", inst.AvailabilityNote ?? "Game directory is unavailable."));
+                }
                 report.TechnicalLimitations.Add($"Instance '{inst.Name}' ({inst.LauncherType}) was not inspected: {inst.AvailabilityNote ?? "directory unavailable"}");
             }
         }
@@ -230,7 +286,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             CheckId = "CHK-INSTALLATIONS",
             CheckName = "Minecraft Client Discovery",
             Source = "InstallationLocator",
-            Status = discoveredInstallations.Count > 0 && accessibleInstallations.Count == discoveredInstallations.Count ? CheckStatus.PASSED : CheckStatus.UNAVAILABLE,
+            Status = accessibleInstallations.Count > 0 ? CheckStatus.PASSED : CheckStatus.UNAVAILABLE,
             Reason = discoveredInstallations.Count == 0
                 ? "No Minecraft game directory was discovered in supported launcher locations."
                 : $"Located {discoveredInstallations.Count} instance(s); {accessibleInstallations.Count} accessible for inspection."
@@ -246,6 +302,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             progress?.Report(update);
 
             var modJars = new List<(string Path, DiscoveredInstallation Instance)>();
+            var concealedModCandidates = new List<(string Path, DiscoveredInstallation Instance, bool IsRenamedMagic)>();
             foreach (var inst in accessibleInstallations)
             {
                 ct.ThrowIfCancellationRequested();
@@ -263,6 +320,33 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 {
                     var files = Directory.GetFiles(inst.ModsPath, "*.jar", SearchOption.TopDirectoryOnly);
                     modJars.AddRange(files.Select(path => (Path: path, Instance: inst)));
+
+                    // Also inspect versioned subfolders (e.g. mods\1.21.1\*.jar) supported by loaders
+                    foreach (var subDir in Directory.GetDirectories(inst.ModsPath))
+                    {
+                        try
+                        {
+                            var subJars = Directory.GetFiles(subDir, "*.jar", SearchOption.TopDirectoryOnly);
+                            modJars.AddRange(subJars.Select(path => (Path: path, Instance: inst)));
+                        }
+                        catch { }
+                    }
+
+                    // Inspect disabled or renamed ZIP/JAR files directly inside mods folder
+                    foreach (var otherFile in Directory.GetFiles(inst.ModsPath, "*", SearchOption.TopDirectoryOnly))
+                    {
+                        if (otherFile.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (otherFile.EndsWith(".jar.disabled", StringComparison.OrdinalIgnoreCase) ||
+                            otherFile.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                        {
+                            concealedModCandidates.Add((otherFile, inst, false));
+                        }
+                        else if (HasZipMagicHeader(otherFile))
+                        {
+                            concealedModCandidates.Add((otherFile, inst, true));
+                        }
+                    }
+
                     instanceInfo.InspectionStatus = "Inspected";
                 }
                 catch (UnauthorizedAccessException ex)
@@ -281,8 +365,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
             modJars = modJars.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToList();
 
-            var modsWithVerification = new List<(DiscoveredMod Mod, ModVerificationResult Verification)>();
-
+            var preparedMods = new List<(string JarPath, string InstanceId, MinecraftInstallationInfo InstanceInfo, string FileName, Hashing.FileHashResult HashResult, ModMetadata Meta, DiscoveredMod DiscoveredMod)>(modJars.Count);
             for (int i = 0; i < modJars.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -292,7 +375,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 string fileName = Path.GetFileName(jarPath);
 
                 update.CurrentAction = $"Inspecting mod ({i + 1}/{modJars.Count}): {fileName}";
-                update.PercentComplete = 25 + (int)((double)i / Math.Max(1, modJars.Count) * 25);
+                update.PercentComplete = 25 + (int)((double)i / Math.Max(1, modJars.Count) * 20);
                 progress?.Report(update);
 
                 var hashResult = await _hasher.ComputeHashesAsync(jarPath, ct);
@@ -301,13 +384,25 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 DateTimeOffset? modTime = null;
                 try { if (File.Exists(jarPath)) modTime = new DateTimeOffset(File.GetLastWriteTimeUtc(jarPath)); } catch { }
 
+                var extraModProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(meta.LauncherSourceUrl))
+                    extraModProps["LauncherSourceUrl"] = PrivacyBoundary.RedactString(meta.LauncherSourceUrl);
+                if (!string.IsNullOrEmpty(meta.DownloadSourceUrl))
+                    extraModProps["DownloadSourceUrl"] = PrivacyBoundary.RedactString(meta.DownloadSourceUrl);
+                if (meta.NestedArchivePaths.Count > 0)
+                    extraModProps["NestedArchiveCount"] = meta.NestedArchivePaths.Count.ToString();
+                if (meta.SecurityBehaviorFlags.Count > 0)
+                    extraModProps["SecurityFlags"] = string.Join("; ", meta.SecurityBehaviorFlags);
+                if (meta.ObfuscationFlags.Count > 0)
+                    extraModProps["ObfuscationFlags"] = string.Join("; ", meta.ObfuscationFlags);
                 observations.Add(RawObservation.CreateFileObservation(
                     "ModInspection",
                     jarPath,
                     hashResult.FileSizeBytes,
                     hashResult.Sha256 ?? string.Empty,
                     modTime,
-                    "ModArchiveInspection"));
+                    "ModArchiveInspection",
+                    extraModProps));
 
                 var discoveredMod = new DiscoveredMod
                 {
@@ -321,7 +416,25 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     InstallationDirectory = Path.GetDirectoryName(Path.GetDirectoryName(jarPath)) ?? string.Empty
                 };
 
-                // Mod Verification
+                preparedMods.Add((jarPath, instanceId, instanceInfo, fileName, hashResult, meta, discoveredMod));
+            }
+
+            if (consent.PerformOnlineVerification && preparedMods.Count > 0 && _verifier is CompositeModVerifier batchVerifier)
+            {
+                update.CurrentAction = $"Verifying {preparedMods.Count} mod hash(es) against Modrinth online catalog...";
+                update.PercentComplete = 47;
+                progress?.Report(update);
+                await batchVerifier.PreloadBatchVerificationsAsync(preparedMods.Select(p => p.DiscoveredMod), ct);
+            }
+
+            var modsWithVerification = new List<(DiscoveredMod Mod, ModVerificationResult Verification)>();
+
+            for (int i = 0; i < preparedMods.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var (jarPath, instanceId, instanceInfo, fileName, hashResult, meta, discoveredMod) = preparedMods[i];
+
+                // Mod Verification (hits preloaded cache for batch-matched Modrinth releases)
                 ModVerificationResult verResult;
                 if (consent.PerformOnlineVerification)
                 {
@@ -381,7 +494,14 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
                 // Check for Known Cheat Signatures in Class Names or Filenames
                 var cheatFileMatch = CheatDetectionDatabase.MatchFileName(fileName);
-                if (cheatFileMatch != null)
+                bool isBenignKnownKryptonMod = cheatFileMatch != null &&
+                    cheatFileMatch.Name.Contains("Krypton", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(meta.ModId, "krypton", StringComparison.OrdinalIgnoreCase) &&
+                    meta.MatchedCheatSignatures.Count == 0 &&
+                    (meta.Authors.Any(a => a.Contains("astei", StringComparison.OrdinalIgnoreCase) || a.Contains("Tux", StringComparison.OrdinalIgnoreCase)) ||
+                     (meta.Description?.Contains("networking", StringComparison.OrdinalIgnoreCase) ?? false));
+
+                if (cheatFileMatch != null && !isBenignKnownKryptonMod)
                 {
                     string clusterId = "CLUSTER-" + (!string.IsNullOrEmpty(hashResult.Sha256) ? hashResult.Sha256[..Math.Min(12, hashResult.Sha256.Length)] : cheatFileMatch.Name.ToLowerInvariant().Replace(" ", "-"));
                     bool isAuthenticRelease = isVerified && verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE;
@@ -430,7 +550,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         RecommendedReview = "Review active JVM process arguments and server match logs to verify if loaded."
                     });
                 }
-                else if (meta.MatchedCheatSignatures.Count > 0)
+
+                if (meta.MatchedCheatSignatures.Count > 0)
                 {
                     string clusterId = "CLUSTER-BC-" + meta.MatchedCheatSignatures[0].ToLowerInvariant().Replace(" ", "-");
                     report.Findings.Add(new FindingRecord
@@ -504,8 +625,24 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         RecommendedReview = "Review server rules and match timeline."
                     });
                 }
-                else if (meta.BytecodeAnalysis != null && meta.BytecodeAnalysis.HasAutomationCapabilities)
+                else if (meta.BytecodeAnalysis != null &&
+                         meta.BytecodeAnalysis.DetectedCapabilities.Any(c =>
+                             c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
+                             c.CapabilityType == BytecodeCapabilityType.CombatAutomation ||
+                             c.CapabilityType == BytecodeCapabilityType.PacketManipulation ||
+                             (!(isVerified && verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE && (verResult.DownloadCount ?? 0) >= 5000 && !polEval.Policy.IsProhibited()) &&
+                              c.CapabilityType == BytecodeCapabilityType.InputSimulation)))
                 {
+                    var automationCaps = meta.BytecodeAnalysis.DetectedCapabilities
+                        .Where(c =>
+                            c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
+                            c.CapabilityType == BytecodeCapabilityType.CombatAutomation ||
+                            c.CapabilityType == BytecodeCapabilityType.PacketManipulation ||
+                            c.CapabilityType == BytecodeCapabilityType.InputSimulation)
+                        .Select(c => c.CapabilityType.ToString())
+                        .Distinct()
+                        .ToList();
+
                     report.Findings.Add(new FindingRecord
                     {
                         RuleId = "MOD-BYTECODE-AUTOMATION",
@@ -529,14 +666,93 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         FileSha256 = hashResult.Sha256,
                         FileSizeBytes = hashResult.FileSizeBytes,
                         IsInScanWindow = false,
-                        Interpretation = $"Bytecode contains structural capabilities: {string.Join(", ", meta.BytecodeAnalysis.DetectedCapabilities.Select(c => c.CapabilityType).Distinct())}.",
-                        TechnicalExplanation = $"Static bytecode constant pool analysis identified capabilities: {string.Join(", ", meta.BytecodeAnalysis.DetectedCapabilities.Select(c => c.CapabilityType).Distinct())}.",
+                        Interpretation = $"Bytecode contains structural capabilities: {string.Join(", ", automationCaps)}.",
+                        TechnicalExplanation = $"Static bytecode constant pool analysis identified capabilities: {string.Join(", ", automationCaps)}.",
                         WhyItMatters = "Mod contains automation or packet manipulation structures that may violate competitive server policies.",
                         AlternativeLegitimateExplanations = "Mod may use mixins or packet listeners for legitimate quality-of-life or diagnostic features.",
                         WhatIsProven = "Archive contains structural capability bytecode.",
                         WhatIsNotProven = "Does NOT prove in-game use without runtime session correlation.",
                         Limitations = "Structural bytecode capability does not establish in-game execution or toggling during matches.",
                         RecommendedReview = "Inspect method call sites and mixin injection targets."
+                    });
+                }
+
+                EmitDeepModFindings(report, meta, verResult, modItem, instanceId, instanceInfo.Name, jarPath, hashResult, polEval.Policy.IsProhibited());
+            }
+
+            // Inspect concealed or disabled archives inside mods folders
+            foreach (var (cPath, cInst, isRenamedMagic) in concealedModCandidates.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase))
+            {
+                ct.ThrowIfCancellationRequested();
+                var cHash = await _hasher.ComputeHashesAsync(cPath, ct);
+                var cMeta = await _archiveInspector.InspectModJarAsync(cPath, ct);
+                string cName = Path.GetFileName(cPath);
+                var cInstInfo = instanceById[cInst.InstanceId];
+
+                if (isRenamedMagic)
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "MOD-CONCEALED-IN-MODS",
+                        DetectionName = $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
+                        FindingTitle = $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
+                        Category = FindingCategory.ModIntegrity,
+                        EvidenceCategory = EvidenceCategory.Disk,
+                        Classification = cMeta.MatchedCheatSignatures.Count > 0 ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                        Severity = cMeta.MatchedCheatSignatures.Count > 0 ? Severity.High : Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.Heuristic,
+                        EvidenceState = EvidenceState.STRONG_INDICATOR,
+                        SoftwareState = cMeta.MatchedCheatSignatures.Count > 0 ? SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities : SoftwareEvidenceState.SoftwareInstalled,
+                        EvidenceSource = "SafeArchiveInspector",
+                        MinecraftInstanceId = cInst.InstanceId,
+                        MinecraftInstanceName = cInstInfo.Name,
+                        FilePath = cPath,
+                        FileSha256 = cHash.Sha256,
+                        FileSizeBytes = cHash.FileSizeBytes,
+                        Interpretation = $"File '{cName}' in mods directory lacks a .jar extension but starts with ZIP/JAR magic bytes (PK).",
+                        TechnicalExplanation = cMeta.MatchedCheatSignatures.Count > 0
+                            ? $"Disguised archive '{cName}' contains known cheat signatures: {string.Join(", ", cMeta.MatchedCheatSignatures)}."
+                            : $"File '{cName}' uses a disguised filename extension inside mods folder while structured as a valid ZIP archive.",
+                        WhyItMatters = "Renaming archive extensions can hide JARs from casual directory listings.",
+                        AlternativeLegitimateExplanations = "Temporary download file or custom backup archive created manually.",
+                        WhatIsProven = "A ZIP/JAR archive with a non-JAR extension exists inside the mods directory.",
+                        WhatIsNotProven = "Fabric/Forge only loads *.jar by default unless referenced via -Dfabric.addMods or external loader.",
+                        Limitations = "Requires JVM flag or rename correlation to establish active loading.",
+                        RecommendedReview = "Inspect archive contents and check JVM -Dfabric.addMods arguments."
+                    });
+                }
+                else if (cMeta.MatchedCheatSignatures.Count > 0 || (cMeta.BytecodeAnalysis?.HasAutomationCapabilities ?? false) || cMeta.EmbeddedExecutables.Count > 0 || cMeta.SecurityBehaviorFlags.Count > 0)
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "MOD-DISABLED-SUSPICIOUS",
+                        DetectionName = $"Disabled/Zipped Archive with Suspicious Content in Mods Folder: {cName}",
+                        FindingTitle = $"Disabled/Zipped Archive with Suspicious Content in Mods Folder: {cName}",
+                        Category = FindingCategory.ModIntegrity,
+                        EvidenceCategory = EvidenceCategory.Disk,
+                        Classification = cMeta.MatchedCheatSignatures.Count > 0 ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                        Severity = cMeta.MatchedCheatSignatures.Count > 0 ? Severity.Medium : Severity.Low,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.Medium,
+                        DetectionMethod = DetectionMethod.BytecodeStructure,
+                        EvidenceState = EvidenceState.STRONG_INDICATOR,
+                        SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                        EvidenceSource = "SafeArchiveInspector",
+                        MinecraftInstanceId = cInst.InstanceId,
+                        MinecraftInstanceName = cInstInfo.Name,
+                        FilePath = cPath,
+                        FileSha256 = cHash.Sha256,
+                        FileSizeBytes = cHash.FileSizeBytes,
+                        Interpretation = $"Disabled/compressed archive '{cName}' inside mods directory contains suspicious indicators.",
+                        TechnicalExplanation = $"Signatures: [{string.Join(", ", cMeta.MatchedCheatSignatures)}], EmbeddedExes: [{string.Join(", ", cMeta.EmbeddedExecutables)}], SecurityFlags: [{string.Join(", ", cMeta.SecurityBehaviorFlags)}].",
+                        WhyItMatters = "Disabled mods (.jar.disabled) are inactive in standard launches unless re-enabled before/after a check.",
+                        AlternativeLegitimateExplanations = "Old disabled mod kept in instance backup.",
+                        WhatIsProven = "Disabled archive with flagged static indicators resides in mods folder.",
+                        WhatIsNotProven = "Disabled archives are NOT loaded by default Fabric/Forge launchers unless renamed back to .jar or passed explicitly.",
+                        Limitations = "Does not prove the disabled mod was active during gameplay.",
+                        RecommendedReview = "Check file timestamps vs active Minecraft process launch time."
                     });
                 }
             }
@@ -546,6 +762,20 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             foreach (var lookalike in lookalikeFindings)
             {
                 bool isAuthentic = lookalike.RuleId.StartsWith("INFO-", StringComparison.OrdinalIgnoreCase);
+                Severity mappedSeverity = isAuthentic
+                    ? Severity.Informational
+                    : lookalike.Severity.ToLowerInvariant() switch
+                    {
+                        "critical" => Severity.Critical,
+                        "high" => Severity.High,
+                        "medium" => Severity.Medium,
+                        "low" => Severity.Low,
+                        _ => Severity.Low
+                    };
+                FindingClassification mappedClass = isAuthentic
+                    ? FindingClassification.Informational
+                    : mappedSeverity >= Severity.High ? FindingClassification.Suspicious : FindingClassification.NeedsReview;
+
                 report.Findings.Add(new FindingRecord
                 {
                     RuleId = lookalike.RuleId,
@@ -553,9 +783,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     FindingTitle = lookalike.Title,
                     Category = FindingCategory.ModIntegrity,
                     EvidenceCategory = EvidenceCategory.ModIntegrity,
-                    Classification = isAuthentic ? FindingClassification.Informational : FindingClassification.Suspicious,
-                    Severity = isAuthentic ? Severity.Informational : Severity.High,
-                    EvidenceStrength = isAuthentic ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                    Classification = mappedClass,
+                    Severity = mappedSeverity,
+                    EvidenceStrength = isAuthentic || mappedSeverity >= Severity.Medium ? EvidenceStrength.Moderate : EvidenceStrength.Weak,
                     Confidence = isAuthentic ? ConfidenceLevel.Certain : ConfidenceLevel.High,
                     DetectionMethod = isAuthentic ? DetectionMethod.HashMatch : DetectionMethod.MetadataRule,
                     EvidenceSource = lookalike.EvidenceSource,
@@ -577,6 +807,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
             swMods.Stop();
             outcomes.Add(CollectionOutcome.Succeeded("ModInspection", modJars.Count, swMods.Elapsed));
+
+            // Check instance libraries/ for unexpected fabric.mod.json/mods.toml/cheat classes & check log file tampering
+            ScanInstanceLibrariesAndLogs(accessibleInstallations, report, ct);
 
             report.DiagnosticChecks.Add(new DiagnosticCheckItem
             {
@@ -605,11 +838,68 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         {
             var swProc = Stopwatch.StartNew();
             update.CurrentCategory = "Process & Runtime Inspection";
-            update.CurrentAction = "Auditing active javaw.exe processes and loaded module handles...";
+            update.CurrentAction = "Auditing active javaw.exe processes, loaded modules, JVM flags, and handles...";
             update.PercentComplete = 60;
             progress?.Report(update);
 
-            var processes = _processScanner.ScanProcesses(inspectModules: true);
+            foreach (var envVar in ProcessScanner.ScanJavaEnvironmentVariables())
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "PROC-JAVA-ENV-VAR",
+                    DetectionName = $"Global Java Environment Override Set: {envVar.VariableName} ({envVar.Scope})",
+                    FindingTitle = $"Global Java Environment Override Set: {envVar.VariableName} ({envVar.Scope})",
+                    Category = FindingCategory.JvmEnvironment,
+                    EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                    Classification = envVar.ContainsAgentOrOverride ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
+                    Severity = envVar.ContainsAgentOrOverride ? Severity.High : Severity.Low,
+                    EvidenceStrength = envVar.ContainsAgentOrOverride ? EvidenceStrength.Moderate : EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.RuntimeObservation,
+                    SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                    ExecutionState = ExecutionEvidenceState.LaunchConfigurationReference,
+                    EvidenceSource = $"Environment:{envVar.Scope}:{envVar.VariableName}",
+                    Interpretation = $"Environment variable '{envVar.VariableName}' ({envVar.Scope}) injects global JVM options into every Java launch: {envVar.RedactedValue}",
+                    TechnicalExplanation = $"Any JVM launched under this scope automatically inherits {envVar.VariableName}={envVar.RedactedValue}.",
+                    WhyItMatters = "Attackers use _JAVA_OPTIONS or JAVA_TOOL_OPTIONS to silently attach Java agents without modifying launcher profiles.",
+                    AlternativeLegitimateExplanations = "Developer JDK tuning, accessibility hooks, or corporate proxy flags.",
+                    WhatIsProven = $"Environment variable {envVar.VariableName} is configured at {envVar.Scope} scope.",
+                    WhatIsNotProven = "Does not independently prove the running Minecraft session loaded an unauthorized cheat.",
+                    RecommendedReview = "Check whether any -javaagent/-agentpath path referenced in the variable exists on disk."
+                });
+            }
+
+            var processes = preScannedProcesses ?? (_processScanner is ProcessScanner concreteProcessScanner
+                ? concreteProcessScanner.ScanProcesses(inspectModules: true, inspectMemoryStrings: consent.InspectProcessMemoryStrings)
+                : _processScanner.ScanProcesses(inspectModules: true));
+
+            foreach (var pipe in ProcessScanner.ScanSuspiciousNamedPipes())
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "PROC-CHEAT-NAMED-PIPE",
+                    DetectionName = $"Suspicious Active Windows Named Pipe: {Path.GetFileName(pipe)}",
+                    FindingTitle = $"Suspicious Active Windows Named Pipe: {Path.GetFileName(pipe)}",
+                    Category = FindingCategory.ProcessInjection,
+                    EvidenceCategory = EvidenceCategory.RunningProcess,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.High,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.RuntimeObservation,
+                    SoftwareState = SoftwareEvidenceState.SoftwareActiveDuringSession,
+                    EvidenceSource = "Windows:NamedPipes",
+                    FilePath = pipe,
+                    IsInScanWindow = true,
+                    Interpretation = $"An active Windows IPC named pipe matching known cheat/injector token exists at '{pipe}'.",
+                    AlternativeLegitimateExplanations = "Coincidental custom IPC service using similar substring.",
+                    WhatIsProven = $"Named pipe '{pipe}' was open on Windows at scan time.",
+                    WhatIsNotProven = "Pipe presence alone does not identify which process owns it without process/module correlation.",
+                    RecommendedReview = "Check running processes and handles."
+                });
+            }
+
+            ScanJvmCrashLogs(accessibleInstallations, report);
             foreach (var proc in processes)
             {
                 report.RunningProcesses.Add(new ProcessTelemetryItem
@@ -833,6 +1123,458 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                                 Limitations = "Detects argument attachment; requires archive inspection.",
                                 RecommendedReview = "Inspect agent archive bytecode and manifest."
                             });
+                        }
+                    }
+
+                    // Audit native JVM agents (-agentpath / -agentlib / jdwp)
+                    foreach (var nativeAgent in proc.NativeAgents)
+                    {
+                        bool isJdwp = proc.HasDebugAgent &&
+                                      (nativeAgent.Contains("jdwp", StringComparison.OrdinalIgnoreCase) ||
+                                       nativeAgent.Contains("Xrunjdwp", StringComparison.OrdinalIgnoreCase));
+                        string? diskPath = File.Exists(nativeAgent) ? nativeAgent : null;
+                        string diskHash = string.Empty;
+                        bool signed = false;
+                        if (diskPath != null)
+                        {
+                            try { diskHash = (await _hasher.ComputeHashesAsync(diskPath, ct)).Sha256 ?? string.Empty; } catch { }
+                            try { signed = AuthenticodeTrustValidator.VerifyFileTrust(diskPath).IsTrusted; } catch { }
+                        }
+
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = isJdwp ? "PROC-JDWP-DEBUG-AGENT" : "PROC-NATIVE-JAVA-AGENT",
+                            DetectionName = isJdwp
+                                ? "JVM Debug Protocol Agent Attached (-agentlib:jdwp)"
+                                : $"Native JVM Instrumentation Agent Attached: {Path.GetFileName(nativeAgent)}",
+                            FindingTitle = isJdwp
+                                ? "JVM Debug Protocol Agent Attached (-agentlib:jdwp)"
+                                : $"Native JVM Instrumentation Agent Attached: {Path.GetFileName(nativeAgent)}",
+                            Category = FindingCategory.JvmEnvironment,
+                            EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                            Classification = signed ? FindingClassification.NeedsReview : FindingClassification.Suspicious,
+                            Severity = signed ? Severity.Low : Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.LaunchConfigurationReference,
+                            EvidenceSource = "JvmArguments",
+                            FilePath = diskPath ?? nativeAgent,
+                            FileSha256 = diskHash,
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = isJdwp
+                                ? $"Running Minecraft JVM (PID {proc.ProcessId}) was launched with Java Debug Wire Protocol enabled ({nativeAgent})."
+                                : $"Running Minecraft JVM (PID {proc.ProcessId}) includes native agent parameter '{nativeAgent}'.",
+                            TechnicalExplanation = "Native JVMTI agents and JDWP debuggers can inspect, redefine, or hotswap live loaded Java classes at runtime.",
+                            AlternativeLegitimateExplanations = "Local mod development/debugging session or commercial profiler (YourKit, JProfiler).",
+                            WhatIsProven = $"Active process PID {proc.ProcessId} command line includes native agent '{nativeAgent}'.",
+                            WhatIsNotProven = "Does not prove unauthorized class modification without bytecode/module verification.",
+                            RecommendedReview = "Verify why debugging or native instrumentation is enabled during gameplay."
+                        });
+                    }
+
+                    // Audit -Xbootclasspath / --patch-module overrides
+                    foreach (var bootOverride in proc.BootClasspathOverrides)
+                    {
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-BOOTCLASSPATH-OVERRIDE",
+                            DetectionName = $"JVM Boot Classpath / Module Override: {Path.GetFileName(bootOverride)}",
+                            FindingTitle = $"JVM Boot Classpath / Module Override: {Path.GetFileName(bootOverride)}",
+                            Category = FindingCategory.JvmEnvironment,
+                            EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.LaunchConfigurationReference,
+                            EvidenceSource = "JvmArguments",
+                            FilePath = bootOverride,
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"Process PID {proc.ProcessId} uses -Xbootclasspath or --patch-module targeting '{bootOverride}'.",
+                            TechnicalExplanation = "Boot classpath overrides prepend custom classes/archives ahead of standard JVM or game modules.",
+                            AlternativeLegitimateExplanations = "Custom Java runtime compatibility fix.",
+                            WhatIsProven = "Override flag is present in JVM launch parameters.",
+                            WhatIsNotProven = "Does not independently prove prohibited gameplay features.",
+                            RecommendedReview = "Inspect the referenced override JAR or directory."
+                        });
+                    }
+
+                    // Audit -Djdk.attach.allowAttachSelf=true
+                    if (proc.AllowsSelfAttach)
+                    {
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-ALLOW-ATTACH-SELF",
+                            DetectionName = "JVM Self-Attach Flag Enabled (-Djdk.attach.allowAttachSelf=true)",
+                            FindingTitle = "JVM Self-Attach Flag Enabled (-Djdk.attach.allowAttachSelf=true)",
+                            Category = FindingCategory.JvmEnvironment,
+                            EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = Severity.Low,
+                            EvidenceStrength = EvidenceStrength.Weak,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            EvidenceSource = "JvmArguments",
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"Process PID {proc.ProcessId} permits self-attachment via JDK Attach API.",
+                            TechnicalExplanation = "Allowing self-attach enables loaded code to connect via VirtualMachine.attach to its own JVM.",
+                            AlternativeLegitimateExplanations = "Used legitimately by some telemetry mods, MixinExtras/diagnostics, or hot-reload helpers.",
+                            WhatIsProven = "Flag is present on the running JVM command line.",
+                            WhatIsNotProven = "Self-attach flag alone is NOT proof of cheating.",
+                            RecommendedReview = "Correlate with MOD-SECURITY-PRIMITIVE Attach API warnings."
+                        });
+                    }
+
+                    // Audit external mod injection flags (-Dfabric.addMods / -Dloader.addMods / gameJarPath)
+                    foreach (var addModEntry in proc.AdditionalModsPaths)
+                    {
+                        int eqIdx = addModEntry.IndexOf('=');
+                        string flagKey = eqIdx > 0 ? addModEntry[..eqIdx] : "addMods";
+                        string targetPath = eqIdx > 0 ? addModEntry[(eqIdx + 1)..] : addModEntry;
+                        var candidateJars = new List<string>();
+                        if (File.Exists(targetPath) && targetPath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                            candidateJars.Add(targetPath);
+                        else if (Directory.Exists(targetPath))
+                        {
+                            try { candidateJars.AddRange(Directory.GetFiles(targetPath, "*.jar", SearchOption.TopDirectoryOnly)); } catch { }
+                        }
+
+                        if (candidateJars.Count == 0)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "PROC-EXTERNAL-ADDMODS",
+                                DetectionName = $"External Mod Path Argument ({flagKey}): {Path.GetFileName(targetPath)}",
+                                FindingTitle = $"External Mod Path Argument ({flagKey}): {Path.GetFileName(targetPath)}",
+                                Category = FindingCategory.JvmEnvironment,
+                                EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                EvidenceSource = "JvmArguments",
+                                FilePath = targetPath,
+                                ProcessId = proc.ProcessId,
+                                ProcessName = proc.ProcessName,
+                                IsInScanWindow = true,
+                                Interpretation = $"JVM was instructed via -D{flagKey} to load mod artifact '{targetPath}' outside normal mods/ folder.",
+                                AlternativeLegitimateExplanations = "Modrinth/Prism/development environment staging external dependency paths.",
+                                WhatIsProven = $"-D{flagKey} parameter was supplied to PID {proc.ProcessId}.",
+                                WhatIsNotProven = "Target path could not be parsed as an existing JAR on disk.",
+                                RecommendedReview = "Locate and inspect the referenced path."
+                            });
+                        }
+                        else
+                        {
+                            foreach (var extJar in candidateJars)
+                            {
+                                var extHash = await _hasher.ComputeHashesAsync(extJar, ct);
+                                var extMeta = await _archiveInspector.InspectModJarAsync(extJar, ct);
+                                bool isCheat = extMeta.MatchedCheatSignatures.Count > 0 || CheatDetectionDatabase.MatchFileName(Path.GetFileName(extJar)) != null;
+                                bool hasAuto = extMeta.BytecodeAnalysis?.HasAutomationCapabilities ?? false;
+
+                                report.Findings.Add(new FindingRecord
+                                {
+                                    RuleId = isCheat ? "PROC-EXTERNAL-ADDMODS-CHEAT" : "PROC-EXTERNAL-ADDMODS",
+                                    DetectionName = isCheat
+                                        ? $"Cheat Mod Loaded via -D{flagKey}: {Path.GetFileName(extJar)}"
+                                        : $"External Mod Loaded via -D{flagKey}: {Path.GetFileName(extJar)}",
+                                    FindingTitle = isCheat
+                                        ? $"Cheat Mod Loaded via -D{flagKey}: {Path.GetFileName(extJar)}"
+                                        : $"External Mod Loaded via -D{flagKey}: {Path.GetFileName(extJar)}",
+                                    Category = FindingCategory.JvmEnvironment,
+                                    EvidenceCategory = isCheat ? EvidenceCategory.Injected : EvidenceCategory.JvmEnvironment,
+                                    Classification = isCheat ? FindingClassification.ConfirmedCheatArtifact : (hasAuto ? FindingClassification.Suspicious : FindingClassification.NeedsReview),
+                                    Severity = isCheat ? Severity.Critical : (hasAuto ? Severity.High : Severity.Medium),
+                                    EvidenceStrength = EvidenceStrength.Strong,
+                                    Confidence = ConfidenceLevel.Certain,
+                                    DetectionMethod = isCheat ? DetectionMethod.BytecodeStructure : DetectionMethod.RuntimeObservation,
+                                    SoftwareState = isCheat ? SoftwareEvidenceState.SoftwareInteractingWithMinecraft : SoftwareEvidenceState.SoftwareInstalled,
+                                    ExecutionState = isCheat ? ExecutionEvidenceState.MinecraftProcessAssociation : ExecutionEvidenceState.LaunchConfigurationReference,
+                                    EvidenceSource = "JvmArguments",
+                                    FilePath = extJar,
+                                    FileSha256 = extHash.Sha256,
+                                    FileSizeBytes = extHash.FileSizeBytes,
+                                    ProcessId = proc.ProcessId,
+                                    ProcessName = proc.ProcessName,
+                                    IsInScanWindow = true,
+                                    Interpretation = $"Running game JVM PID {proc.ProcessId} references external JAR '{extJar}' via -D{flagKey}.",
+                                    TechnicalExplanation = isCheat
+                                        ? $"Matched cheat indicators: {string.Join(", ", extMeta.MatchedCheatSignatures)}."
+                                        : $"External JAR inspected ({extMeta.BytecodeAnalysis?.TotalClassesAnalyzed ?? 0} classes, {extMeta.SecurityBehaviorFlags.Count} security flags).",
+                                    AlternativeLegitimateExplanations = "Custom launcher profile loading shared library/dependency JAR outside instance folder.",
+                                    WhatIsProven = $"External JAR '{extJar}' is referenced by -D{flagKey} on active Minecraft process PID {proc.ProcessId}.",
+                                    WhatIsNotProven = isCheat ? "Specific match timestamps of feature activation." : "Requires manual review if not an approved dependency.",
+                                    RecommendedReview = "Inspect external JAR and verify why -D" + flagKey + " was configured."
+                                });
+                            }
+                        }
+                    }
+
+                    // Audit unexpected open file handles held by running javaw.exe (JARs outside mods/libraries/JRE, or unusual Temp DLLs)
+                    foreach (var handlePath in proc.OpenHandleJarPaths)
+                    {
+                        bool isJar = handlePath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase);
+                        bool isStandardLocation =
+                            handlePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\libraries\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\versions\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\assets\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\runtime\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\.fabric\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\.quilt\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.Contains(@"\.mixin.out\", StringComparison.OrdinalIgnoreCase) ||
+                            handlePath.EndsWith("sklauncher-fx.jar", StringComparison.OrdinalIgnoreCase);
+
+                        if (isStandardLocation) continue;
+                        if (!isJar && !handlePath.Contains(@"\Temp\", StringComparison.OrdinalIgnoreCase)) continue;
+
+                        if (isJar && File.Exists(handlePath))
+                        {
+                            var hHash = await _hasher.ComputeHashesAsync(handlePath, ct);
+                            var hMeta = await _archiveInspector.InspectModJarAsync(handlePath, ct);
+                            bool isCheat = hMeta.MatchedCheatSignatures.Count > 0 || CheatDetectionDatabase.MatchFileName(Path.GetFileName(handlePath)) != null;
+
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = isCheat ? "PROC-OPEN-HANDLE-CHEAT-JAR" : "PROC-OPEN-HANDLE-JAR",
+                                DetectionName = isCheat
+                                    ? $"Cheat JAR Held Open by Running Minecraft JVM: {Path.GetFileName(handlePath)}"
+                                    : $"Non-Standard Open JAR Handle in Minecraft JVM: {Path.GetFileName(handlePath)}",
+                                FindingTitle = isCheat
+                                    ? $"Cheat JAR Held Open by Running Minecraft JVM: {Path.GetFileName(handlePath)}"
+                                    : $"Non-Standard Open JAR Handle in Minecraft JVM: {Path.GetFileName(handlePath)}",
+                                Category = FindingCategory.JvmEnvironment,
+                                EvidenceCategory = isCheat ? EvidenceCategory.Injected : EvidenceCategory.RunningProcess,
+                                Classification = isCheat ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
+                                Severity = isCheat ? Severity.Critical : Severity.Low,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.RuntimeObservation,
+                                SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                                ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                                EvidenceSource = "NtQuerySystemInformation:FileHandles",
+                                FilePath = handlePath,
+                                FileSha256 = hHash.Sha256,
+                                FileSizeBytes = hHash.FileSizeBytes,
+                                ProcessId = proc.ProcessId,
+                                ProcessName = proc.ProcessName,
+                                IsInScanWindow = true,
+                                Interpretation = $"Active Minecraft JVM (PID {proc.ProcessId}) currently holds an open kernel file handle to JAR '{handlePath}' outside standard mods/libraries directories.",
+                                TechnicalExplanation = "Kernel handle table observation shows this non-standard archive is open inside the live game process.",
+                                AlternativeLegitimateExplanations = "Custom resource pack converter, mod dependency cache, or Java runtime library in custom JDK path.",
+                                WhatIsProven = $"OS handle table proves PID {proc.ProcessId} had an open file handle to '{handlePath}' during scan.",
+                                WhatIsNotProven = isCheat ? "Exact in-match activation timestamp." : "Does not prove cheating without signature/bytecode confirmation.",
+                                RecommendedReview = "Inspect why this external JAR was held open by javaw.exe."
+                            });
+                        }
+                    }
+
+                    // Emit bounded read-only memory cheat-string findings (with latest.log chat/nickname anti-FP cross-check)
+                    if (proc.MemoryCheatStringHits.Count > 0)
+                    {
+                        var extraLogs = accessibleInstallations
+                            .Where(a => !string.IsNullOrEmpty(a.LogsPath))
+                            .Select(a => Path.Combine(a.LogsPath!, "latest.log"));
+                        ProcessScanner.CrossCheckMemoryHitsAgainstLatestLogs(proc, extraLogs);
+
+                        bool allMatchedInChat = proc.ChatFilteredMemoryHits.Count > 0 &&
+                            proc.MemoryCheatStringHits.All(hit => proc.ChatFilteredMemoryHits.Any(cf => hit.Contains($"'{cf}'", StringComparison.OrdinalIgnoreCase)));
+
+                        var matchedClients = new List<string>();
+                        if (!allMatchedInChat)
+                        {
+                            foreach (var hit in proc.MemoryCheatStringHits)
+                            {
+                                int q1 = hit.IndexOf('\'');
+                                int q2 = q1 >= 0 ? hit.IndexOf('\'', q1 + 1) : -1;
+                                if (q1 < 0 || q2 <= q1 + 1) continue;
+                                string tok = hit[(q1 + 1)..q2];
+                                var sig = CheatDetectionDatabase.MatchClassOrPackage(tok);
+                                string? matchedName = sig?.Name;
+                                if (matchedName == null && CheatDetectionDatabase.IsKnownCheatDomain(tok, out var domCheat))
+                                    matchedName = domCheat;
+                                if (!string.IsNullOrWhiteSpace(matchedName) && !matchedClients.Contains(matchedName, StringComparer.OrdinalIgnoreCase))
+                                    matchedClients.Add(matchedName);
+                            }
+                        }
+
+                        bool hasStrongClientPackageMatch = !allMatchedInChat && matchedClients.Count > 0;
+                        string chatNote = proc.ChatFilteredMemoryHits.Count > 0
+                            ? $" CHAT-CONTEXT WARNING: Indicator(s) [{string.Join(", ", proc.ChatFilteredMemoryHits)}] ALSO appeared in latest.log [CHAT]/player lines (likely chat or nickname bait)."
+                            : string.Empty;
+
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-MEMORY-CHEAT-STRING",
+                            DetectionName = allMatchedInChat
+                                ? $"Memory String Matches Also Found in Chat Logs ({proc.MemoryCheatStringHits.Count})"
+                                : hasStrongClientPackageMatch
+                                    ? $"Active Game Memory Matches {string.Join(", ", matchedClients)} Indicators ({proc.MemoryCheatStringHits.Count})"
+                                    : $"Cheat Signature Strings Observed in Game Memory ({proc.MemoryCheatStringHits.Count})",
+                            FindingTitle = allMatchedInChat
+                                ? $"Memory String Matches Also Found in Chat Logs ({proc.MemoryCheatStringHits.Count})"
+                                : hasStrongClientPackageMatch
+                                    ? $"Active Game Memory Matches {string.Join(", ", matchedClients)} Indicators ({proc.MemoryCheatStringHits.Count})"
+                                    : $"Cheat Signature Strings Observed in Game Memory ({proc.MemoryCheatStringHits.Count})",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.RunningProcess,
+                            Classification = allMatchedInChat
+                                ? FindingClassification.NeedsReview
+                                : (hasStrongClientPackageMatch ? FindingClassification.StrongIndicator : FindingClassification.Suspicious),
+                            Severity = allMatchedInChat
+                                ? Severity.Low
+                                : (hasStrongClientPackageMatch ? Severity.High : Severity.Medium),
+                            EvidenceStrength = hasStrongClientPackageMatch ? EvidenceStrength.Moderate : EvidenceStrength.Weak,
+                            Confidence = hasStrongClientPackageMatch ? ConfidenceLevel.Medium : ConfidenceLevel.Low,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            EvidenceSource = "ProcessMemoryStrings",
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"Read-only memory scan of PID {proc.ProcessId} observed high-specificity keyword(s): {string.Join("; ", proc.MemoryCheatStringHits.Take(10))}.{chatNote}",
+                            TechnicalExplanation = $"Scan note: {proc.MemoryStringScanNote ?? "Completed"}. Matches found across private/mapped readable memory pages.",
+                            WhyItMatters = "High-specificity strings can indicate loaded client classes or uncleaned runtime allocations.",
+                            AlternativeLegitimateExplanations = "In-game chat messages, server scoreboard/MOTD warnings, replay/screen-share plugins, or loaded anti-cheat telemetry can leave matching words in JVM heap memory.",
+                            WhatIsProven = $"Specific ASCII/UTF-16 strings existed in readable private/mapped memory of PID {proc.ProcessId} at scan time.",
+                            WhatIsNotProven = "String presence in JVM RAM does NOT independently prove injected cheat code or gameplay execution.",
+                            Limitations = "Bounded read-only string scan; requires disk/module/agent corroboration before any policy action.",
+                            RecommendedReview = "Correlate matched strings with installed mods, Java agents, loaded DLLs, and chat logs."
+                        });
+
+                        // Corroborate: Confirmed cheat mod in the EXACT active --gameDir/mods + its package markers in that SAME live PID memory
+                        if (hasStrongClientPackageMatch && !string.IsNullOrWhiteSpace(proc.GameDirectory))
+                        {
+                            string normalizedGameDir = proc.GameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                            foreach (var diskCheat in report.Findings.Where(f =>
+                                f.RuleId == "CHEAT-BYTECODE-CLASS" &&
+                                !string.IsNullOrWhiteSpace(f.FilePath) &&
+                                f.FilePath.StartsWith(normalizedGameDir, StringComparison.OrdinalIgnoreCase)).ToList())
+                            {
+                                string? corroboratedClient = matchedClients.FirstOrDefault(c =>
+                                    diskCheat.DetectionName.Contains(c, StringComparison.OrdinalIgnoreCase) ||
+                                    (diskCheat.Interpretation?.Contains(c, StringComparison.OrdinalIgnoreCase) ?? false));
+
+                                if (corroboratedClient == null)
+                                    continue;
+
+                                report.Findings.Add(new FindingRecord
+                                {
+                                    RuleId = "PROC-CHEAT-CORROBORATED-ACTIVE",
+                                    DetectionName = $"Confirmed Cheat Active in Running Minecraft Instance ({corroboratedClient}): {Path.GetFileName(diskCheat.FilePath)}",
+                                    FindingTitle = $"Confirmed Cheat Active in Running Minecraft Instance ({corroboratedClient}): {Path.GetFileName(diskCheat.FilePath)}",
+                                    Category = FindingCategory.CheatArtifact,
+                                    EvidenceCategory = EvidenceCategory.ActiveInScanWindow,
+                                    Classification = FindingClassification.ConfirmedCheatArtifact,
+                                    Severity = Severity.Critical,
+                                    EvidenceStrength = EvidenceStrength.Strong,
+                                    Confidence = ConfidenceLevel.Certain,
+                                    DetectionMethod = DetectionMethod.RuntimeObservation,
+                                    EvidenceState = EvidenceState.CONFIRMED,
+                                    SoftwareState = SoftwareEvidenceState.SoftwareActiveDuringSession,
+                                    ExecutionState = ExecutionEvidenceState.MinecraftProcessAssociation,
+                                    PolicyViolationScope = diskCheat.PolicyViolationScope,
+                                    EvidenceSource = "ProcessMemory + ActiveGameDirectory + ModBytecode",
+                                    MinecraftInstanceId = diskCheat.MinecraftInstanceId,
+                                    MinecraftInstanceName = diskCheat.MinecraftInstanceName,
+                                    FilePath = diskCheat.FilePath,
+                                    FileSha256 = diskCheat.FileSha256,
+                                    FileSizeBytes = diskCheat.FileSizeBytes,
+                                    ProcessId = proc.ProcessId,
+                                    ProcessName = proc.ProcessName,
+                                    IsInScanWindow = true,
+                                    EvidenceClusterId = diskCheat.EvidenceClusterId,
+                                    Interpretation = $"Running Minecraft JVM PID {proc.ProcessId} (--gameDir '{proc.GameDirectory}') actively matches bytecode-confirmed cheat archive '{Path.GetFileName(diskCheat.FilePath)}' ({corroboratedClient}) with matching package indicators observed in process memory.",
+                                    TechnicalExplanation = $"Triple corroboration on PID {proc.ProcessId}: active --gameDir points directly to '{proc.GameDirectory}', mod bytecode confirmed '{corroboratedClient}' in mods/, and non-chat memory strings matched [{string.Join(", ", matchedClients)}].",
+                                    WhyItMatters = "Independently corroborates an on-disk cheat JAR with the active running Minecraft instance during this inspection window.",
+                                    AlternativeLegitimateExplanations = "None when bytecode classes, active instance path, and live JVM memory markers all align.",
+                                    WhatIsProven = $"Bytecode-confirmed '{corroboratedClient}' archive is inside PID {proc.ProcessId}'s active --gameDir mods directory AND its client markers were observed in PID {proc.ProcessId} memory.",
+                                    WhatIsNotProven = "Exact match timestamps when specific combat modules were toggled on.",
+                                    Limitations = "Proves active session loading/presence in the live Minecraft process; does not capture per-module click timestamps.",
+                                    RecommendedReview = "Immediate staff review and tournament/server policy enforcement."
+                                });
+                            }
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(proc.MemoryStringScanNote) &&
+                             proc.MemoryStringScanNote.StartsWith("AccessDenied", StringComparison.OrdinalIgnoreCase))
+                    {
+                        report.TechnicalLimitations.Add($"Memory string scan for {proc.ProcessName} (PID {proc.ProcessId}) unavailable: {proc.MemoryStringScanNote}");
+                    }
+
+                    // Active-Session Check: Detect mod JARs modified AFTER running Minecraft process launched (hot-swap / post-launch staging)
+                    if (proc.StartTime.HasValue)
+                    {
+                        DateTime procStartUtc = proc.StartTime.Value.Kind == DateTimeKind.Utc
+                            ? proc.StartTime.Value
+                            : proc.StartTime.Value.ToUniversalTime();
+
+                        foreach (var modItem in report.ModInventory)
+                        {
+                            try
+                            {
+                                if (string.IsNullOrWhiteSpace(modItem.FullPath) || !File.Exists(modItem.FullPath)) continue;
+                                if (!string.IsNullOrEmpty(proc.CurrentWorkingDirectory) &&
+                                    !modItem.FullPath.StartsWith(proc.CurrentWorkingDirectory, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    // Check parent of working directory or standard .minecraft overlap before skipping
+                                    string? instRoot = Path.GetDirectoryName(Path.GetDirectoryName(modItem.FullPath));
+                                    if (!string.IsNullOrEmpty(instRoot) &&
+                                        !proc.CurrentWorkingDirectory.StartsWith(instRoot, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        continue;
+                                    }
+                                }
+
+                                DateTime modWriteUtc = File.GetLastWriteTimeUtc(modItem.FullPath);
+                                if (modWriteUtc > procStartUtc.AddSeconds(5))
+                                {
+                                    report.Findings.Add(new FindingRecord
+                                    {
+                                        RuleId = "MOD-MODIFIED-AFTER-LAUNCH",
+                                        DetectionName = $"Mod File Modified After Minecraft Launch: {modItem.FileName}",
+                                        FindingTitle = $"Mod File Modified After Minecraft Launch: {modItem.FileName}",
+                                        Category = FindingCategory.ModIntegrity,
+                                        EvidenceCategory = EvidenceCategory.ActiveInScanWindow,
+                                        Classification = FindingClassification.Suspicious,
+                                        Severity = Severity.High,
+                                        EvidenceStrength = EvidenceStrength.Strong,
+                                        Confidence = ConfidenceLevel.High,
+                                        DetectionMethod = DetectionMethod.RuntimeObservation,
+                                        SoftwareState = SoftwareEvidenceState.SoftwareActiveDuringSession,
+                                        EvidenceSource = "FileTimestampVsProcessStart",
+                                        MinecraftInstanceId = modItem.MinecraftInstanceId,
+                                        MinecraftInstanceName = modItem.MinecraftInstanceName,
+                                        FilePath = modItem.FullPath,
+                                        FileSha256 = modItem.Sha256,
+                                        ProcessId = proc.ProcessId,
+                                        ProcessName = proc.ProcessName,
+                                        ObservedTimestamp = new DateTimeOffset(modWriteUtc, TimeSpan.Zero),
+                                        IsInScanWindow = true,
+                                        Interpretation = $"Mod '{modItem.FileName}' was modified at {modWriteUtc:yyyy-MM-dd HH:mm:ss} UTC, AFTER Minecraft PID {proc.ProcessId} started at {procStartUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                                        TechnicalExplanation = "Post-launch modification of files inside mods/ can indicate swapping mods mid-session or staging replacements prior to screenshare inspection.",
+                                        AlternativeLegitimateExplanations = "Another launcher profile sync, mod auto-updater, or manual download saved into mods/ while playing.",
+                                        WhatIsProven = "Filesystem LastWriteTimeUtc of the mod JAR is later than the running Minecraft process start time.",
+                                        WhatIsNotProven = "Does not prove the old JAR removed earlier was a cheat without Recycle Bin/USN/Prefetch corroboration.",
+                                        RecommendedReview = "Check $Recycle.Bin, Prefetch, and RecentDocs around the post-launch timestamp."
+                                    });
+                                }
+                            }
+                            catch { }
                         }
                     }
                 }
@@ -1165,6 +1907,69 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
+        // 10. Anti-Forensic & Tampering Indicators (Prefetch, Event 104/1102/4616/3079, IFEO, GPO, Hosts, WinRAR, Defender)
+        if (consent.InspectAntiForensics)
+        {
+            var swAnti = Stopwatch.StartNew();
+            var antiFindings = _antiForensicScanner.ScanAntiForensicIndicators(out var antiOutcomes, out var antiLimitations);
+            report.Findings.AddRange(antiFindings);
+            foreach (var lim in antiLimitations)
+            {
+                if (!report.TechnicalLimitations.Contains(lim))
+                    report.TechnicalLimitations.Add(lim);
+            }
+            swAnti.Stop();
+            outcomes.Add(CollectionOutcome.Succeeded("AntiForensicScanner", antiFindings.Count, swAnti.Elapsed, antiLimitations));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-ANTIFORENSICS",
+                CheckName = "Anti-Forensic & Tampering Indicators",
+                Source = "AntiForensicScanner",
+                Status = antiFindings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = antiFindings.Count > 0
+                    ? $"Flagged {antiFindings.Count} configuration, event-log, or tampering review indicator(s)."
+                    : "No Prefetch disabling, critical log clear, hosts redirect, or IFEO hook indicators observed." +
+                      (antiLimitations.Count > 0 ? $" ({antiLimitations.Count} privileged check(s) unavailable without elevation)" : string.Empty)
+            });
+        }
+        else
+        {
+            outcomes.Add(CollectionOutcome.SourceUnavailable("AntiForensicScanner", "Anti-forensic audit excluded from scan scope."));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-ANTIFORENSICS",
+                CheckName = "Anti-Forensic & Tampering Indicators",
+                Source = "AntiForensicScanner",
+                Status = CheckStatus.SKIPPED,
+                Reason = "Anti-forensic audit was excluded from scan scope."
+            });
+        }
+
+        // 11. Local Offline Windows DNS Resolver Cache
+        if (consent.InspectDnsCache)
+        {
+            var swDns = Stopwatch.StartNew();
+            var dnsFindings = _dnsCacheScanner.ScanLocalDnsCache(out var dnsDiag);
+            report.Findings.AddRange(dnsFindings);
+            report.DiagnosticChecks.Add(dnsDiag);
+            swDns.Stop();
+            outcomes.Add(dnsDiag.Status == CheckStatus.UNAVAILABLE
+                ? CollectionOutcome.SourceUnavailable("DnsCacheScanner", dnsDiag.Reason)
+                : CollectionOutcome.Succeeded("DnsCacheScanner", dnsFindings.Count, swDns.Elapsed));
+        }
+        else
+        {
+            outcomes.Add(CollectionOutcome.SourceUnavailable("DnsCacheScanner", "Local DNS cache audit excluded from scan scope."));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-DNS-CACHE",
+                CheckName = "Local Windows DNS Cache Audit",
+                Source = "DnsCacheScanner",
+                Status = CheckStatus.SKIPPED,
+                Reason = "Local DNS cache audit was excluded from scan scope."
+            });
+        }
+
         // Workstream A (F-001, F-002, F-003, F-014, F-015, F-016):
         // Attach observations, collection outcomes, and build in-memory Evidence Graph
         report.RawObservations = observations;
@@ -1368,5 +2173,599 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         progress?.Report(update);
 
         return report;
+        }
+        finally
+        {
+            _onlineConsentActive = false;
+        }
+    }
+
+    private static void EmitDeepModFindings(
+        StandaloneReport report,
+        ModMetadata meta,
+        ModVerificationResult verResult,
+        DiscoveredModItem modItem,
+        string instanceId,
+        string instanceName,
+        string jarPath,
+        Hashing.FileHashResult hashResult,
+        bool isPolicyProhibited = false)
+    {
+        if (meta.EmbeddedExecutables.Count > 0)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-EMBEDDED-EXECUTABLE",
+                DetectionName = $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
+                FindingTitle = $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.Disk,
+                Classification = FindingClassification.StrongIndicator,
+                Severity = Severity.High,
+                EvidenceStrength = EvidenceStrength.Strong,
+                Confidence = ConfidenceLevel.Certain,
+                DetectionMethod = DetectionMethod.BytecodeStructure,
+                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                SoftwareState = SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Mod archive '{modItem.FileName}' embeds Windows executable/script files: {string.Join(", ", meta.EmbeddedExecutables.Take(8))}.",
+                TechnicalExplanation = $"Found {meta.EmbeddedExecutables.Count} embedded native/script executable entries (including MZ header or executable extensions) inside JAR.",
+                WhyItMatters = "Minecraft mods rarely embed raw Windows executables/scripts unless wrapping native JNI helpers or droppers.",
+                AlternativeLegitimateExplanations = "Some cross-platform mods bundle signed OS-specific native .dll helpers under natives/.",
+                WhatIsProven = "The listed executable entries physically exist inside the JAR archive.",
+                WhatIsNotProven = "Does not independently prove the embedded executable was extracted or executed without process/disk evidence.",
+                Limitations = "Static archive inspection only.",
+                RecommendedReview = "Inspect embedded entries and verify whether they belong to an official signed release."
+            });
+        }
+
+        if (meta.DisguisedMagicEntries.Count > 0 || meta.HiddenZipHeaderDelta >= 2)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-DISGUISED-OR-POLYGLOT-ARCHIVE",
+                DetectionName = $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
+                FindingTitle = $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.NeedsReview,
+                Severity = Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.Heuristic,
+                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Archive '{modItem.FileName}' contains disguised binary entries ({meta.DisguisedMagicEntries.Count}) or unindexed PK headers (+{meta.HiddenZipHeaderDelta}).",
+                TechnicalExplanation = $"Disguised magic entries: [{string.Join(", ", meta.DisguisedMagicEntries.Take(8))}]; Central-Directory vs Local-PK delta: {meta.HiddenZipHeaderDelta}.",
+                WhyItMatters = "Resource assets renamed from .zip/.class/.exe or polyglot ZIP headers can conceal payloads from extension-based filters.",
+                AlternativeLegitimateExplanations = "Bundled game asset fonts, custom resource containers, or multi-release packaging.",
+                WhatIsProven = "Disguised magic bytes or extra unindexed PK headers were observed inside the file stream.",
+                WhatIsNotProven = "Does not establish malicious behavior or runtime loading without decompilation.",
+                Limitations = "Magic-byte probe inspects first 4 bytes of suspiciously named resources.",
+                RecommendedReview = "Extract and inspect the disguised entries."
+            });
+        }
+
+        if (meta.UndeclaredNestedJars.Count > 0)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-UNDECLARED-NESTED-JAR",
+                DetectionName = $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
+                FindingTitle = $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.NeedsReview,
+                Severity = Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.BytecodeStructure,
+                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Archive contains nested JAR(s) not declared in fabric.mod.json/jarjar metadata: {string.Join(", ", meta.UndeclaredNestedJars.Take(8))}.",
+                TechnicalExplanation = $"Nested archives inspected recursively up to depth 4; {meta.UndeclaredNestedJars.Count} nested archive(s) lacked formal JiJ declarations.",
+                WhyItMatters = "Undeclared nested JARs may be loaded dynamically via URLClassLoader at runtime to evade static scanners.",
+                AlternativeLegitimateExplanations = "Custom plugin library shading or non-Fabric library bundling.",
+                WhatIsProven = "Nested JAR files exist inside the archive outside standard Fabric/NeoForge JiJ declarations.",
+                WhatIsNotProven = "Does not prove dynamic loading occurred or that nested classes are malicious.",
+                Limitations = "Inspection stopped at depth 4 to maintain resource safety.",
+                RecommendedReview = "Verify nested JAR purpose and check security flags for classloader invocation."
+            });
+        }
+
+        if (meta.SecurityBehaviorFlags.Count > 0)
+        {
+            bool isHighTrustVerifiedMod = verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
+                                          (verResult.DownloadCount ?? 0) >= 5000 &&
+                                          meta.MatchedCheatSignatures.Count == 0 &&
+                                          !isPolicyProhibited;
+
+            bool hasSevereMalwareFlag = meta.SecurityBehaviorFlags.Any(f =>
+                f.Contains("Webhook", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("Attach API", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("Runtime.exec", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("Shell downloader", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("POST+", StringComparison.OrdinalIgnoreCase) ||
+                f.Contains("JDK namespace", StringComparison.OrdinalIgnoreCase));
+
+            if (isHighTrustVerifiedMod && !hasSevereMalwareFlag)
+            {
+                // Suppress benign updater / mixin / script / reflection warnings on exact-hash verified popular Modrinth releases
+            }
+            else
+            {
+                bool highRisk = hasSevereMalwareFlag ||
+                    meta.SecurityBehaviorFlags.Any(f =>
+                        f.Contains("Download+Write", StringComparison.OrdinalIgnoreCase) ||
+                        f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase) ||
+                        f.Contains("defineClass", StringComparison.OrdinalIgnoreCase));
+
+                bool onlyCommonUtilityFlags = !highRisk && meta.SecurityBehaviorFlags.All(f =>
+                    f.Contains("Mixins.addConfiguration", StringComparison.OrdinalIgnoreCase) ||
+                    f.Contains("ScriptEngineManager", StringComparison.OrdinalIgnoreCase) ||
+                    f.Contains("lenni0451 reflect", StringComparison.OrdinalIgnoreCase));
+
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "MOD-SECURITY-PRIMITIVE",
+                    DetectionName = $"Sensitive Bytecode Capabilities ({meta.SecurityBehaviorFlags.Count}): {modItem.Name}",
+                    FindingTitle = $"Sensitive Bytecode Capabilities ({meta.SecurityBehaviorFlags.Count}): {modItem.Name}",
+                    Category = FindingCategory.ModIntegrity,
+                    EvidenceCategory = EvidenceCategory.ModIntegrity,
+                    Classification = onlyCommonUtilityFlags ? FindingClassification.Informational : FindingClassification.NeedsReview,
+                    Severity = hasSevereMalwareFlag ? Severity.High : (onlyCommonUtilityFlags ? Severity.Low : Severity.Medium),
+                    EvidenceStrength = onlyCommonUtilityFlags ? EvidenceStrength.Weak : EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.BytecodeStructure,
+                    EvidenceState = onlyCommonUtilityFlags ? EvidenceState.INCONCLUSIVE : EvidenceState.STRONG_INDICATOR,
+                    SoftwareState = onlyCommonUtilityFlags ? SoftwareEvidenceState.SoftwarePresent : SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                    EvidenceSource = "StaticBytecodeAnalyzer",
+                    MinecraftInstanceId = instanceId,
+                    MinecraftInstanceName = instanceName,
+                    FilePath = jarPath,
+                    FileSha256 = hashResult.Sha256,
+                    FileSizeBytes = hashResult.FileSizeBytes,
+                    Interpretation = $"Bytecode references sensitive runtime APIs: {string.Join("; ", meta.SecurityBehaviorFlags)}.",
+                    TechnicalExplanation = $"Constant pool class/method references matched security capability patterns: {string.Join(" | ", meta.SecurityBehaviorFlags)}.",
+                    WhyItMatters = "Dynamic class loading, JVM Attach API usage, external command execution, or webhook/file drop patterns warrant security review.",
+                    AlternativeLegitimateExplanations = "Crash uploaders, auto-updaters, Mixin/ScriptEngine utilities, or reflection libraries legitimately invoke these APIs.",
+                    WhatIsProven = "Class constant pools contain symbolic references to the listed Java/JVM APIs.",
+                    WhatIsNotProven = "Presence of API symbols does NOT prove malicious execution or cheating.",
+                    Limitations = "Constant pool inspection does not execute control-flow or taint analysis.",
+                    RecommendedReview = "Review the referenced classes in a Java decompiler before concluding malicious intent."
+                });
+            }
+        }
+
+        if (meta.IsFakePopularModIdentity)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-FAKE-IDENTITY-HEURISTIC",
+                DetectionName = $"Unverified Tiny Mod Claiming Popular Mod ID: {modItem.Name}",
+                FindingTitle = $"Unverified Tiny Mod Claiming Popular Mod ID: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.Disk,
+                Classification = FindingClassification.StrongIndicator,
+                Severity = Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.Medium,
+                DetectionMethod = DetectionMethod.MetadataRule,
+                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Tiny archive ({hashResult.FileSizeBytes} bytes, {meta.BytecodeAnalysis?.TotalClassesAnalyzed ?? 0} classes) declares popular mod ID '{meta.ModId}'.",
+                TechnicalExplanation = "Known spoof pattern where small custom loaders/cheats reuse popular optimization mod IDs (e.g., sodium, lithium, vmp, viafabric).",
+                WhyItMatters = "Spoofed mod IDs disguise unlisted mods in launcher mod lists.",
+                AlternativeLegitimateExplanations = "Minimal compatibility stub or custom resource-only wrapper mod.",
+                WhatIsProven = "Archive metadata declares a well-known mod ID while exhibiting unusually small class/byte footprint.",
+                WhatIsNotProven = "Does not establish cheating without online hash mismatch or bytecode signature confirmation.",
+                Limitations = "Structural heuristic; enable --online verification to check cryptographic Modrinth/CurseForge hashes.",
+                RecommendedReview = "Compare SHA-256 hash against official release or inspect class entries."
+            });
+        }
+
+        if (meta.HasHollowShellPattern)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-HOLLOW-SHELL",
+                DetectionName = $"Hollow Mod Shell / Tiny Payload Pattern: {modItem.Name}",
+                FindingTitle = $"Hollow Mod Shell / Tiny Payload Pattern: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.NeedsReview,
+                Severity = Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Weak,
+                Confidence = ConfidenceLevel.Low,
+                DetectionMethod = DetectionMethod.Heuristic,
+                EvidenceState = EvidenceState.INCONCLUSIVE,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Archive '{modItem.FileName}' contains very few classes ({meta.BytecodeAnalysis?.TotalClassesAnalyzed ?? 0}) despite nested archives or stub metadata.",
+                TechnicalExplanation = "Matches hollow-shell pattern used to hide secondary loaders inside minimal mod wrappers.",
+                WhyItMatters = "Wrapper JARs sometimes load external payloads from resources or temp storage.",
+                AlternativeLegitimateExplanations = "Minimal Fabric API bridge, datapack-only mod, or mixin config stub.",
+                WhatIsProven = "Class count and structural composition match thin-wrapper profile.",
+                WhatIsNotProven = "Does not prove external payload loading or prohibited gameplay features.",
+                RecommendedReview = "Verify mod purpose via Modrinth hash or inspect entrypoint class."
+            });
+        }
+
+        if (meta.DuplicateZipEntryCount > 0 || meta.UnreadableEntryCount > 0)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-ARCHIVE-ANOMALY",
+                DetectionName = $"ZIP Container Integrity Anomaly: {modItem.Name}",
+                FindingTitle = $"ZIP Container Integrity Anomaly: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.NeedsReview,
+                Severity = meta.UnreadableEntryCount > 0 ? Severity.Medium : Severity.Low,
+                EvidenceStrength = EvidenceStrength.Weak,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.Heuristic,
+                EvidenceState = EvidenceState.INCONCLUSIVE,
+                SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                EvidenceSource = "SafeArchiveInspector",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"ZIP archive has {meta.DuplicateZipEntryCount} duplicate entry path(s) and {meta.UnreadableEntryCount} unreadable/encrypted entry(s).",
+                TechnicalExplanation = "Duplicate ZIP entry names or encrypted entries can cause scanners and the JVM classloader to read different entry streams.",
+                AlternativeLegitimateExplanations = "Broken third-party Gradle repackaging or asset merge artifacts.",
+                WhatIsProven = "ZIP directory structure contains duplicate paths or unreadable entry streams.",
+                WhatIsNotProven = "Does not prove intentional evasion or cheat functionality.",
+                RecommendedReview = "Re-hash against official upstream release."
+            });
+        }
+
+        if (meta.ObfuscationFlags.Count > 0)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-OBFUSCATED-BYTECODE",
+                DetectionName = $"Obfuscated / Non-Standard Java Bytecode: {modItem.Name}",
+                FindingTitle = $"Obfuscated / Non-Standard Java Bytecode: {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.NeedsReview,
+                Severity = Severity.Low,
+                EvidenceStrength = EvidenceStrength.Weak,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.BytecodeStructure,
+                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                EvidenceSource = "StaticBytecodeAnalyzer",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"Class structure shows obfuscation markers: {string.Join("; ", meta.ObfuscationFlags)}.",
+                TechnicalExplanation = $"Detected obfuscation or identifier anomalies: {string.Join(", ", meta.ObfuscationFlags)}.",
+                WhyItMatters = "Heavily obfuscated mods are harder to audit statically.",
+                AlternativeLegitimateExplanations = "Commercial utility mods, server-side cosmetic clients, and DRM tools routinely obfuscate class names.",
+                WhatIsProven = "Class names or obfuscator signatures deviate from standard un-obfuscated Java naming.",
+                WhatIsNotProven = "Obfuscation alone is NOT proof of cheating or malicious behavior.",
+                Limitations = "Commercial mods and closed-source cosmetics can trigger obfuscation indicators.",
+                RecommendedReview = "Check --online verification against trusted Modrinth/CurseForge hashes or ask player for mod source."
+            });
+        }
+
+        if (verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE && verResult.DownloadCount is < 2000)
+        {
+            report.Findings.Add(new FindingRecord
+            {
+                RuleId = "MOD-MODRINTH-LOW-DOWNLOADS",
+                DetectionName = $"Low-Download Modrinth Project ({verResult.DownloadCount:N0} downloads): {modItem.Name}",
+                FindingTitle = $"Low-Download Modrinth Project ({verResult.DownloadCount:N0} downloads): {modItem.Name}",
+                Category = FindingCategory.ModIntegrity,
+                EvidenceCategory = EvidenceCategory.ModIntegrity,
+                Classification = FindingClassification.Informational,
+                Severity = Severity.Low,
+                EvidenceStrength = EvidenceStrength.Weak,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.HashMatch,
+                EvidenceState = EvidenceState.INCONCLUSIVE,
+                EvidenceSource = "ModrinthVerificationProvider",
+                MinecraftInstanceId = instanceId,
+                MinecraftInstanceName = instanceName,
+                FilePath = jarPath,
+                FileSha256 = hashResult.Sha256,
+                FileSizeBytes = hashResult.FileSizeBytes,
+                Interpretation = $"SHA-512 matches Modrinth project '{verResult.ProjectName ?? verResult.ProjectId}', which currently has only {verResult.DownloadCount:N0} downloads.",
+                TechnicalExplanation = "An exact Modrinth hash confirms identity with the uploaded Modrinth file, not community safety or server rule compliance.",
+                AlternativeLegitimateExplanations = "Brand-new mod release, personal fork, or private SMP mod.",
+                WhatIsProven = "File matches a published Modrinth version with under 2,000 downloads.",
+                WhatIsNotProven = "Does not prove the upload is a cheat.",
+                RecommendedReview = "Inspect the Modrinth project page directly if unverified."
+            });
+        }
+
+        if ((meta.ManifestAttributes.ContainsKey("Premain-Class") || meta.ManifestAttributes.ContainsKey("Agent-Class")) &&
+            !modItem.Verified)
+        {
+            meta.ManifestAttributes.TryGetValue("Premain-Class", out var premain);
+            meta.ManifestAttributes.TryGetValue("Agent-Class", out var agentCls);
+            string clsVal = premain ?? agentCls ?? string.Empty;
+            bool isKnownLib = clsVal.Contains("kotlinx", StringComparison.OrdinalIgnoreCase) ||
+                              clsVal.Contains("bytebuddy", StringComparison.OrdinalIgnoreCase) ||
+                              clsVal.Contains("spongepowered", StringComparison.OrdinalIgnoreCase);
+            if (!isKnownLib)
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "MOD-MANIFEST-AGENT",
+                    DetectionName = $"Mod Declares JVM Agent Entrypoint ({clsVal}): {modItem.Name}",
+                    FindingTitle = $"Mod Declares JVM Agent Entrypoint: {modItem.Name}",
+                    Category = FindingCategory.JvmEnvironment,
+                    EvidenceCategory = EvidenceCategory.ModIntegrity,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
+                    EvidenceSource = "SafeArchiveInspector:MANIFEST",
+                    MinecraftInstanceId = instanceId,
+                    MinecraftInstanceName = instanceName,
+                    FilePath = jarPath,
+                    FileSha256 = hashResult.Sha256,
+                    Interpretation = $"MANIFEST.MF declares Premain-Class/Agent-Class '{clsVal}', allowing the archive to act as a -javaagent bytecode transformer.",
+                    AlternativeLegitimateExplanations = "Bundled runtime instrumentation library or diagnostic helper.",
+                    WhatIsProven = "MANIFEST.MF contains Java agent attributes.",
+                    WhatIsNotProven = "Does not establish -javaagent execution or cheating without JVM process/arg correlation.",
+                    RecommendedReview = "Verify whether -javaagent points to this archive."
+                });
+            }
+        }
+    }
+
+    private static void ScanInstanceLibrariesAndLogs(
+        List<DiscoveredInstallation> installations,
+        StandaloneReport report,
+        CancellationToken ct)
+    {
+        int libBudget = 250;
+        foreach (var inst in installations)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            // Check latest.log read-only / hidden attribute tampering
+            if (!string.IsNullOrEmpty(inst.LogsPath))
+            {
+                string latestLog = Path.Combine(inst.LogsPath, "latest.log");
+                try
+                {
+                    if (File.Exists(latestLog))
+                    {
+                        var attrs = File.GetAttributes(latestLog);
+                        if ((attrs & FileAttributes.ReadOnly) != 0 || (attrs & FileAttributes.Hidden) != 0)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "ANTIFORENSIC-LOG-TAMPERING",
+                                DetectionName = $"Minecraft latest.log Marked ReadOnly/Hidden ({inst.Name})",
+                                FindingTitle = $"Minecraft latest.log Marked ReadOnly/Hidden",
+                                Category = FindingCategory.ModIntegrity,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = FindingClassification.Suspicious,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                EvidenceSource = "FileSystem:MinecraftLogs",
+                                MinecraftInstanceId = inst.InstanceId,
+                                MinecraftInstanceName = inst.Name,
+                                FilePath = latestLog,
+                                Interpretation = $"Log file '{latestLog}' has attributes '{attrs}', blocking normal Minecraft log writes.",
+                                AlternativeLegitimateExplanations = "Manual permissions edit or sync lock.",
+                                WhatIsProven = $"latest.log carries filesystem attributes {attrs}.",
+                                WhatIsNotProven = "Does not establish cheat execution.",
+                                RecommendedReview = "Check permissions and recent timestamps in logs folder."
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (libBudget <= 0 || string.IsNullOrEmpty(inst.GameDirectory)) continue;
+            string libDir = Path.Combine(inst.GameDirectory, "libraries");
+            if (!Directory.Exists(libDir)) continue;
+
+            try
+            {
+                foreach (var jarPath in Directory.EnumerateFiles(libDir, "*.jar", SearchOption.AllDirectories))
+                {
+                    if (libBudget-- <= 0 || ct.IsCancellationRequested) break;
+
+                    string rel = Path.GetRelativePath(libDir, jarPath);
+                    if (rel.StartsWith(@"net\fabricmc\", StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(@"org\quiltmc\", StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(@"net\minecraftforge\", StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(@"net\neoforged\", StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(@"org\spongepowered\", StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(@"io\github\llamalad7\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        using var fs = new FileStream(jarPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Read);
+                        bool hasModManifest = false;
+                        string? cheatClass = null;
+
+                        foreach (var entry in zip.Entries)
+                        {
+                            if (entry.FullName.Equals("fabric.mod.json", StringComparison.OrdinalIgnoreCase) ||
+                                entry.FullName.Equals("quilt.mod.json", StringComparison.OrdinalIgnoreCase) ||
+                                entry.FullName.Equals("META-INF/mods.toml", StringComparison.OrdinalIgnoreCase) ||
+                                entry.FullName.Equals("META-INF/neoforge.mods.toml", StringComparison.OrdinalIgnoreCase))
+                            {
+                                hasModManifest = true;
+                            }
+                            else if (entry.FullName.EndsWith(".class", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var sig = CheatDetectionDatabase.MatchClassOrPackage(entry.FullName);
+                                if (sig != null)
+                                {
+                                    cheatClass = $"{sig.Name} ({entry.FullName})";
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (cheatClass != null || hasModManifest)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "MOD-LIBRARY-TAMPER",
+                                DetectionName = cheatClass != null
+                                    ? $"Cheat Class Inside Vanilla/Runtime Library JAR: {Path.GetFileName(jarPath)}"
+                                    : $"Unexpected Mod Manifest Inside Library JAR: {Path.GetFileName(jarPath)}",
+                                FindingTitle = cheatClass != null
+                                    ? $"Cheat Class Inside Library JAR: {Path.GetFileName(jarPath)}"
+                                    : $"Unexpected Mod Manifest Inside Library JAR: {Path.GetFileName(jarPath)}",
+                                Category = FindingCategory.ModIntegrity,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = cheatClass != null ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.Suspicious,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                SoftwareState = cheatClass != null ? SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities : SoftwareEvidenceState.SoftwareInstalled,
+                                EvidenceSource = "LibrariesIntegrityCheck",
+                                MinecraftInstanceId = inst.InstanceId,
+                                MinecraftInstanceName = inst.Name,
+                                FilePath = jarPath,
+                                Interpretation = cheatClass != null
+                                    ? $"Library JAR under libraries/ contains cheat bytecode class match: {cheatClass}."
+                                    : $"Library JAR '{rel}' under libraries/ embeds an unexpected mod loader manifest (fabric.mod.json / mods.toml).",
+                                AlternativeLegitimateExplanations = "Custom manually bundled dependency library.",
+                                WhatIsProven = "Tampered/mod manifest entry observed inside instance libraries/ directory.",
+                                WhatIsNotProven = "Does not establish whether this specific library JAR was loaded during the inspected match.",
+                                RecommendedReview = "Compare JAR SHA-256 against official Mojang library manifest."
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void ScanJvmCrashLogs(List<DiscoveredInstallation> installations, StandaloneReport report)
+    {
+        var searchDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var inst in installations)
+            if (!string.IsNullOrEmpty(inst.GameDirectory) && Directory.Exists(inst.GameDirectory))
+                searchDirs.Add(inst.GameDirectory);
+
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+        if (!string.IsNullOrEmpty(desktop) && Directory.Exists(desktop)) searchDirs.Add(desktop);
+
+        var crashLogs = new List<FileInfo>();
+        foreach (var dir in searchDirs)
+        {
+            try
+            {
+                foreach (var p in Directory.GetFiles(dir, "hs_err_pid*.log", SearchOption.TopDirectoryOnly))
+                {
+                    var fi = new FileInfo(p);
+                    if (fi.Length <= 2 * 1024 * 1024) crashLogs.Add(fi);
+                }
+            }
+            catch { }
+        }
+
+        foreach (var fi in crashLogs.OrderByDescending(f => f.LastWriteTimeUtc).Take(5))
+        {
+            try
+            {
+                using var fs = new FileStream(fi.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var sr = new StreamReader(fs);
+                string content = sr.ReadToEnd();
+                bool hasAgent = content.Contains("Agent_OnLoad", StringComparison.OrdinalIgnoreCase) ||
+                                content.Contains("Agent_OnAttach", StringComparison.OrdinalIgnoreCase) ||
+                                content.Contains("-javaagent:", StringComparison.OrdinalIgnoreCase);
+                bool hasCheatToken = CheatDetectionDatabase.HighSpecificityMemoryIndicators.Any(ind =>
+                    content.Contains(ind, StringComparison.OrdinalIgnoreCase));
+
+                if (hasAgent || hasCheatToken)
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "PROC-JVM-CRASHLOG-AGENT",
+                        DetectionName = $"JVM Crash Dump References Agent or Flagged Token: {fi.Name}",
+                        FindingTitle = $"JVM Crash Dump References Agent or Flagged Token: {fi.Name}",
+                        Category = FindingCategory.JvmEnvironment,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.NeedsReview,
+                        Severity = hasCheatToken ? Severity.High : Severity.Low,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "FileSystem:JVM_CrashLog",
+                        FilePath = fi.FullName,
+                        ObservedTimestamp = fi.LastWriteTimeUtc,
+                        Interpretation = $"HotSpot JVM error log '{fi.Name}' contains {(hasCheatToken ? "flagged client indicators" : "native/Java agent telemetry (Agent_OnLoad/OnAttach/-javaagent)")}.",
+                        AlternativeLegitimateExplanations = "Crash during legitimate debugging or profiler instrumentation.",
+                        WhatIsProven = $"JVM crash log on disk records listed agent/symbol at {fi.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                        WhatIsNotProven = "Crash logs are historical snapshots and do not apply to a clean running session.",
+                        RecommendedReview = "Inspect VM Arguments section inside the hs_err_pid log."
+                    });
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static bool HasZipMagicHeader(string filePath)
+    {
+        try
+        {
+            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (fs.Length < 22) return false;
+            Span<byte> magic = stackalloc byte[4];
+            if (fs.Read(magic) < 4) return false;
+            return magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

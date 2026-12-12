@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using MinecraftSsForensics.Scanner.Models;
 
@@ -10,7 +12,7 @@ namespace MinecraftSsForensics.Scanner.Cheats;
 public class CheatSignature
 {
     public string Name { get; set; } = string.Empty;
-    public string Category { get; set; } = "GhostClient"; // GhostClient, Injection, HackedClient, Autoclicker, MacroTool
+    public string Category { get; set; } = "GhostClient"; // GhostClient, Injection, HackedClient, Autoclicker, MacroTool, CombatAdvantageMod
     public List<string> Aliases { get; set; } = new();
     public List<string> KnownFileNames { get; set; } = new();
     public List<string> KnownClassNames { get; set; } = new();
@@ -22,12 +24,26 @@ public class CheatSignature
     public FindingClassification DefaultClassification { get; set; } = FindingClassification.ConfirmedCheatArtifact;
 }
 
-/// <summary>
-/// Structured repository of known Minecraft cheat signatures, ghost client indicators,
-/// injection patterns, and macro software artifacts derived from forensic anti-cheat telemetry.
-/// </summary>
 public static class CheatDetectionDatabase
 {
+    private static readonly Dictionary<char, char> ConfusableMap = BuildConfusableMap();
+
+    private static Dictionary<char, char> BuildConfusableMap()
+    {
+        var map = new Dictionary<char, char>();
+        const string pairs =
+            "0430a 0435e 043Eo 0440p 0441c 0445x 0443y 0456i 0458j 0455s 0501d 051Bq 051Dw 04BBh 04CFl 0261g 0131i " +
+            "0410A 0412B 0415E 041AK 041CM 041DH 041EO 0420P 0421C 0422T 0425X 0406I 0408J 0405S 0423Y " +
+            "0391A 0392B 0395E 0396Z 0397H 0399I 039AK 039CM 039DN 039FO 03A1P 03A4T 03A5Y 03A7X 03BFo 03BDv 03B9i 03B1a 03C1p 03C5u";
+
+        foreach (string p in pairs.Split(' '))
+        {
+            if (p.Length != 5) continue;
+            map[(char)Convert.ToInt32(p.Substring(0, 4), 16)] = p[4];
+        }
+        return map;
+    }
+
     public static readonly List<CheatSignature> Signatures = new()
     {
         new CheatSignature
@@ -37,7 +53,7 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Doomsday", "DoomsdayClient" },
             KnownFileNames = new() { "doomsday.jar", "doomsdayclient.jar", "doomsday.exe" },
             KnownClassNames = new() { "DoomsdayClient", "Doomsday", "bot.Doomsday" },
-            MemoryStrings = new() { "DoomsdayClient", "DoomsdayClient:::bot", "DoomsdayClient:::u;<r,7NVce;Ga25" },
+            MemoryStrings = new() { "DoomsdayClient", "DoomsdayClient:::bot", "doomsdayclient.com" },
             KnownDomains = new() { "doomsdayclient.com", "doomsday.gg" },
             Description = "Known competitive ghost client featuring automated crystal and combat macros."
         },
@@ -47,9 +63,10 @@ public static class CheatDetectionDatabase
             Category = "GhostClient",
             Aliases = new() { "Prestige", "PsaClient" },
             KnownFileNames = new() { "prestige.jar", "psaclient.jar", "prestige_4.properties" },
-            KnownClassNames = new() { "prestige.client", "vip.prestigeclient" },
-            MemoryStrings = new() { "prestigeclient.vip", "prestigeclient.vip0", "assets/minecraft/optifine/cit/profile/prestige/", ".psaclient" },
-            KnownDomains = new() { "prestigeclient.vip" },
+            KnownClassNames = new() { "prestige.client", "vip.prestigeclient", "dev.zprestige" },
+            KnownPackagePrefixes = new() { "dev.zprestige", "vip.prestigeclient" },
+            MemoryStrings = new() { "prestigeclient.vip", "api.prestigeclient.vip", "prestigeclient.vip0", "dev/zprestige", "prestige-refmap.json", "prestige.mixins.json", "assets/minecraft/optifine/cit/profile/prestige/", ".psaclient" },
+            KnownDomains = new() { "prestigeclient.vip", "api.prestigeclient.vip" },
             Description = "Obfuscated ghost client utilizing disguised resource pack and config signatures."
         },
         new CheatSignature
@@ -58,8 +75,8 @@ public static class CheatDetectionDatabase
             Category = "Injection",
             Aliases = new() { "Vape V4", "Vape Lite", "Kangaroo" },
             KnownFileNames = new() { "vape.exe", "vape-loader.exe", "kangaroo.exe", "vape_v4.exe" },
-            MemoryStrings = new() { "vape.gg", "Vape v4", "Vape Lite", "vape_injection" },
-            KnownDomains = new() { "vape.gg", "forums.vape.gg" },
+            MemoryStrings = new() { "vape.gg", "d1.vape.gg", "online.vape.gg", "Vape v4", "Vape Lite", "vape_injection", "vapeclient.v4" },
+            KnownDomains = new() { "vape.gg", "forums.vape.gg", "d1.vape.gg", "online.vape.gg" },
             Description = "Commercial injection client injecting dynamic hooks directly into javaw.exe memory."
         },
         new CheatSignature
@@ -70,7 +87,7 @@ public static class CheatDetectionDatabase
             KnownFileNames = new() { "drip.exe", "driplite.exe" },
             MemoryStrings = new() { "drip.gg", "DripLite" },
             KnownDomains = new() { "drip.gg" },
-            Description = "High-tier screenshare-evasive external injection cheat."
+            Description = "Screenshare-evasive external injection cheat."
         },
         new CheatSignature
         {
@@ -79,6 +96,7 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Meteor" },
             KnownFileNames = new() { "meteor-client.jar" },
             KnownPackagePrefixes = new() { "minegame159.meteorclient", "meteordevelopment.meteorclient" },
+            MemoryStrings = new() { "meteordevelopment.meteorclient", "minegame159.meteorclient" },
             KnownDomains = new() { "meteorclient.com" },
             Description = "Open-source fabric utility client containing automated crystal PvP, aura, and flight."
         },
@@ -89,18 +107,20 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Wurst" },
             KnownFileNames = new() { "wurst.jar", "wurstclient.jar" },
             KnownPackagePrefixes = new() { "net.wurstclient" },
+            MemoryStrings = new() { "net.wurstclient" },
             KnownDomains = new() { "wurstclient.net" },
-            Description = "Well-known open-source hacked client package."
+            Description = "Open-source hacked client package."
         },
         new CheatSignature
         {
             Name = "LiquidBounce",
             Category = "HackedClient",
-            Aliases = new() { "LiquidBounce" },
-            KnownFileNames = new() { "liquidbounce.jar" },
-            KnownPackagePrefixes = new() { "net.ccbluex.liquidbounce" },
+            Aliases = new() { "LiquidBounce", "FDP Client" },
+            KnownFileNames = new() { "liquidbounce.jar", "fdp-client.jar" },
+            KnownPackagePrefixes = new() { "net.ccbluex.liquidbounce", "net.ccbluex.fdp" },
+            MemoryStrings = new() { "net.ccbluex.liquidbounce", "liquidbounce.net" },
             KnownDomains = new() { "liquidbounce.net" },
-            Description = "Custom injection / Forge utility client."
+            Description = "Custom injection / Forge / Fabric utility client."
         },
         new CheatSignature
         {
@@ -109,6 +129,7 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Aristois" },
             KnownFileNames = new() { "aristois.jar" },
             KnownPackagePrefixes = new() { "me.deftware" },
+            MemoryStrings = new() { "me.deftware", "aristois.net" },
             KnownDomains = new() { "aristois.net" },
             Description = "Multi-version utility client using custom Deftware framework."
         },
@@ -119,6 +140,7 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Future" },
             KnownFileNames = new() { "future.jar", "futureclient.jar" },
             KnownPackagePrefixes = new() { "net.futureclient" },
+            MemoryStrings = new() { "net.futureclient", "futureclient.net" },
             KnownDomains = new() { "futureclient.net" },
             Description = "Proprietary anarchy and PvP hacked client."
         },
@@ -129,18 +151,52 @@ public static class CheatDetectionDatabase
             Aliases = new() { "Rusherhack" },
             KnownFileNames = new() { "rusherhack.jar" },
             KnownPackagePrefixes = new() { "org.rusherhack" },
+            MemoryStrings = new() { "org.rusherhack", "rusherhack.org" },
             KnownDomains = new() { "rusherhack.org" },
-            Description = "Popular 1.12.2 and modern utility mod."
+            Description = "Utility mod with combat and automation features."
         },
         new CheatSignature
         {
             Name = "Slinky",
             Category = "Injection",
             Aliases = new() { "Slinky" },
-            KnownFileNames = new() { "slinky.exe" },
-            MemoryStrings = new() { "slinky.gg" },
+            KnownFileNames = new() { "slinky.exe", "slinky_library.dll", "slinkyhook.dll" },
+            MemoryStrings = new() { "slinky.gg", "slinkyhook", "slinky_library" },
             KnownDomains = new() { "slinky.gg" },
-            Description = "Modern screenshare-bypass injection tool."
+            Description = "Commercial screenshare-bypass DLL injection tool."
+        },
+        new CheatSignature
+        {
+            Name = "Argon / Krypton / Asteria Client",
+            Category = "GhostClient",
+            Aliases = new() { "ArgonClient", "AsteriaClient", "SkidKrypton" },
+            KnownFileNames = new() { "argon.jar", "argonclient.jar", "asteria.jar", "krypton.jar" },
+            KnownClassNames = new() { "dev.krypton", "skid.krypton", "dev.virel", "dev.gambleclient", "org.chainlibs.module.impl.modules" },
+            KnownPackagePrefixes = new() { "dev.krypton", "skid.krypton", "dev.virel", "dev.gambleclient", "org.chainlibs.module.impl.modules", "xyz.greaj" },
+            MemoryStrings = new() { "org.chainlibs.module.impl.modules", "dev.krypton", "skid.krypton", "ArgonClient", "AsteriaClient", "phantom-refmap.json" },
+            Description = "Known Fabric/ghost PvP client package and module signatures."
+        },
+        new CheatSignature
+        {
+            Name = "Novoware / Novoline / Nova Client",
+            Category = "HackedClient",
+            Aliases = new() { "Novoware", "Novoline", "NovaClient" },
+            KnownFileNames = new() { "novoware.jar", "novoware.exe", "novoline.jar", "novaclient.jar" },
+            KnownPackagePrefixes = new() { "cc.novoline" },
+            MemoryStrings = new() { "novoware", "api.novaclient.lol", "cc.novoline" },
+            KnownDomains = new() { "novaclient.lol" },
+            Description = "Commercial cheat client and injection loader."
+        },
+        new CheatSignature
+        {
+            Name = "Dqrkis / Rise / Moonlight / Opai Client",
+            Category = "HackedClient",
+            Aliases = new() { "DqrkisClient", "RiseClient", "Moonlight", "Opai" },
+            KnownFileNames = new() { "dqrkis.jar", "riseclient.jar", "moonlight.jar" },
+            KnownPackagePrefixes = new() { "com.alan.clients", "wtf.moonlight", "today.opai" },
+            MemoryStrings = new() { "Dqrkis Client", "dqrkis.xyz", "com.alan.clients", "wtf.moonlight", "today.opai", "riseclient.com" },
+            KnownDomains = new() { "dqrkis.xyz", "riseclient.com", "rise.today" },
+            Description = "Known hacked/cheat client family and distribution domains."
         },
         new CheatSignature
         {
@@ -148,7 +204,37 @@ public static class CheatDetectionDatabase
             Category = "Autoclicker",
             Aliases = new() { "Itami" },
             KnownFileNames = new() { "itami.exe" },
+            MemoryStrings = new() { "Itami Autoclicker" },
             Description = "Open-source C++ external autoclicker."
+        },
+        new CheatSignature
+        {
+            Name = "External Autoclicker / Macro Suite",
+            Category = "Autoclicker",
+            Aliases = new() { "OPAutoClicker", "GSAutoClicker", "ShadowClicker", "VroomClicker", "MangoClicker", "Koid", "DopeClicker", "198Macros", "FoxClicker", "CocaineClicker", "Axenta", "VegaClicker", "WokClicker" },
+            KnownFileNames = new() { "opautoclicker*.exe", "gsautoclicker*.exe", "shadowclicker*", "vroomclicker*.exe", "mangoclicker*.exe", "koid*.exe", "dope*.exe", "198macros*", "foxclicker*.exe", "cocaineclicker*.exe", "axenta*.exe", "vegaclicker*.exe", "wokclicker*.exe" },
+            MemoryStrings = new() { "ShadowClicker", "Shadow Clicker", "CpsMinValue", "CpsMaxValue", "198Macros", "dopeclicker", "cocaineclicker", "api.198macros.com" },
+            KnownDomains = new() { "198macros.com", "api.198macros.com", "pikainjection.xyz" },
+            Description = "External autoclicker or automated macro tool."
+        },
+        new CheatSignature
+        {
+            Name = "Community Hacked Client Packages (Marlow/Onyx/Nami/Kura/NightX/Moloch)",
+            Category = "HackedClient",
+            Aliases = new() { "MarlowClient", "OnyxClient", "MedusaWare", "NightX", "Moloch", "Konas", "KuraClient", "LeuxBackdoor", "MiraiClient" },
+            KnownFileNames = new() { "marlowclient*.jar", "onyx*.jar", "medusaware*.jar", "nightx*.jar", "konas*.jar", "kura*.jar", "mirai*.jar" },
+            KnownPackagePrefixes = new()
+            {
+                "net.mommymarlow.marlowclient", "net.onyx", "medusa.ware", "net.aspw.client",
+                "me.afterdarkness.moloch", "me.darki.konas", "me.windyteam.kura", "dev.dyzjct.kura",
+                "me.accessmodifier364.leuxbackdoor", "com.mirai.impl", "halq.misericordia",
+                "com.lambda.mixin", "dev.zenhao.melon", "myau.mixin", "dev.supermic.nanosense",
+                "me.ninethousand.ninehack", "me.listed.listedhack", "com.ngames.nclient",
+                "com.based.lynx", "com.tangykiwi.kiwiclient"
+            },
+            MemoryStrings = new() { "net/mommymarlow/marlowclient", "net/onyx/", "medusa/ware/module", "net/aspw/client", "pikainjection.xyz" },
+            KnownDomains = new() { "pikainjection.xyz" },
+            Description = "Known community hacked/ghost client internal Java packages."
         },
         new CheatSignature
         {
@@ -156,16 +242,17 @@ public static class CheatDetectionDatabase
             Category = "Autoclicker",
             Aliases = new() { "JNativeHook" },
             KnownFileNames = new() { "jnativehook*.dll" },
-            Description = "Global low-level Windows keyboard/mouse hook library frequently unpacked to %TEMP% by autoclickers."
+            KnownPackagePrefixes = new() { "com.github.kwhat.jnativehook" },
+            Description = "Global low-level Windows keyboard/mouse hook library frequently unpacked to %TEMP% or embedded in mods/clickers."
         },
         new CheatSignature
         {
             Name = "Walksy Crystal Optimizer",
             Category = "CombatAdvantageMod",
-            Aliases = new() { "Walksy", "CrystalOptimizer", "MarlowCrystal", "KindsCrystal" },
+            Aliases = new() { "WalksyCrystalOptimizer", "CrystalOptimizer", "MarlowCrystal", "KindsCrystal" },
             KnownFileNames = new() { "crystal-optimizer*.jar", "walksy-crystal-optimizer*.jar", "walksycrystaloptimizer*.jar", "crystaloptimizer*.jar" },
-            KnownClassNames = new() { "walksy.optimizer", "me.walksy.crystaloptimizer", "walksycrystaloptimizer" },
-            KnownPackagePrefixes = new() { "me.walksy", "walksy.optimizer" },
+            KnownClassNames = new() { "walksy.optimizer", "me.walksy.crystaloptimizer", "walksycrystaloptimizer", "WalksyCrystalOptimizerMod" },
+            KnownPackagePrefixes = new() { "me.walksy.crystaloptimizer", "walksy.optimizer" },
             KnownDomains = new() { "github.com/walksy" },
             Description = "Open-source combat optimization modification that removes client-side crystal placement tick delays. Prohibited in competitive Crystal PvP under strict gameplay policy.",
             DefaultClassification = FindingClassification.NeedsReview
@@ -173,37 +260,112 @@ public static class CheatDetectionDatabase
     };
 
     /// <summary>
-    /// Suspicious module names and combat capabilities inside mod bytecode.
+    /// High-specificity combat automation, self-destruct, and bypass identifiers searched in decoded constant pools and classes.
+    /// Avoids single common English words to keep false positives near zero.
     /// </summary>
     public static readonly List<string> CombatCheatBytecodeKeywords = new()
     {
-        "autoclicker", "aimassist", "killaura", "crystalaur", "anchoraura",
-        "autocrystal", "anchormacro", "fastplace", "legittotem", "legitretotem",
-        "autodtap", "autohitcrystal", "selfdestruct", "autoinventorytotem",
-        "autoshielddisabler", "automace"
+        "autoclicker", "aimassist", "killaura", "crystalaura", "anchoraura", "bedaura",
+        "autocrystal", "anchormacro", "doubleanchor", "safeanchor", "airanchor", "anchortweaks",
+        "legittotem", "legitretotem", "autodoublehand", "autohitcrystal", "autodtap",
+        "selfdestruct", "autoinventorytotem", "inventorytotemlegit", "hovertotem",
+        "autoshielddisabler", "shielddisabler", "shieldbreaker", "automace", "stunslam", "maceswap",
+        "fakelag", "pingspoof", "packspoof", "silentrotations", "grimbypass", "vulcanbypass",
+        "autocrystalplaceclock", "dontplacecrystal", "dontbreakcrystal", "canplacecrystalserver",
+        "attackregisteredthisclick", "preventswordblockbreaking", "jdwp.virtualmachine.allmodules",
+        "walksyoptimizer", "walksycrystaloptimizermod", "lwfh crystal",
+        "reoffhand_totem", "legittridentfly", "antitrap", "rtpbasefinder", "tunnelbasefinder",
+        "fakescoreboard", "autoboneorder", "silenthomesetter", "auctionsniper", "elytraswap",
+        "keypearl", "nobounce", "fakepunch", "spearswap", "autototem", "autopot", "autoarmor",
+        "phantom-refmap.json", "prestige-refmap.json", "prestige.mixins.json",
+        "client-refmap.json", "cheat-refmap.json", "licensecheckmixin"
     };
 
     /// <summary>
-    /// Known cheat domains to cross-reference during browser activity auditing.
+    /// Known obfuscator markers in Java bytecode constant pools. Flagged strictly as NeedsReview (never auto-cheat).
+    /// </summary>
+    public static readonly (string Name, string[] Needles)[] KnownJavaObfuscators =
+    {
+        ("Skidfuscator", new[] { "dev/skidfuscator", "Skidfuscator", "skidfuscator.dev" }),
+        ("Paramorphism", new[] { "dev/paramorphism", "paramorphism-" }),
+        ("Radon", new[] { "ItzSomebody/Radon", "me/itzsomebody/radon", "Radon Obfuscator" }),
+        ("Caesium", new[] { "sim0n/Caesium", "dev/sim0n/caesium" }),
+        ("Bozar", new[] { "vimasig/Bozar", "com/bozar" }),
+        ("Branchlock", new[] { "Branchlock", "branchlock.dev" }),
+        ("Binscure", new[] { "com/binscure", "Binscure" }),
+        ("SuperBlaubeere27", new[] { "superblaubeere27" }),
+        ("QProtect", new[] { "mdma.dev/qprotect", "QProtect" }),
+        ("ZelixKlassMaster", new[] { "ZKMFLOW", "ZelixKlassMaster", "com/zelix" }),
+        ("Stringer", new[] { "StringerJavaObfuscator", "com/licel/stringer" }),
+        ("JNIC", new[] { "jnic.obf", "jnic-obfuscator" }),
+        ("Scuti", new[] { "ScutiObf", "scuti.obf" })
+    };
+
+    /// <summary>
+    /// Known cheat and unverified stager domains to cross-reference during consented browser activity, ADS provenance, and local DNS cache auditing.
     /// </summary>
     public static readonly HashSet<string> KnownCheatDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "vape.gg", "forums.vape.gg", "doomsdayclient.com", "prestigeclient.vip",
+        "vape.gg", "forums.vape.gg", "d1.vape.gg", "online.vape.gg", "doomsdayclient.com",
+        "prestigeclient.vip", "api.prestigeclient.vip", "pikainjection.xyz",
         "drip.gg", "slinky.gg", "meteorclient.com", "wurstclient.net",
         "liquidbounce.net", "rusherhack.org", "futureclient.net", "aristois.net",
-        "skilledclient.com", "cryptclient.com", "spezz.exchange", "intent.store"
+        "skilledclient.com", "cryptclient.com", "spezz.exchange", "intent.store",
+        "198macros.com", "api.198macros.com", "dqrkis.xyz", "novaclient.lol", "riseclient.com", "rise.today"
     };
 
     /// <summary>
-    /// Normalizes full-width Unicode characters (0xFF01..0xFF5E) to ASCII (0x21..0x7E)
-    /// to defeat visual homoglyph and Unicode evasion techniques used by cheat loaders.
+    /// Normalizes full-width, math/circled Unicode characters (via FormKD), strips invisible/zero-width/bidi characters
+    /// and combining accents, and folds common Cyrillic/Greek homoglyphs into plain ASCII.
     /// </summary>
     public static string NormalizeUnicodeEvasion(string input)
     {
         if (string.IsNullOrEmpty(input)) return input;
-        var sb = new System.Text.StringBuilder(input.Length);
-        foreach (char c in input)
+
+        bool isPlainAscii = true;
+        for (int i = 0; i < input.Length; i++)
         {
+            char c = input[i];
+            if (c > 0x7E || (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7F)
+            {
+                isPlainAscii = false;
+                break;
+            }
+        }
+        if (isPlainAscii) return input;
+
+        string safeInput = SanitizeSurrogates(input);
+        string decomposed;
+        try { decomposed = safeInput.Normalize(NormalizationForm.FormKD); }
+        catch (ArgumentException) { decomposed = safeInput; }
+
+        var sb = new StringBuilder(decomposed.Length);
+        for (int i = 0; i < decomposed.Length; i++)
+        {
+            char c = decomposed[i];
+
+            if (c < 0x80)
+            {
+                if ((c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7F)
+                    continue;
+                sb.Append(c);
+                continue;
+            }
+
+            if (IsInvisibleOrFormatChar(c))
+                continue;
+
+            // Skip tag block characters (U+E00xx high surrogate 0xDB40 + low surrogate)
+            if (c == '\uDB40' && i + 1 < decomposed.Length)
+            {
+                i++;
+                continue;
+            }
+
+            UnicodeCategory cat = char.GetUnicodeCategory(c);
+            if (cat == UnicodeCategory.NonSpacingMark || cat == UnicodeCategory.EnclosingMark)
+                continue;
+
             if (c >= 0xFF01 && c <= 0xFF5E)
             {
                 sb.Append((char)(c - 0xFEE0));
@@ -212,12 +374,64 @@ public static class CheatDetectionDatabase
             {
                 sb.Append(' ');
             }
+            else if (ConfusableMap.TryGetValue(c, out char folded))
+            {
+                sb.Append(folded);
+            }
             else
             {
                 sb.Append(c);
             }
         }
         return sb.ToString();
+    }
+
+    private static string SanitizeSurrogates(string s)
+    {
+        bool bad = false;
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (char.IsHighSurrogate(c))
+            {
+                if (i + 1 < s.Length && char.IsLowSurrogate(s[i + 1])) i++;
+                else { bad = true; break; }
+            }
+            else if (char.IsLowSurrogate(c))
+            {
+                bad = true; break;
+            }
+        }
+        if (!bad) return s;
+
+        var sb = new StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                sb.Append(c);
+                sb.Append(s[i + 1]);
+                i++;
+            }
+            else if (char.IsSurrogate(c))
+            {
+                sb.Append('\uFFFD');
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static bool IsInvisibleOrFormatChar(char c)
+    {
+        return c == 0x00AD || c == 0x034F || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 ||
+               (c >= 0x180B && c <= 0x180E) || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) ||
+               (c >= 0x2060 && c <= 0x206F) || c == 0x3164 || (c >= 0xFE00 && c <= 0xFE0F) || c == 0xFEFF ||
+               c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB);
     }
 
     /// <summary>
@@ -239,13 +453,14 @@ public static class CheatDetectionDatabase
 
                 if (k.Contains('*'))
                 {
-                    // Pattern matching like jnativehook*.dll
                     string pattern = "^" + Regex.Escape(k).Replace("\\*", ".*") + "$";
                     if (Regex.IsMatch(clean, pattern, RegexOptions.IgnoreCase))
                         return sig;
                 }
 
-                string kStem = Path.GetFileNameWithoutExtension(k).ToLowerInvariant();
+                string kStem = Path.GetFileNameWithoutExtension(k.Replace("*", "")).ToLowerInvariant();
+                if (string.IsNullOrEmpty(kStem)) continue;
+
                 if (nameWithoutExt.Equals(kStem, StringComparison.OrdinalIgnoreCase))
                     return sig;
 
@@ -262,8 +477,8 @@ public static class CheatDetectionDatabase
     }
 
     /// <summary>
-    /// Match a package name or class name against known cheat signatures.
-    /// Supports both dot-separated (Java package) and slash-separated (ZIP archive path) inputs.
+    /// Match a package name, class name, or constant-pool string against known cheat client signatures.
+    /// Supports dot-separated, slash-separated, and Unicode-evasive forms.
     /// </summary>
     public static CheatSignature? MatchClassOrPackage(string classOrPackage)
     {
@@ -278,21 +493,25 @@ public static class CheatDetectionDatabase
 
             if (sig.KnownClassNames.Any(c => dotted.Contains(c, StringComparison.OrdinalIgnoreCase) || normalized.Contains(c, StringComparison.OrdinalIgnoreCase)))
                 return sig;
+
+            if (sig.MemoryStrings.Any(m => m.Length >= 7 && (dotted.Contains(m, StringComparison.OrdinalIgnoreCase) || normalized.Contains(m, StringComparison.OrdinalIgnoreCase))))
+                return sig;
         }
         return null;
     }
 
     /// <summary>
-    /// Check whether a class name contains common combat cheat keywords.
+    /// Check whether a class name or constant-pool string contains high-specificity combat cheat keywords.
     /// </summary>
-    public static string? MatchCombatBytecodeKeyword(string className)
+    public static string? MatchCombatBytecodeKeyword(string classOrString)
     {
-        if (string.IsNullOrWhiteSpace(className)) return null;
-        string lower = NormalizeUnicodeEvasion(className).ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(classOrString)) return null;
+        string lower = NormalizeUnicodeEvasion(classOrString).Replace(" ", "").Replace("_", "").ToLowerInvariant();
 
         foreach (var kw in CombatCheatBytecodeKeywords)
         {
-            if (lower.Contains(kw))
+            string compactKw = kw.Replace(" ", "").Replace("_", "");
+            if (lower.Contains(compactKw))
             {
                 return kw;
             }
@@ -301,24 +520,36 @@ public static class CheatDetectionDatabase
     }
 
     /// <summary>
-    /// Checks whether a domain name matches a known cheat distribution site.
+    /// Matches a domain name against known cheat distribution sites.
     /// </summary>
     public static bool IsKnownCheatDomain(string domain, out string matchedCheat)
     {
         matchedCheat = string.Empty;
         if (string.IsNullOrWhiteSpace(domain)) return false;
 
-        string cleanDomain = domain.Trim().ToLowerInvariant().Replace("www.", "").Replace("https://", "").Replace("http://", "").Split('/')[0];
+        string cleanDomain = domain.Trim().ToLowerInvariant()
+            .Replace("https://", "")
+            .Replace("http://", "")
+            .Split('/')[0]
+            .Split(':')[0];
+        if (cleanDomain.StartsWith("www.", StringComparison.Ordinal))
+            cleanDomain = cleanDomain[4..];
 
-        if (KnownCheatDomains.Contains(cleanDomain))
+        foreach (var known in KnownCheatDomains)
         {
-            matchedCheat = cleanDomain;
-            return true;
+            if (cleanDomain.Equals(known, StringComparison.OrdinalIgnoreCase) ||
+                cleanDomain.EndsWith("." + known, StringComparison.OrdinalIgnoreCase))
+            {
+                matchedCheat = known;
+                return true;
+            }
         }
 
         foreach (var sig in Signatures)
         {
-            if (sig.KnownDomains.Any(d => cleanDomain.EndsWith(d, StringComparison.OrdinalIgnoreCase)))
+            if (sig.KnownDomains.Any(d =>
+                cleanDomain.Equals(d, StringComparison.OrdinalIgnoreCase) ||
+                cleanDomain.EndsWith("." + d, StringComparison.OrdinalIgnoreCase)))
             {
                 matchedCheat = sig.Name;
                 return true;
@@ -327,4 +558,71 @@ public static class CheatDetectionDatabase
 
         return false;
     }
+
+    /// <summary>
+    /// High-specificity cheat packages, domains, and internal symbols suitable for read-only PE/memory string scans.
+    /// Excludes generic English nouns (e.g. "reach", "spark", "donut", "impact", "rise") to avoid JVM/heap false positives.
+    /// </summary>
+    public static readonly string[] HighSpecificityMemoryIndicators =
+    {
+        "com/vape/", "vape.gg", "d1.vape.gg", "online.vape.gg", "vapeclient.v4",
+        "doomsdayclient", "net/wurstclient", "meteorclient",
+        "liquidbounce", "rusherhack", "futureclient", "aristois", "prestigeclient",
+        "dev/zprestige", "prestige.mixins.json", "prestige-refmap.json", "api.prestigeclient.vip",
+        "pikainjection.xyz", "api.198macros.com", "net/onyx/", "net/mommymarlow/marlowclient",
+        "medusa/ware/module", "net/aspw/client", "me/afterdarkness/moloch", "me/darki/konas",
+        "slinky.gg", "slinky_library.dll", "slinky_init()", "slinkyhook",
+        "phantom.rip", "baritone/", "shadowclicker", "shadow clicker",
+        "cocaineclicker", "dopeclicker", "fox clicker", "vroomclicker", "mangoclicker",
+        "ozix autoclicker", "luvsy autoclicker", "rappi clicker", "vega clicker", "wok clicker",
+        "sukki clicker", "tylow c#", "pluto solutions - injector", "hasherezade process ghosting",
+        "walksycrystaloptimizermod", "autocrystalplaceclock", "reoffhand_totem", "legittridentfly",
+        "fakescoreboard", "tunnelbasefinder", "rtpbasefinder", "auctionsniper", "autoboneorder",
+        "silenthomesetter", "legittotem", "autodoublehand", "autoshielddisabler",
+        "jdwp.virtualmachine.allmodules", "killaura", "crystalaura", "anchormacro",
+        "autohitcrystal", "silentrotations", "grimbypass", "vulcanbypass",
+        "phantom-refmap.json", "cheat-refmap.json"
+    };
+
+    /// <summary>
+    /// Known cheat/injector named pipe substrings enumerated safely via \\.\pipe\.
+    /// </summary>
+    public static readonly string[] KnownCheatNamedPipeTokens =
+    {
+        "vapeclient", "slinky", "doomsday", "prestige", "novoware", "dreamclient", "whiteout"
+    };
+
+    /// <summary>
+    /// Matches high-specificity indicators against extracted ASCII/UTF-16LE process memory or PE strings.
+    /// </summary>
+    public static string? MatchHighSpecificityMemoryIndicator(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Length < 6) return null;
+        string lower = NormalizeUnicodeEvasion(text).ToLowerInvariant();
+        foreach (var indicator in HighSpecificityMemoryIndicators)
+        {
+            if (lower.Contains(indicator, StringComparison.Ordinal))
+                return indicator;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Known dual-use input filter drivers and BYOVD-vulnerable kernel drivers relevant to forensic review.
+    /// Presence alone is NOT proof of cheating or execution inside Minecraft.
+    /// </summary>
+    public static readonly (string Token, string Description, bool IsByovd)[] KnownReviewDrivers =
+    {
+        ("interception", "Interception kernel input filter driver (dual-use: accessibility/macros/autoclickers)", false),
+        ("vjoy", "vJoy virtual input device driver", false),
+        ("vigembus", "ViGEmBus virtual controller emulation driver", false),
+        ("hidhide", "HidHide controller visibility filter driver", false),
+        ("winring0", "WinRing0 low-level hardware I/O driver (dual-use monitoring/FanControl or BYOVD vector)", true),
+        ("iqvw64e", "Intel Diagnostic Driver (CVE-2015-2291 vulnerable BYOVD driver)", true),
+        ("rtcore64", "MSI Afterburner RTCore64 driver (CVE-2019-16098 dual-use or BYOVD vector)", true),
+        ("dbutil_2_3", "Dell BIOS Utility driver (CVE-2021-21551 vulnerable BYOVD driver)", true),
+        ("gdrv", "Gigabyte GDRV driver (CVE-2018-19320 vulnerable BYOVD driver)", true),
+        ("asrdrv", "ASRock hardware driver (CVE-2020-15368 vulnerable BYOVD driver)", true),
+        ("kdmapper", "KDMapper vulnerable-driver exploitation tool artifact", true)
+    };
 }

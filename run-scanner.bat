@@ -1,10 +1,10 @@
 @echo off
-title Minecraft SS Forensics - Scanner App
+title Minecraft SS Forensics - CMD Scanner
 set "DOTNET_ROOT=%USERPROFILE%\.dotnet"
 set "PATH=%USERPROFILE%\.dotnet;%PATH%"
 echo ========================================================
-echo  Launching Minecraft SS Forensics Windows Scanner GUI
+echo  Launching Minecraft SS Forensics CMD Scanner
 echo ========================================================
 cd /d "%~dp0backend\src\MinecraftSsForensics.Scanner.App"
-dotnet run
+dotnet run -c Release -- %*
 pause

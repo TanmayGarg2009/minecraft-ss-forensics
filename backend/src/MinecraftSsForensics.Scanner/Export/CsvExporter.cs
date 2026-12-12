@@ -92,6 +92,14 @@ public static class CsvExporter
     }
 
     /// <summary>
+    /// Writes findings CSV directly to disk.
+    /// </summary>
+    public static void SaveToFile(StandaloneReport report, string filePath)
+    {
+        File.WriteAllText(filePath, ExportToCsv(report), Encoding.UTF8);
+    }
+
+    /// <summary>
     /// Produces a ReportExportResult packaging the CSV string.
     /// </summary>
     public static ReportExportResult Export(StandaloneReport report)

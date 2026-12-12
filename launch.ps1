@@ -51,7 +51,7 @@ try {
         $fs.Write($buffer, 0, $read)
         $downloaded += $read
 
-        if ($sw.ElapsedMilliseconds - $lastUpdate -gt 250) {
+        if ($total -gt 0 -and ($sw.ElapsedMilliseconds - $lastUpdate -gt 250)) {
             $lastUpdate = $sw.ElapsedMilliseconds
             $pct = [math]::Round(($downloaded / $total) * 100, 1)
             $speed = if ($sw.Elapsed.TotalSeconds -gt 0) { ($downloaded / 1MB) / $sw.Elapsed.TotalSeconds } else { 0 }
@@ -81,8 +81,8 @@ try {
     }
 
     Write-Host "[4/4] Cryptographic seal verified authentic!" -ForegroundColor Green
-    Write-Host "Launching Minecraft SS Forensics..." -ForegroundColor Green
-    Start-Process -FilePath $exePath
+    Write-Host "Launching Minecraft SS Forensics (CMD)..." -ForegroundColor Green
+    & $exePath @args
 }
 catch {
     Write-Host "Launcher error: $($_.Exception.Message)" -ForegroundColor Red

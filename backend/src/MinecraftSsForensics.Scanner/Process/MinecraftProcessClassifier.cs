@@ -36,11 +36,21 @@ public static class MinecraftProcessClassifier
         if (KnownMinecraftClientNames.Contains(normalizedName))
             return true;
 
-        bool isJava = normalizedName.Equals("java", StringComparison.OrdinalIgnoreCase) ||
-                      normalizedName.Equals("javaw", StringComparison.OrdinalIgnoreCase);
-        if (!isJava || string.IsNullOrWhiteSpace(commandLine))
+        if (string.IsNullOrWhiteSpace(commandLine))
             return false;
 
-        return JavaLaunchMarkers.Any(marker => commandLine.Contains(marker, StringComparison.OrdinalIgnoreCase));
+        bool isJava = normalizedName.Equals("java", StringComparison.OrdinalIgnoreCase) ||
+                      normalizedName.Equals("javaw", StringComparison.OrdinalIgnoreCase) ||
+                      normalizedName.StartsWith("java", StringComparison.OrdinalIgnoreCase);
+
+        bool hasLaunchMarker = JavaLaunchMarkers.Any(marker => commandLine.Contains(marker, StringComparison.OrdinalIgnoreCase));
+        if (isJava)
+            return hasLaunchMarker;
+
+        // Catch renamed/custom JVM wrappers that explicitly pass Minecraft launch markers + gameDir/client properties
+        bool hasMinecraftJvmContext = commandLine.Contains("--gameDir", StringComparison.OrdinalIgnoreCase) ||
+                                      commandLine.Contains("-Dminecraft.", StringComparison.OrdinalIgnoreCase) ||
+                                      commandLine.Contains("-DFabricMcEmu", StringComparison.OrdinalIgnoreCase);
+        return hasLaunchMarker && hasMinecraftJvmContext;
     }
 }
