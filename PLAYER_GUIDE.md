@@ -7,7 +7,7 @@ Welcome to the **Minecraft SS Forensics** player guide. This document explains h
 ## 1. Prerequisites
 
 - **Operating System**: Windows 10 or Windows 11 (64-bit).
-- **Permissions**: Standard User (No administrator privileges required for basic scans; running CMD/PowerShell as Administrator enables `C:\Windows\Prefetch`, `Security` Event Log 1102/4616, and Defender exclusion visibility).
+- **Permissions**: Standard User works for most process, mod, user-registry, and staging checks; running CMD/PowerShell as Administrator adds read-only access to `C:\Windows\Prefetch`, NTFS `$UsnJrnl` deletion records, Defender `DetectionHistory`, and `Security` Event Logs `1102`/`4616`. Windows Defender does **not** need to be disabled.
 - **Network**: Internet connection is optional (`--online` Modrinth hash verification is strictly opt-in).
 
 ---
@@ -16,15 +16,16 @@ Welcome to the **Minecraft SS Forensics** player guide. This document explains h
 
 **Minecraft SS Forensics** runs purely in CMD / PowerShell with zero desktop GUI windows.
 
-### Option A: Verified PowerShell One-Line Download & Scan Command
-Open Windows PowerShell (Run as Administrator recommended for full Prefetch/Event Log visibility) and paste:
+### Option A: Verified Download & Interactive Consent
+Download the published executable and verify its published SHA-256 checksum locally before launching (or build directly from source via `.\build.ps1`):
 
 ```powershell
-& { $ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; $repo = "TanmayGarg2009/minecraft-ss-forensics"; $dir = "$env:LOCALAPPDATA\MinecraftSsForensics"; $out = "$env:USERPROFILE\Documents\SS_Reports"; New-Item -ItemType Directory -Path $dir,$out -Force | Out-Null; $exe = "$dir\MinecraftSsForensics.exe"; $sha = ([regex]'[0-9a-fA-F]{64}').Match((Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256" -UseBasicParsing).Content).Value.ToLowerInvariant(); if (-not $sha) { throw "Missing published SHA-256" }; Invoke-WebRequest "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe" -OutFile $exe -UseBasicParsing; if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() -ne $sha) { Remove-Item $exe -Force; throw "SHA-256 verification failed" }; Write-Host "SHA-256 verified ($sha). Starting CMD scan..." -ForegroundColor Green; & $exe scan --consent --output $out --mode FULL --gamemode "Crystal PvP" --format "json,txt,csv" }
+.\Install-MinecraftForensics.ps1 -SkipLaunch
+& "$env:LOCALAPPDATA\MinecraftSsForensics\MinecraftSsForensics.exe"
 ```
 
 > [!NOTE]
-> This command verifies the SHA-256 cryptographic hash of the downloaded binary before running it. It never executes unverified remote code or uses `Invoke-Expression`.
+> `Install-MinecraftForensics.ps1` requires an exact SHA-256 match against the published checksum file and aborts fail-closed if missing or mismatched. It never uses `Invoke-Expression` and never alters Windows Defender settings.
 
 ### Option B: Interactive CMD Mode
 1. Download `MinecraftSsForensics.exe` (and `MinecraftSsForensics.exe.sha256` if verifying manually).

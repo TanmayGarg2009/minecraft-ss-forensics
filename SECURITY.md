@@ -13,7 +13,7 @@
 | **Terminal / ANSI Control Injection** | Crafted filename or string injects ANSI escape sequences or bidirectional overrides into CMD output. | `ConsoleReportRenderer.SanitizeForConsole` strips control characters, ANSI CSI escapes, and Unicode bidi overrides before terminal rendering. |
 | **Path Traversal / Zip Slip** | Crafted JAR with `../` entries attempting to overwrite system files. | Strict path validation strips relative separators and rejects archive entries outside the safe extraction target. |
 | **Malicious HTML / XSS Injection** | Crafted mod metadata attempts XSS in exported HTML reports. | `StandaloneHtmlExporter` HTML-encodes dynamic fields (`WebUtility.HtmlEncode()`) and restricts URL schemes. |
-| **Insecure Launch / Code Injection** | Malicious PowerShell scripts piped via `iex`. | One-line launcher validates the SHA-256 binary hash against published release manifests before executing `MinecraftSsForensics.exe`. |
+| **Insecure Launch / Code Injection** | Malicious PowerShell scripts piped via `iex`. | Fail-closed downloader/launcher scripts (`Install-MinecraftForensics.ps1`, `launch.ps1`) require an exact published SHA-256 hash match before retaining or running `MinecraftSsForensics.exe`, never call `Invoke-Expression`, and never alter Windows Defender. |
 | **Spoofed Windows System Binaries** | Malware masquerading as `cmd.exe` or `svchost.exe`. | `AuthenticodeTrustValidator` calls native Win32 `WinVerifyTrust` with `WINTRUST_ACTION_GENERIC_VERIFY_V2`. |
 | **Locked File Exceptions** | Active game processes locking mod JARs or logs. | All file streams use `FileShare.ReadWrite | FileShare.Delete` and defensive try/catch handlers to avoid crash states. |
 

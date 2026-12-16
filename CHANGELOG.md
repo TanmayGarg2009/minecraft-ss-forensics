@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [3.0.2] - 2026-12-16
+
+### Injectable Runtime Forensics, Self-Destruct Trail Coverage & Verification Hardening
+- **Live `javaw.exe` Injection & Stealth Detection**: Added `NtQueryInformationThread` (`ThreadQuerySetWin32StartAddress`) unbacked thread detection (`PROC-UNBACKED-THREAD`), read-only `opengl32.dll!wglSwapBuffers` prologue detour checks (`PROC-OPENGL-RENDER-HOOK`, ignoring signed overlays), `GetMappedFileNameW` vs PEB cross-checking for PEB-unlinked DLLs (`PROC-PEB-UNLINKED-DLL`), native PE JNI/hook import inspection on unsigned non-runtime DLLs (`PROC-INJECTED-JNI-DLL`, `PROC-UNSIGNED-NONRUNTIME-DLL`), and external handle auditing (`PROC-EXTERNAL-PROCESS-HANDLE`).
+- **Self-Destruct & Deleted-File Artifacts**: Added read-only NTFS `$UsnJrnl` deletion burst/reset audit (`HIST-USN-DELETION-TRACE`, `ANTIFORENSIC-USN-TAMPERED`), `AppCompatCache`/`ShimCache`, `FeatureUsage\AppSwitched`, `ComDlg32\OpenSavePidlMRU`, Jump Lists (`AutomaticDestinations`), `Recent\*.lnk`, `MuiCache`/`WordWheelQuery`, `WER`/`CrashDumps`, `%TEMP%\hsperfdata_<user>`, read-only Defender `DetectionHistory`, launcher/`latest.log` non-`[CHAT]` traces & 0-byte wipes, X-Ray resource packs, orphaned config directories, and chronological `TimelineEvents` rendering.
+- **False-Positive Eliminations**: Tightened `StaticBytecodeAnalyzer`, `StandaloneScannerEngine` offline security capability gates, `FileDiscoveryScanner` installer import filtering, Simple Voice Chat extracted native recognition (`libopus4j`/`librnnoise4j`/`libspeex4j`/`liblame4j`), and `krypton-0.2.8.jar` filename matching.
+- **Distribution & Installer Safety**: Enforced fail-closed SHA-256 verification and source-first / interactive-consent Quick Start guides across `Install-MinecraftForensics.ps1`, `launch.ps1`, `README.md`, and `PLAYER_GUIDE.md`.
+
+---
+
 ## [3.0.0] - 2026-12-12
 
 ### Pure CMD-Only Unified Tool, Deep Archive/PE/JVM Forensics & Anti-Forensic Telemetry

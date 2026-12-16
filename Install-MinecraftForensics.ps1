@@ -1,24 +1,29 @@
 <#
 .SYNOPSIS
-    Installs and launches the Minecraft SS Forensics Standalone CMD Scanner.
+    Downloads, cryptographically verifies (SHA-256 fail-closed), and launches
+    the Minecraft SS Forensics Standalone CMD Scanner.
 
 .DESCRIPTION
-    Downloads the verified, self-contained single-file Windows console executable (MinecraftSsForensics.exe)
-    from GitHub Releases, verifies its cryptographic SHA-256 hash against published release checksums,
-    and runs the scanner directly in the terminal.
+    Fetches the latest release binary (MinecraftSsForensics.exe) and its published
+    SHA-256 checksum manifest from GitHub Releases, fails closed if checksum assets
+    are missing or mismatched, and runs the local console binary only after exact
+    hash verification succeeds.
+
+    Never executes remote scripts, never calls Invoke-Expression / iex, never disables
+    Windows Defender or security controls, and requires explicit user consent inside
+    the scanner before performing any local read-only collection.
 
 .PARAMETER Repository
-    The GitHub repository in 'owner/repo' format. Defaults to 'minecraft-ss-forensics/minecraft-ss-forensics'.
+    GitHub repository in 'owner/repo' format. Defaults to 'TanmayGarg2009/minecraft-ss-forensics'.
 
 .PARAMETER TargetDirectory
-    The destination directory on the local machine. Defaults to '$env:LOCALAPPDATA\MinecraftSsForensics'.
+    Destination directory for the verified executable. Defaults to '$env:LOCALAPPDATA\MinecraftSsForensics'.
 
 .PARAMETER SkipLaunch
-    Downloads and verifies the binary without launching it.
+    Downloads and verifies the executable without launching it afterward.
 
 .EXAMPLE
-    .\launch.ps1
-    Or run via secure one-line download-and-verify command.
+    .\Install-MinecraftForensics.ps1 -SkipLaunch
 #>
 
 [CmdletBinding()]
@@ -36,77 +41,62 @@ try {
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " Minecraft SS Forensics - Standalone Installer & Verifier" -ForegroundColor Cyan
+Write-Host " Minecraft SS Forensics - Verified Binary Downloader" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-# 1. Prepare target directory
 if (-not (Test-Path $TargetDirectory)) {
     New-Item -ItemType Directory -Path $TargetDirectory -Force | Out-Null
 }
 
 $ExePath = Join-Path $TargetDirectory "MinecraftSsForensics.exe"
 $ChecksumPath = Join-Path $TargetDirectory "MinecraftSsForensics.exe.sha256"
-
-# 2. Query GitHub Releases API for latest asset
-Write-Host "[*] Checking latest release from GitHub ($Repository)..." -ForegroundColor Yellow
 $ApiUrl = "https://api.github.com/repos/$Repository/releases/latest"
 
 try {
-    $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "MinecraftForensics-Installer" }
+    Write-Host "[*] Checking latest GitHub release ($Repository)..." -ForegroundColor Yellow
+    $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "MinecraftForensics-Verifier" }
     $TagName = $Release.tag_name
-    Write-Host "[+] Found latest release: $TagName" -ForegroundColor Green
+    Write-Host "[+] Found release: $TagName" -ForegroundColor Green
 
-    $ExeAsset = $Release.assets | Where-Object { $_.name -like "*MinecraftSsForensics*.exe" -or $_.name -like "*.exe" } | Select-Object -First 1
-    $ShaAsset = $Release.assets | Where-Object { $_.name -like "*.sha256" -or $_.name -like "*checksums.txt*" } | Select-Object -First 1
+    $ExeAsset = $Release.assets | Where-Object { $_.name -eq "MinecraftSsForensics.exe" } | Select-Object -First 1
+    $ShaAsset = $Release.assets | Where-Object { $_.name -eq "MinecraftSsForensics.exe.sha256" -or $_.name -eq "checksums.sha256" } | Select-Object -First 1
 
-    if ($ExeAsset) {
-        $DownloadUrl = $ExeAsset.browser_download_url
-        Write-Host "[*] Downloading executable: $($ExeAsset.name) ($([math]::Round($ExeAsset.size / 1MB, 2)) MB)..." -ForegroundColor Yellow
-        Invoke-WebRequest -Uri $DownloadUrl -OutFile $ExePath -UseBasicParsing
-
-        # 3. Cryptographic hash verification if checksum asset is published
-        if ($ShaAsset) {
-            Write-Host "[*] Downloading cryptographic SHA-256 release seal..." -ForegroundColor Yellow
-            Invoke-WebRequest -Uri $ShaAsset.browser_download_url -OutFile $ChecksumPath -UseBasicParsing
-            $PublishedChecksum = (Get-Content $ChecksumPath | Select-String -Pattern "([a-fA-F0-9]{64})").Matches.Value
-
-            if ($PublishedChecksum) {
-                Write-Host "[*] Computing local SHA-256 digest..." -ForegroundColor Yellow
-                $LocalHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                $ExpectedHash = $PublishedChecksum.Trim().ToLowerInvariant()
-
-                if ($LocalHash -eq $ExpectedHash) {
-                    Write-Host "[+] Cryptographic verification PASSED: SHA-256 seal matches ($LocalHash)." -ForegroundColor Green
-                } else {
-                    Write-Error "SECURITY TAMPER ALERT! Downloaded binary hash ($LocalHash) does not match published release seal ($ExpectedHash)."
-                    Remove-Item $ExePath -Force -ErrorAction SilentlyContinue
-                    return
-                }
-            }
-        } else {
-            Write-Host "[i] No published checksum asset found; computing local SHA-256: $((Get-FileHash $ExePath -Algorithm SHA256).Hash)" -ForegroundColor DarkGray
-        }
-    } else {
-        Write-Host "[!] No compiled release binary found in latest release assets." -ForegroundColor Red
-        Write-Host "    If running from local source, run: .\run-scanner.bat" -ForegroundColor Yellow
-        return
+    if (-not $ExeAsset) {
+        throw "No MinecraftSsForensics.exe asset found in release '$TagName'."
     }
+    if (-not $ShaAsset) {
+        throw "No published SHA-256 checksum asset found in release '$TagName'. Aborting fail-closed."
+    }
+
+    Write-Host "[*] Downloading SHA-256 checksum manifest ($($ShaAsset.name))..." -ForegroundColor Yellow
+    Invoke-WebRequest -Uri $ShaAsset.browser_download_url -OutFile $ChecksumPath -UseBasicParsing
+
+    $ExpectedHash = ([regex]'[a-fA-F0-9]{64}').Match((Get-Content $ChecksumPath -Raw)).Value.ToLowerInvariant()
+    if (-not $ExpectedHash) {
+        throw "Checksum manifest '$($ShaAsset.name)' did not contain a valid 64-character SHA-256 digest."
+    }
+    Write-Host "[+] Expected SHA-256: $ExpectedHash" -ForegroundColor DarkGray
+
+    Write-Host "[*] Downloading executable ($($ExeAsset.name), $([math]::Round($ExeAsset.size / 1MB, 2)) MB)..." -ForegroundColor Yellow
+    Invoke-WebRequest -Uri $ExeAsset.browser_download_url -OutFile $ExePath -UseBasicParsing
+
+    $LocalHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($LocalHash -ne $ExpectedHash) {
+        Remove-Item $ExePath -Force -ErrorAction SilentlyContinue
+        throw "SECURITY ERROR: SHA-256 mismatch! Expected=$ExpectedHash Actual=$LocalHash. Deleted unverified file."
+    }
+
+    Write-Host "[+] Cryptographic SHA-256 verification PASSED ($LocalHash)." -ForegroundColor Green
 }
 catch {
-    Write-Host "[!] Could not fetch from GitHub Releases: $_" -ForegroundColor Yellow
-    Write-Host "[*] Attempting local build check if running inside repository..." -ForegroundColor Yellow
-    $LocalReleaseExe = Join-Path $PSScriptRoot "release\win-x64\MinecraftSsForensics.exe"
-    if (Test-Path $LocalReleaseExe) {
-        Copy-Item -Path $LocalReleaseExe -Destination $ExePath -Force
-        Write-Host "[+] Copied local compiled binary to $ExePath" -ForegroundColor Green
-    } else {
-        Write-Host "[-] Please build using 'dotnet publish' or run '.\run-scanner.bat'." -ForegroundColor Red
-        return
-    }
+    Remove-Item $ExePath -Force -ErrorAction SilentlyContinue
+    Write-Error "Download/verification failed (fail-closed): $_"
+    exit 1
 }
 
-# 4. Launch executable directly in console (CMD-only)
 if (-not $SkipLaunch -and (Test-Path $ExePath)) {
-    Write-Host "[*] Launching Minecraft SS Forensics CMD Scanner..." -ForegroundColor Cyan
+    Write-Host "[*] Starting Minecraft SS Forensics interactive CMD session..." -ForegroundColor Cyan
     & $ExePath
+} else {
+    Write-Host "[i] Verified binary saved at: $ExePath" -ForegroundColor Green
 }

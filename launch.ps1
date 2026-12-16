@@ -1,32 +1,49 @@
 <#
 .SYNOPSIS
-    Secure, verified launcher for Minecraft SS Forensics Standalone Scanner.
+    Fail-closed verified release launcher for Minecraft SS Forensics CMD Scanner.
+
 .DESCRIPTION
-    Downloads the official release binary and its cryptographic SHA-256 manifest,
-    displays live progress percentage, download speed (MB/s), and estimated time (ETA),
-    verifies checksum authenticity before execution, and launches the scanner.
-    NEVER pipes unverified remote code directly into the shell (No irm | iex).
+    Downloads MinecraftSsForensics.exe and its published SHA-256 checksum manifest,
+    displays progress and speed, requires an exact 64-character SHA-256 match before
+    retaining or executing the binary, and launches the interactive CMD scanner (where
+    the user reviews collection scope and explicitly grants consent).
+    Never uses Invoke-Expression / iex and never disables Windows Defender.
 #>
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[CmdletBinding()]
+param(
+    [string]$Repository = "TanmayGarg2009/minecraft-ss-forensics",
+    [string]$TargetDirectory = "$env:LOCALAPPDATA\MinecraftSsForensics",
+    [switch]$SkipLaunch
+)
 
-$repo = "TanmayGarg2009/minecraft-ss-forensics"
-$exeUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe"
-$shaUrl = "https://github.com/$repo/releases/latest/download/MinecraftSsForensics.exe.sha256"
-
-$targetDir = Join-Path $env:TEMP "MinecraftForensics"
-if (-not (Test-Path $targetDir)) {
-    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+$ErrorActionPreference = 'Stop'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
+} catch {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 }
 
-$exePath = Join-Path $targetDir "MinecraftSsForensics.exe"
+$exeUrl = "https://github.com/$Repository/releases/latest/download/MinecraftSsForensics.exe"
+$shaUrl = "https://github.com/$Repository/releases/latest/download/MinecraftSsForensics.exe.sha256"
+
+if (-not (Test-Path $TargetDirectory)) {
+    New-Item -ItemType Directory -Path $TargetDirectory -Force | Out-Null
+}
+
+$exePath = Join-Path $TargetDirectory "MinecraftSsForensics.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " Minecraft SS Forensics - Verified Launcher" -ForegroundColor White
+Write-Host " Minecraft SS Forensics - Verified CMD Launcher" -ForegroundColor White
 Write-Host "==========================================================" -ForegroundColor Cyan
+
+$wc = $null
+$res = $null
+$stream = $null
+$fs = $null
 
 try {
-    Write-Host "[1/4] Fetching cryptographic integrity manifest..." -ForegroundColor Cyan
+    Write-Host "[1/4] Fetching cryptographic SHA-256 manifest..." -ForegroundColor Cyan
     $wc = New-Object System.Net.WebClient
     $manifestContent = $wc.DownloadString($shaUrl)
     $expectedHash = ([regex]'[0-9a-fA-F]{64}').Match($manifestContent).Value.ToLowerInvariant()
@@ -36,16 +53,16 @@ try {
     }
     Write-Host "      Expected SHA-256: $expectedHash" -ForegroundColor Gray
 
-    Write-Host "[2/4] Downloading official binary with live progress..." -ForegroundColor Cyan
+    Write-Host "[2/4] Downloading release binary..." -ForegroundColor Cyan
     $req = [System.Net.HttpWebRequest]::Create($exeUrl)
     $res = $req.GetResponse()
     $total = $res.ContentLength
     $stream = $res.GetResponseStream()
     $fs = [System.IO.File]::Create($exePath)
     $buffer = New-Object byte[] 131072
-    $downloaded = 0
+    $downloaded = 0L
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $lastUpdate = 0
+    $lastUpdate = 0L
 
     while (($read = $stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
         $fs.Write($buffer, 0, $read)
@@ -62,29 +79,36 @@ try {
             Write-Progress -Activity "Downloading Minecraft SS Forensics ($totMb MB)" -Status "$pct% ($curMb MB / $totMb MB) at $spdMb MB/s - ETA: ${eta}s" -PercentComplete $pct
         }
     }
-    $fs.Close()
-    $stream.Close()
-    $res.Close()
+    $fs.Close(); $fs = $null
     Write-Progress -Activity "Downloading Minecraft SS Forensics" -Completed
-    Write-Host "      Download completed successfully." -ForegroundColor Green
+    Write-Host "      Download completed." -ForegroundColor Green
 
-    Write-Host "[3/4] Verifying cryptographic integrity..." -ForegroundColor Cyan
+    Write-Host "[3/4] Verifying SHA-256 integrity..." -ForegroundColor Cyan
     $actualHash = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "      Actual SHA-256:   $actualHash" -ForegroundColor Gray
 
     if ($actualHash -ne $expectedHash) {
-        Write-Host "SECURITY ERROR: SHA-256 verification failed!" -ForegroundColor Red
-        Write-Host "Expected: $expectedHash" -ForegroundColor Yellow
-        Write-Host "Actual:   $actualHash" -ForegroundColor Red
         Remove-Item $exePath -Force -ErrorAction SilentlyContinue
-        exit 1
+        throw "SHA-256 mismatch! Expected=$expectedHash Actual=$actualHash."
     }
 
-    Write-Host "[4/4] Cryptographic seal verified authentic!" -ForegroundColor Green
-    Write-Host "Launching Minecraft SS Forensics (CMD)..." -ForegroundColor Green
-    & $exePath @args
+    Write-Host "[4/4] Cryptographic SHA-256 verified." -ForegroundColor Green
+    if (-not $SkipLaunch) {
+        Write-Host "Launching interactive CMD session (consent required before collection)..." -ForegroundColor Green
+        & $exePath
+    } else {
+        Write-Host "Verified binary saved at: $exePath" -ForegroundColor Green
+    }
 }
 catch {
-    Write-Host "Launcher error: $($_.Exception.Message)" -ForegroundColor Red
+    if ($fs) { try { $fs.Dispose() } catch {} }
+    Remove-Item $exePath -Force -ErrorAction SilentlyContinue
+    Write-Host "Launcher aborted (fail-closed): $($_.Exception.Message)" -ForegroundColor Red
     exit 1
+}
+finally {
+    if ($fs) { try { $fs.Dispose() } catch {} }
+    if ($stream) { try { $stream.Dispose() } catch {} }
+    if ($res) { try { $res.Dispose() } catch {} }
+    if ($wc) { try { $wc.Dispose() } catch {} }
 }

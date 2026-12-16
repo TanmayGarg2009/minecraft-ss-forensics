@@ -13,7 +13,7 @@ Depending on consent scope and source availability, the scanner may inspect:
 - Bounded executable/archive file discovery in selected user staging locations and Recycle Bin metadata.
 - USB storage device records. A USBSTOR entry is not proof that a device was used for cheating.
 
-The scanner does not persist raw process memory dumps into reports or transmit system inventories. Process memory inspection is strictly read-only and bounded to: (1) probing unbacked private executable regions for a PE `MZ` header, and (2) scanning readable private/mapped memory (`<= 128 MB`, timeout-guarded, disabled with `--skip-string-scan`) in-memory against high-specificity cheat indicators, recording only matched indicator names and region addresses. It does not dump arbitrary heap text or chat logs into reports.
+The scanner does not persist raw process memory dumps into reports or transmit system inventories. Process memory inspection is strictly read-only and bounded to: (1) probing unbacked private executable regions for PE headers (`MZ`) or stripped JNI/hook stubs, (2) checking thread start addresses (`ThreadQuerySetWin32StartAddress`), `wglSwapBuffers` bytes against on-disk `opengl32.dll`, and PEB-unlinked `MEM_IMAGE` mappings, and (3) scanning readable private/mapped and unsigned non-runtime `MEM_IMAGE` memory (`<= 256 MB`, timeout-guarded, disabled with `--skip-string-scan`) in-memory against high-specificity cheat indicators, recording only matched indicator names and region addresses. It does not dump arbitrary heap text or chat logs into reports.
 
 ## Optional sensitive data and network behavior
 
