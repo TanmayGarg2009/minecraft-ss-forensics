@@ -46,6 +46,7 @@ public static class ConsoleReportRenderer
         WriteLineColored(output, " MINECRAFT SS FORENSICS - SCAN SUMMARY", ConsoleColor.Cyan, color);
         WriteLineColored(output, new string('=', 68), ConsoleColor.DarkCyan, color);
         output.WriteLine($" Report ID   : {report.ReportId} ({report.ScanDurationMs / 1000.0:F1}s)");
+        output.WriteLine($" Scanned     : {ForensicTimeFormatter.FormatIstDateTime(report.ScanStartedAt)}");
 
         var likelihoodColor = report.Verdict.LikelihoodScorePercent switch
         {
@@ -115,6 +116,8 @@ public static class ConsoleReportRenderer
                 output.WriteLine($" {SanitizeForConsole(f.FindingTitle)}");
                 if (!string.IsNullOrWhiteSpace(f.FilePath))
                     output.WriteLine($"      File: {SanitizeForConsole(f.GetRedactedPath())}");
+                if (f.ObservedTimestamp.HasValue)
+                    output.WriteLine($"      Time: {ForensicTimeFormatter.FormatIstDateTime(f.ObservedTimestamp.Value)}");
                 if (!string.IsNullOrWhiteSpace(f.Interpretation))
                 {
                     string shortFact = f.Interpretation.Length > 150 ? f.Interpretation[..150] + "..." : f.Interpretation;

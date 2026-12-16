@@ -4,6 +4,18 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.1.3] - 2026-12-17
+
+### 10-Day Cheat History >80% Scoring, 12-Hour IST Timestamps & Anti-Bypass Coverage
+- **Past-10-Day & Corroborated Deletion Scoring (`>80%`)**: Updated `CheatingLikelihoodCalculator` so confirmed or corroborated hack-client execution, NTFS USN deletion (`HIST-USN-DELETION-TRACE`), Recycle Bin recovery, Prefetch/BAM runs, or shell dialog/shortcut traces within the last 10 days score `82–94%` (`Very High`).
+- **12-Hour IST Clock Across All Reports**: Added `ForensicTimeFormatter` converting all user-facing CMD summary lines, HTML dashboard columns/timelines, `.txt`/`.md` exports, and forensic alert descriptions to 12-hour India Standard Time (`h:mm:ss tt IST`).
+- **Anti-Bypass Detection Hardening**:
+  - Expanded NTFS USN deletion & rename monitoring across all ready fixed NTFS volumes with a **10-day window** for cheat filenames (including `.ahk`/`.lua`/`.zip`/`.rar`/`.7z`/`.tmp`/extensionless renames) and genuine USN record timestamps.
+  - Emitted real findings for `Prefetch` (`EXEC-PREFETCH-CHEAT`, `EXEC-ANTIFORENSIC-TOOL-RUN`), `WindowsBAM` (`EXEC-BAM-CHEAT`), and `PowerShell` anti-forensic/cheat commands (`EXEC-POWERSHELL-TAMPER`), and expanded Prefetch `.pf` module scanning across the full `CheatDetectionDatabase` and wiper/mount tools (`fsutil`, `vssadmin`, `wevtutil`, `cipher`, `sdelete`, `imdisk`, `osfmount`, `veracrypt`).
+  - Added Chromium `downloads` table auditing (`BROWSER-CHEAT-DOWNLOAD`), `RecentDocs` multi-extension findings (`REG-RECENTDOCS-CHEAT`), `RunMRU` cheat/wiper findings (`REG-RUNMRU-CHEAT`, `ANTIFORENSIC-RUNMRU-COMMAND`), `Explorer\TypedPaths` (`REG-TYPEDPATHS-CHEAT`), `SUBST` virtual drive detection & staging inspection (`ANTIFORENSIC-SUBST-DRIVE`), saved launcher offline `-javaagent` / `-Dfabric.addMods` configuration auditing (`LAUNCHER-JVM-AGENT-CONFIG`), RAMDisk/mount driver flagging (`DRV-RAMDISK-OR-MOUNT-DRIVER`), and expanded staging (`Documents`, `Videos`, `Public`, `Windows\Temp`) & Recycle Bin coverage.
+
+---
+
 ## [3.1.2] - 2026-12-16
 
 ### Critical Hack-Client Risk Scoring, Smooth Real-Time ETA Bar & Full Browser Dashboard

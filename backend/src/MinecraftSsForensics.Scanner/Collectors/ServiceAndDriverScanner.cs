@@ -194,6 +194,40 @@ public class ServiceAndDriverScanner
                         bool isInboxMicrosoft = record.IsTrustedSignature &&
                             (record.SignerSubject?.Contains("Microsoft", StringComparison.OrdinalIgnoreCase) ?? false);
 
+                        bool isMountOrRamDiskDriver =
+                            subKeyName.Contains("imdisk", StringComparison.OrdinalIgnoreCase) ||
+                            subKeyName.Contains("osfmount", StringComparison.OrdinalIgnoreCase) ||
+                            subKeyName.Contains("spvve", StringComparison.OrdinalIgnoreCase) ||
+                            subKeyName.Contains("aim_ll", StringComparison.OrdinalIgnoreCase) ||
+                            subKeyName.Contains("veracrypt", StringComparison.OrdinalIgnoreCase) ||
+                            cleanPath.Contains("imdisk", StringComparison.OrdinalIgnoreCase) ||
+                            cleanPath.Contains("osfmount", StringComparison.OrdinalIgnoreCase) ||
+                            cleanPath.Contains("veracrypt", StringComparison.OrdinalIgnoreCase);
+
+                        if (isMountOrRamDiskDriver && !isInboxMicrosoft)
+                        {
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "DRV-RAMDISK-OR-MOUNT-DRIVER",
+                                DetectionName = $"Virtual Disk / RAMDisk / Encrypted Mount Driver: {subKeyName}",
+                                FindingTitle = $"Virtual Disk / RAMDisk / Encrypted Mount Driver: {subKeyName}",
+                                Category = FindingCategory.ProcessInjection,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Weak,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                EvidenceSource = "Registry:Services",
+                                FilePath = cleanPath,
+                                Interpretation = $"Registered driver '{subKeyName}' ({cleanPath}) supports volatile RAMDisks, virtual ISO/VHD mounts, or encrypted containers.",
+                                AlternativeLegitimateExplanations = "Legitimate disk encryption privacy (VeraCrypt) or ISO image mounting software.",
+                                WhatIsProven = $"Mount/RAMDisk driver service '{subKeyName}' is registered in HKLM\\Services.",
+                                WhatIsNotProven = "Driver presence does not prove cheats were mounted unless combined with active virtual drives or Prefetch/USN artifacts.",
+                                RecommendedReview = "Inspect mounted drive letters, RecentDocs, and Prefetch entries."
+                            });
+                        }
+
                         if (reviewDrv.Token != null && !isInboxMicrosoft)
                         {
                             findings.Add(new FindingRecord

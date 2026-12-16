@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.1.2",
+            ScannerVersion = "3.1.3",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -258,7 +258,44 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 if (!Directory.Exists(inst.ModsPath))
                     instanceInfo.AvailabilityNote = "Instance is readable; no mods directory exists at the configured launcher path.";
             }
-            else
+
+            foreach (string rawJavaArgs in inst.ConfiguredJavaArgs)
+            {
+                if (rawJavaArgs.Contains("-javaagent:", StringComparison.OrdinalIgnoreCase) ||
+                    rawJavaArgs.Contains("-agentpath:", StringComparison.OrdinalIgnoreCase) ||
+                    rawJavaArgs.Contains("-agentlib:jdwp", StringComparison.OrdinalIgnoreCase) ||
+                    rawJavaArgs.Contains("-Xbootclasspath", StringComparison.OrdinalIgnoreCase) ||
+                    rawJavaArgs.Contains("-Dfabric.addMods", StringComparison.OrdinalIgnoreCase) ||
+                    rawJavaArgs.Contains("-Dloader.addMods", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool hasCheatToken = Cheats.CheatDetectionDatabase.MatchFileName(rawJavaArgs) != null ||
+                        Cheats.CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(rawJavaArgs) != null;
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "LAUNCHER-JVM-AGENT-CONFIG",
+                        DetectionName = $"Launcher Profile Configures Agent / External Mod Override: {inst.Name}",
+                        FindingTitle = $"Launcher Profile Configures Agent / External Mod Override: {inst.Name}",
+                        Category = FindingCategory.JvmEnvironment,
+                        EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                        Classification = hasCheatToken ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.Suspicious,
+                        Severity = hasCheatToken ? Severity.Critical : Severity.High,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.MetadataRule,
+                        EvidenceSource = $"LauncherConfig ({inst.DiscoverySource})",
+                        MinecraftInstanceId = inst.InstanceId,
+                        MinecraftInstanceName = inst.Name,
+                        FilePath = inst.GameDirectory,
+                        IsInScanWindow = false,
+                        Interpretation = $"Saved launcher JVM arguments for '{inst.Name}' contain instrumentation or external-mod override: {CommandLineRedactor.Redact(rawJavaArgs)}",
+                        AlternativeLegitimateExplanations = "Custom profiler or developer debugging configuration saved in launcher settings.",
+                        WhatIsProven = $"Launcher configuration file on disk saves the listed JVM override flags for '{inst.Name}'.",
+                        WhatIsNotProven = "Saved launcher configuration alone does not prove active injection in a currently closed session.",
+                        RecommendedReview = "Inspect the referenced agent JAR or -Dfabric.addMods target path."
+                    });
+                }
+            }
+            if (!inst.IsAccessible)
             {
                 bool isStaleLauncherProfile = !inst.DirectoryExists &&
                     string.Equals(inst.DiscoverySource, "launcher_profiles.json", StringComparison.OrdinalIgnoreCase);
@@ -1758,7 +1795,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                                         ProcessName = proc.ProcessName,
                                         ObservedTimestamp = new DateTimeOffset(modWriteUtc, TimeSpan.Zero),
                                         IsInScanWindow = true,
-                                        Interpretation = $"Mod '{modItem.FileName}' was modified at {modWriteUtc:yyyy-MM-dd HH:mm:ss} UTC, AFTER Minecraft PID {proc.ProcessId} started at {procStartUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                                        Interpretation = $"Mod '{modItem.FileName}' was modified at {ForensicTimeFormatter.FormatIstDateTime(modWriteUtc)}, AFTER Minecraft PID {proc.ProcessId} started at {ForensicTimeFormatter.FormatIstDateTime(procStartUtc)}.",
                                         TechnicalExplanation = "Post-launch modification of files inside mods/ can indicate swapping mods mid-session or staging replacements prior to screenshare inspection.",
                                         AlternativeLegitimateExplanations = "Another launcher profile sync, mod auto-updater, or manual download saved into mods/ while playing.",
                                         WhatIsProven = "Filesystem LastWriteTimeUtc of the mod JAR is later than the running Minecraft process start time.",
@@ -2041,10 +2078,112 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         RecommendedReview = "Verify the PID and timestamp of the PerfData snapshot against running Minecraft processes."
                     });
                 }
+                else if (string.Equals(hr.Source, "Prefetch", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    bool matchedCheatTool = hr.Description.Contains("matching cheat", StringComparison.OrdinalIgnoreCase) ||
+                        hr.Description.Contains("suspicious module", StringComparison.OrdinalIgnoreCase);
+                    bool matchedAntiForensicTool = hr.Description.Contains("anti-forensic / mount / macro tool", StringComparison.OrdinalIgnoreCase);
+                    if (matchedCheatTool || matchedAntiForensicTool)
+                    {
+                        DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                            ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                            : null;
+                        bool isWiper = matchedAntiForensicTool && (hr.Path.Contains("FSUTIL", StringComparison.OrdinalIgnoreCase) ||
+                            hr.Path.Contains("VSSADMIN", StringComparison.OrdinalIgnoreCase) ||
+                            hr.Path.Contains("WEVTUTIL", StringComparison.OrdinalIgnoreCase) ||
+                            hr.Path.Contains("CIPHER", StringComparison.OrdinalIgnoreCase) ||
+                            hr.Path.Contains("SDELETE", StringComparison.OrdinalIgnoreCase));
+
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = matchedCheatTool ? "EXEC-PREFETCH-CHEAT" : "EXEC-ANTIFORENSIC-TOOL-RUN",
+                            DetectionName = matchedCheatTool
+                                ? $"Windows Prefetch Records Cheat Execution/Module: {Path.GetFileName(hr.Path)}"
+                                : $"Windows Prefetch Records Evasion/Macro/Mount Utility: {Path.GetFileName(hr.Path)}",
+                            FindingTitle = matchedCheatTool
+                                ? $"Prefetch Execution / Loaded Module Match: {Path.GetFileName(hr.Path)}"
+                                : $"Prefetch Evasion / Mount / Macro Tool: {Path.GetFileName(hr.Path)}",
+                            Category = FindingCategory.ExecutionArtifacts,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = matchedCheatTool ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
+                            Severity = matchedCheatTool ? Severity.Critical : (isWiper ? Severity.High : Severity.Medium),
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                            EvidenceSource = "WindowsPrefetch",
+                            FilePath = hr.Path,
+                            ObservedTimestamp = obsTs,
+                            IsInScanWindow = false,
+                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
+                            AlternativeLegitimateExplanations = matchedAntiForensicTool
+                                ? "Manual administrative maintenance, disk cleanup, or non-Minecraft utility execution."
+                                : "Historical execution prior to server session.",
+                            WhatIsProven = "Windows Prefetch binary metadata recorded execution of the executable and/or referenced modules.",
+                            WhatIsNotProven = "Prefetch execution proves Windows launch history; match-time use depends on timestamp alignment."
+                        });
+                    }
+                }
+                else if ((string.Equals(hr.Source, "WindowsBAM", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(hr.Source, "WindowsDAM", StringComparison.OrdinalIgnoreCase)) &&
+                         !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description) &&
+                         hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase))
+                {
+                    DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                        ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                        : null;
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "EXEC-BAM-CHEAT",
+                        DetectionName = $"Windows BAM Execution Record: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = $"BAM Kernel Execution Record: {Path.GetFileName(hr.Path)}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.ConfirmedCheatArtifact,
+                        Severity = Severity.Critical,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                        EvidenceSource = hr.Source,
+                        FilePath = hr.Path,
+                        ObservedTimestamp = obsTs,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description + (obsTs.HasValue ? $" at {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)}" : string.Empty),
+                        WhatIsProven = "Windows Background Activity Moderator recorded exact binary path and execution timestamp.",
+                        WhatIsNotProven = "Kernel BAM records OS execution history; it does not prove active injection in a closed game."
+                    });
+                }
+                else if (string.Equals(hr.Source, "PowerShellHistory", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "EXEC-POWERSHELL-TAMPER",
+                        DetectionName = "PowerShell Command History Contains Anti-Forensic or Cheat Command",
+                        FindingTitle = "PowerShell History Contains Suspicious Command",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = hr.IsDeletedIndicator ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                        Severity = hr.IsDeletedIndicator ? Severity.High : Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "PSReadLine:ConsoleHost_history",
+                        FilePath = hr.Path,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        AlternativeLegitimateExplanations = "Administrative troubleshooting script or system optimization command.",
+                        WhatIsProven = "ConsoleHost_history.txt on disk retains the listed PowerShell line.",
+                        WhatIsNotProven = "Command history does not prove cheat injection into Minecraft."
+                    });
+                }
                 else if (string.Equals(hr.Source, "UsnJournal", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
                 {
                     bool isCheatMatch = hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase);
                     bool isInactiveOrReset = hr.Description.Contains("INACTIVE", StringComparison.OrdinalIgnoreCase) || hr.Description.Contains("post-boot", StringComparison.OrdinalIgnoreCase);
+                    DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                        ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                        : null;
                     report.Findings.Add(new FindingRecord
                     {
                         RuleId = isInactiveOrReset ? "ANTIFORENSIC-USN-TAMPERED" : "HIST-USN-DELETION-TRACE",
@@ -2058,23 +2197,23 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             : isCheatMatch
                                 ? "USN Journal Records Deletion of Cheat-Named File"
                                 : "USN Journal Records Recent Mass Deletion Burst",
-                        Category = FindingCategory.RegistryArtifact,
-                        EvidenceCategory = EvidenceCategory.Historical,
-                        Classification = isCheatMatch ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
-                        Severity = isCheatMatch ? Severity.High : Severity.Medium,
+                        Category = isCheatMatch ? FindingCategory.FileDeletion : FindingCategory.RegistryArtifact,
+                        EvidenceCategory = isCheatMatch ? EvidenceCategory.FileDeletion : EvidenceCategory.Historical,
+                        Classification = isCheatMatch ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.Suspicious,
+                        Severity = isCheatMatch ? Severity.Critical : Severity.Medium,
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
                         SoftwareState = SoftwareEvidenceState.SoftwarePresent,
                         EvidenceSource = "NTFS:UsnJournal",
                         FilePath = hr.Path,
-                        ObservedTimestamp = hr.Timestamp.HasValue ? new DateTimeOffset(hr.Timestamp.Value, TimeSpan.Zero) : DateTimeOffset.UtcNow,
+                        ObservedTimestamp = obsTs,
                         IsInScanWindow = false,
                         Interpretation = hr.Description,
                         AlternativeLegitimateExplanations = isInactiveOrReset
                             ? "Custom Windows storage policy or clean re-provisioning."
                             : "Manual cleanup of temporary caches, modpack updates, or uninstaller runs.",
-                        WhatIsProven = "Read-only NTFS USN Journal query observed the listed deletion/reset state.",
+                        WhatIsProven = "Read-only NTFS USN Journal query observed the listed deletion/reset event and timestamp.",
                         WhatIsNotProven = "File deletions or journal resets alone do not prove execution of specific cheat software.",
                         RecommendedReview = "Correlate timestamps with match time, Recycle Bin, BAM, and Prefetch."
                     });
@@ -3300,7 +3439,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         ObservedTimestamp = fi.LastWriteTimeUtc,
                         Interpretation = $"HotSpot JVM error log '{fi.Name}' contains {(hasCheatToken ? "flagged client indicators" : "native/Java agent telemetry (Agent_OnLoad/OnAttach/-javaagent)")}.",
                         AlternativeLegitimateExplanations = "Crash during legitimate debugging or profiler instrumentation.",
-                        WhatIsProven = $"JVM crash log on disk records listed agent/symbol at {fi.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                        WhatIsProven = $"JVM crash log on disk records listed agent/symbol at {ForensicTimeFormatter.FormatIstDateTime(fi.LastWriteTimeUtc)}.",
                         WhatIsNotProven = "Crash logs are historical snapshots and do not apply to a clean running session.",
                         RecommendedReview = "Inspect VM Arguments section inside the hs_err_pid log."
                     });

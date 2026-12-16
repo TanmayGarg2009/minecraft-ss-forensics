@@ -79,7 +79,7 @@ public static class StandaloneHtmlExporter
         sb.AppendLine("      </div>");
         sb.AppendLine("      <div>");
         sb.AppendLine("        <div class=\"brand-name\">Minecraft SS Forensics</div>");
-        sb.AppendLine($"        <div class=\"brand-sub mono\">Report {E(report.ReportId)} &middot; v{E(report.ScannerVersion)} &middot; {E(report.ScanStartedAt.ToString("yyyy-MM-dd HH:mm:ss"))} UTC</div>");
+        sb.AppendLine($"        <div class=\"brand-sub mono\">Report {E(report.ReportId)} &middot; v{E(report.ScannerVersion)} &middot; {E(ForensicTimeFormatter.FormatIstDateTime(report.ScanStartedAt))}</div>");
         sb.AppendLine("      </div>");
         sb.AppendLine("    </div>");
         sb.AppendLine("    <div class=\"topbar-right no-print\">");
@@ -237,11 +237,11 @@ public static class StandaloneHtmlExporter
         {
             sb.AppendLine("          <div class=\"table-scroll\">");
             sb.AppendLine("            <table class=\"tbl\">");
-            sb.AppendLine("              <thead><tr><th>PID</th><th>Process</th><th>Start Time (UTC)</th><th>Executable Location</th><th>Command / Game Path</th><th>Modules</th></tr></thead>");
+            sb.AppendLine("              <thead><tr><th>PID</th><th>Process</th><th>Start Time (IST)</th><th>Executable Location</th><th>Command / Game Path</th><th>Modules</th></tr></thead>");
             sb.AppendLine("              <tbody>");
             foreach (var p in report.RunningProcesses)
             {
-                string startStr = p.StartTime?.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "Unavailable";
+                string startStr = ForensicTimeFormatter.FormatIstDateTime(p.StartTime, "Unavailable");
                 sb.AppendLine("                <tr>");
                 sb.AppendLine($"                  <td class=\"mono\">{p.ProcessId}</td>");
                 sb.AppendLine($"                  <td><strong>{E(p.ProcessName)}</strong></td>");
@@ -297,7 +297,7 @@ public static class StandaloneHtmlExporter
         sb.AppendLine("          </div>");
 
         sb.AppendLine("          <div class=\"panel\">");
-        sb.AppendLine("            <div class=\"panel-head\"><h2 class=\"panel-title\">Recent Timeline Events (UTC)</h2></div>");
+        sb.AppendLine("            <div class=\"panel-head\"><h2 class=\"panel-title\">Recent Timeline Events (IST)</h2></div>");
         if (report.TimelineEvents.Count == 0)
         {
             sb.AppendLine("            <div class=\"empty-state\">No timestamped timeline events captured.</div>");
@@ -308,7 +308,7 @@ public static class StandaloneHtmlExporter
             foreach (var ev in report.TimelineEvents.Take(12))
             {
                 sb.AppendLine("              <li>");
-                sb.AppendLine($"                <span class=\"mono tl-time\">{ev.Timestamp:MM-dd HH:mm:ss}</span>");
+                sb.AppendLine($"                <span class=\"mono tl-time\">{E(ForensicTimeFormatter.FormatIstCompact(ev.Timestamp))}</span>");
                 sb.AppendLine($"                <span class=\"tl-body\"><span class=\"pill pill-muted\">{E(ev.Source)}</span> {E(ev.Description)}</span>");
                 sb.AppendLine("              </li>");
             }
@@ -511,7 +511,7 @@ public static class StandaloneHtmlExporter
         else
         {
             sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\">");
-            sb.AppendLine("            <thead><tr><th>PID</th><th>Name</th><th>Parent</th><th>Start (UTC)</th><th>Executable &amp; Redacted Command Line</th></tr></thead>");
+            sb.AppendLine("            <thead><tr><th>PID</th><th>Name</th><th>Parent</th><th>Start (IST)</th><th>Executable &amp; Redacted Command Line</th></tr></thead>");
             sb.AppendLine("            <tbody>");
             foreach (var p in report.RunningProcesses)
             {
@@ -519,7 +519,7 @@ public static class StandaloneHtmlExporter
                 sb.AppendLine($"                <td class=\"mono\">{p.ProcessId}</td>");
                 sb.AppendLine($"                <td><strong>{E(p.ProcessName)}</strong></td>");
                 sb.AppendLine($"                <td class=\"mono\">{E(p.ParentProcessName)} ({p.ParentProcessId?.ToString() ?? "?"})</td>");
-                sb.AppendLine($"                <td class=\"mono\">{p.StartTime?.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "?"}</td>");
+                sb.AppendLine($"                <td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(p.StartTime, "?"))}</td>");
                 sb.AppendLine($"                <td><code class=\"mono path-code\">{E(p.ExecutablePath)}</code><br/><small class=\"mono text-muted\">{E(p.SanitizedCommandLine)}</small></td>");
                 sb.AppendLine("              </tr>");
             }
@@ -572,11 +572,11 @@ public static class StandaloneHtmlExporter
         else
         {
             sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\">");
-            sb.AppendLine("            <thead><tr><th>File</th><th>Path</th><th>Size</th><th>Modified (UTC)</th><th>Reason</th></tr></thead>");
+            sb.AppendLine("            <thead><tr><th>File</th><th>Path</th><th>Size</th><th>Modified (IST)</th><th>Reason</th></tr></thead>");
             sb.AppendLine("            <tbody>");
             foreach (var f in report.FileDiscoveries)
             {
-                sb.AppendLine($"              <tr><td><strong>{E(f.FileName)}</strong></td><td><code class=\"mono path-code\">{E(f.FilePath)}</code></td><td class=\"mono\">{f.FileSizeBytes:N0} B</td><td class=\"mono\">{f.LastModified:yyyy-MM-dd HH:mm:ss}</td><td>{E(f.SuspicionReason)}</td></tr>");
+                sb.AppendLine($"              <tr><td><strong>{E(f.FileName)}</strong></td><td><code class=\"mono path-code\">{E(f.FilePath)}</code></td><td class=\"mono\">{f.FileSizeBytes:N0} B</td><td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(f.LastModified))}</td><td>{E(f.SuspicionReason)}</td></tr>");
             }
             sb.AppendLine("            </tbody></table></div>");
         }
@@ -591,11 +591,11 @@ public static class StandaloneHtmlExporter
         else
         {
             sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\">");
-            sb.AppendLine("            <thead><tr><th>Source</th><th>Application</th><th>Timestamp</th><th>Details</th></tr></thead>");
+            sb.AppendLine("            <thead><tr><th>Source</th><th>Application</th><th>Timestamp (IST)</th><th>Details</th></tr></thead>");
             sb.AppendLine("            <tbody>");
             foreach (var h in report.ExecutionHistory.Take(150))
             {
-                sb.AppendLine($"              <tr><td><span class=\"pill pill-muted\">{E(h.Source)}</span></td><td class=\"mono\">{E(h.ApplicationName)}</td><td class=\"mono\">{h.LastExecutionTime?.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "Unavailable"}</td><td>{E(h.Details)}</td></tr>");
+                sb.AppendLine($"              <tr><td><span class=\"pill pill-muted\">{E(h.Source)}</span></td><td class=\"mono\">{E(h.ApplicationName)}</td><td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(h.LastExecutionTime, "Unavailable"))}</td><td>{E(h.Details)}</td></tr>");
             }
             sb.AppendLine("            </tbody></table></div>");
         }
@@ -611,9 +611,9 @@ public static class StandaloneHtmlExporter
         else
         {
             sb.AppendLine("            <div class=\"table-scroll\"><table class=\"tbl\">");
-            sb.AppendLine("              <thead><tr><th>Browser</th><th>Domain</th><th>Visits</th><th>Last Visit (UTC)</th></tr></thead><tbody>");
+            sb.AppendLine("              <thead><tr><th>Browser</th><th>Domain</th><th>Visits</th><th>Last Visit (IST)</th></tr></thead><tbody>");
             foreach (var b in report.BrowserEvidence)
-                sb.AppendLine($"                <tr><td>{E(b.BrowserName)}</td><td class=\"mono\">{E(b.Domain)}</td><td class=\"mono\">{b.VisitCount}</td><td class=\"mono\">{(b.VisitTime.HasValue && b.VisitTime.Value > DateTimeOffset.MinValue ? b.VisitTime.Value.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss") : "Unknown")}</td></tr>");
+                sb.AppendLine($"                <tr><td>{E(b.BrowserName)}</td><td class=\"mono\">{E(b.Domain)}</td><td class=\"mono\">{b.VisitCount}</td><td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(b.VisitTime, "Unknown"))}</td></tr>");
             sb.AppendLine("              </tbody></table></div>");
         }
         sb.AppendLine("          </div>");

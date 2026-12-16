@@ -21,6 +21,7 @@ public class DiscoveredInstallation
     public bool DirectoryExists { get; set; }
     public bool IsAccessible { get; set; }
     public string? AvailabilityNote { get; set; }
+    public List<string> ConfiguredJavaArgs { get; set; } = new();
     public bool HasModsFolder => Directory.Exists(ModsPath);
     public bool HasLogsFolder => Directory.Exists(LogsPath);
 }
@@ -148,6 +149,9 @@ public class InstallationLocator
                 var instance = CreateInstance(name, "Official Launcher", directory,
                     "launcher_profiles.json", string.IsNullOrWhiteSpace(gameDir) ? "Medium" : "High");
                 instance.GameVersion = GetString(value, "lastVersionId");
+                string? jArgs = GetString(value, "javaArgs");
+                if (!string.IsNullOrWhiteSpace(jArgs))
+                    instance.ConfiguredJavaArgs.Add(jArgs);
                 candidates.Add(instance);
             }
         }
@@ -178,6 +182,7 @@ public class InstallationLocator
             string? version = null;
             string? loader = null;
             string? loaderVersion = null;
+            string? configuredJvmArgs = null;
             try
             {
                 if (File.Exists(cfgPath))
@@ -185,6 +190,7 @@ public class InstallationLocator
                     var config = ParseKeyValueFile(cfgPath);
                     if (config.TryGetValue("name", out var configuredName)) name = configuredName;
                     if (config.TryGetValue("IntendedVersion", out var intendedVersion)) version = intendedVersion;
+                    if (config.TryGetValue("JvmArgs", out var jvmArgsVal)) configuredJvmArgs = jvmArgsVal;
                     if (config.TryGetValue("ComponentList", out var componentList))
                         (version, loader, loaderVersion) = ParseMmcComponents(root, version, componentList);
                 }
@@ -203,6 +209,8 @@ public class InstallationLocator
             instance.GameVersion = version;
             instance.Loader = loader;
             instance.LoaderVersion = loaderVersion;
+            if (!string.IsNullOrWhiteSpace(configuredJvmArgs))
+                instance.ConfiguredJavaArgs.Add(configuredJvmArgs);
             candidates.Add(instance);
         }
     }

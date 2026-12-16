@@ -45,51 +45,63 @@ public class FileDiscoveryScanner
         var items = new List<DiscoveredFileItem>();
         findings = new List<FindingRecord>();
 
-        var targetFolders = new List<string>();
+        var targetFolders = new List<(string Path, int Depth)>();
 
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrEmpty(userProfile))
         {
             string downloads = Path.Combine(userProfile, "Downloads");
-            if (Directory.Exists(downloads)) targetFolders.Add(downloads);
+            if (Directory.Exists(downloads)) targetFolders.Add((downloads, 2));
 
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-            if (Directory.Exists(desktop)) targetFolders.Add(desktop);
+            if (Directory.Exists(desktop)) targetFolders.Add((desktop, 2));
+
+            string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+            if (Directory.Exists(docs)) targetFolders.Add((docs, 2));
+
+            string videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
+            if (Directory.Exists(videos)) targetFolders.Add((videos, 1));
         }
 
         string temp = Path.GetTempPath();
-        if (Directory.Exists(temp)) targetFolders.Add(temp);
+        if (Directory.Exists(temp)) targetFolders.Add((temp, 2));
 
-        string publicDownloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "..", "Downloads");
+        string publicDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "..");
         try
         {
-            string normPublicDownloads = Path.GetFullPath(publicDownloads);
-            if (Directory.Exists(normPublicDownloads)) targetFolders.Add(normPublicDownloads);
+            string normPublic = Path.GetFullPath(publicDir);
+            if (Directory.Exists(normPublic)) targetFolders.Add((normPublic, 2));
         }
         catch { }
 
+        string winTemp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+        if (Directory.Exists(winTemp)) targetFolders.Add((winTemp, 1));
+
         string savedGames = Path.Combine(userProfile, "Saved Games");
         if (!string.IsNullOrEmpty(userProfile) && Directory.Exists(savedGames))
-            targetFolders.Add(savedGames);
+            targetFolders.Add((savedGames, 2));
 
         string userStartup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup));
         if (!string.IsNullOrEmpty(userStartup) && Directory.Exists(userStartup))
-            targetFolders.Add(userStartup);
+            targetFolders.Add((userStartup, 2));
 
         string commonStartup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup));
         if (!string.IsNullOrEmpty(commonStartup) && Directory.Exists(commonStartup))
-            targetFolders.Add(commonStartup);
+            targetFolders.Add((commonStartup, 2));
 
-        int peBudget = 80;
-        int jarBudget = 60;
-        int scriptBudget = 60;
-        int disguisedBudget = 120;
+        foreach (string substTarget in RegistryScanner.DiscoverSubstDriveTargets())
+            targetFolders.Add((substTarget, 2));
 
-        foreach (var folder in targetFolders.Distinct(StringComparer.OrdinalIgnoreCase))
+        int peBudget = 120;
+        int jarBudget = 80;
+        int scriptBudget = 80;
+        int disguisedBudget = 150;
+
+        foreach (var folder in targetFolders.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase))
         {
             try
             {
-                ScanDirectoryRecursive(folder, items, findings, currentDepth: 0, maxDepth: 2, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
+                ScanDirectoryRecursive(folder.Path, items, findings, currentDepth: 0, maxDepth: folder.Depth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
             }
             catch (UnauthorizedAccessException)
             {
@@ -506,8 +518,9 @@ public class FileDiscoveryScanner
             {
                 foreach (var subDir in dirInfo.GetDirectories())
                 {
-                    // Avoid infinite symlink recursion
+                    // Avoid infinite symlink recursion and skip massive build/VCS caches
                     if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (subDir.Name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or "TestResults") continue;
                     ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
                 }
             }
@@ -558,7 +571,7 @@ public class FileDiscoveryScanner
                             if (meta == null || string.IsNullOrWhiteSpace(meta.OriginalFileName)) continue;
 
                             string ext = Path.GetExtension(meta.OriginalFileName).ToLowerInvariant();
-                            if (ext != ".jar" && ext != ".exe" && ext != ".dll") continue;
+                            if (ext is not (".jar" or ".exe" or ".dll" or ".ahk" or ".lua" or ".bat" or ".ps1" or ".hta" or ".zip" or ".rar" or ".7z" or ".tmp")) continue;
 
                             var sig = CheatDetectionDatabase.MatchFileName(meta.OriginalFileName);
                             if (sig != null)
@@ -661,11 +674,11 @@ public class FileDiscoveryScanner
                                         ObservedTimestamp = meta.DeletionTimestamp,
                                         IsInScanWindow = false,
                                         EvidenceClusterId = recycleClusterId,
-                                        Interpretation = $"Recycle Bin metadata index record indicates a file named '{meta.OriginalFileName}' was deleted on {meta.DeletionTimestamp:yyyy-MM-dd HH:mm:ss} UTC. The file data payload ($R) has been purged; contents and cryptographic hash cannot be verified.",
-                                        TechnicalExplanation = $"Recycle Bin index record ($I) in '{iFile.FullName}' recorded deletion of '{meta.OriginalFilePath}' (Original size: {meta.OriginalSize} bytes, Deletion timestamp: {meta.DeletionTimestamp:yyyy-MM-dd HH:mm:ss} UTC). The associated data file '{meta.DataFilePath}' was not found on disk. File content was not available for verification.",
+                                        Interpretation = $"Recycle Bin metadata index record indicates a file named '{meta.OriginalFileName}' was deleted on {ForensicTimeFormatter.FormatIstDateTime(meta.DeletionTimestamp)}. The file data payload ($R) has been purged; contents and cryptographic hash cannot be verified.",
+                                        TechnicalExplanation = $"Recycle Bin index record ($I) in '{iFile.FullName}' recorded deletion of '{meta.OriginalFilePath}' (Original size: {meta.OriginalSize} bytes, Deletion timestamp: {ForensicTimeFormatter.FormatIstDateTime(meta.DeletionTimestamp)}). The associated data file '{meta.DataFilePath}' was not found on disk. File content was not available for verification.",
                                         WhyItMatters = "Deleted file records can indicate attempts to clean up unapproved software, but without data payload, malicious intent cannot be verified.",
                                         AlternativeLegitimateExplanations = "User deleted an empty, renamed, or unrelated file that happened to share a filename with a known client.",
-                                        WhatIsProven = $"Recycle Bin metadata recorded that a file named '{meta.OriginalFileName}' was deleted on {meta.DeletionTimestamp:yyyy-MM-dd HH:mm:ss} UTC.",
+                                        WhatIsProven = $"Recycle Bin metadata recorded that a file named '{meta.OriginalFileName}' was deleted on {ForensicTimeFormatter.FormatIstDateTime(meta.DeletionTimestamp)}.",
                                         WhatIsNotProven = "File contents, cryptographic hash, bytecode, and execution cannot be established because the data payload is missing.",
                                         Limitations = "Metadata observation only. A filename in $Recycle.Bin does not prove the file contained functional cheat code or was ever executed.",
                                         RecommendedReview = "Review Prefetch and BAM execution records to determine if an executable with this name ever ran."
@@ -696,10 +709,10 @@ public class FileDiscoveryScanner
                                         IsInScanWindow = false,
                                         EvidenceClusterId = recycleClusterId,
                                         Interpretation = $"A deleted file matching known cheat signature '{sig.Name}' was recovered from $Recycle.Bin and verified by bytecode analysis.",
-                                        TechnicalExplanation = $"Recovered deleted cheat artifact from $Recycle.Bin metadata index '{iFile.Name}' and preserved data file '{meta.DataFilePath}'. {verifiedDetail}. SHA-256: {sha256}. Original path: '{meta.OriginalFilePath}'. Exact Deletion Timestamp: {meta.DeletionTimestamp:yyyy-MM-dd HH:mm:ss} UTC.",
+                                        TechnicalExplanation = $"Recovered deleted cheat artifact from $Recycle.Bin metadata index '{iFile.Name}' and preserved data file '{meta.DataFilePath}'. {verifiedDetail}. SHA-256: {sha256}. Original path: '{meta.OriginalFilePath}'. Exact Deletion Timestamp: {ForensicTimeFormatter.FormatIstDateTime(meta.DeletionTimestamp)}.",
                                         WhyItMatters = "Players often delete cheat files immediately before or during an investigation to hide evidence.",
                                         AlternativeLegitimateExplanations = "Player may have cleaned up old files days or weeks prior.",
-                                        WhatIsProven = $"A deleted archive containing verified cheat bytecode was recovered from the Recycle Bin with SHA-256 {sha256} on volume {volumeName.TrimEnd('\\')} at {meta.DeletionTimestamp:yyyy-MM-dd HH:mm:ss} UTC.",
+                                        WhatIsProven = $"A deleted archive containing verified cheat bytecode was recovered from the Recycle Bin with SHA-256 {sha256} on volume {volumeName.TrimEnd('\\')} at {ForensicTimeFormatter.FormatIstDateTime(meta.DeletionTimestamp)}.",
                                         WhatIsNotProven = "Does not prove the cheat was executed or active during the Minecraft session without independent execution telemetry.",
                                         Limitations = "Artifact presence in Recycle Bin proves possession and deletion on disk. Does not establish execution during any match.",
                                         RecommendedReview = "Review Prefetch and BAM execution records to check if execution occurred prior to deletion."
@@ -1055,7 +1068,7 @@ public class FileDiscoveryScanner
                     FilePath = dirPath,
                     ObservedTimestamp = latestWriteUtc ?? Directory.GetLastWriteTimeUtc(dirPath),
                     IsInScanWindow = false,
-                    Interpretation = $"Persistent configuration directory for '{clientName}' exists at '{dirPath}' containing {fileCount} file(s) (latest write: {(latestWriteUtc ?? Directory.GetLastWriteTimeUtc(dirPath)):yyyy-MM-dd HH:mm:ss} UTC).",
+                    Interpretation = $"Persistent configuration directory for '{clientName}' exists at '{dirPath}' containing {fileCount} file(s) (latest write: {ForensicTimeFormatter.FormatIstDateTime(latestWriteUtc ?? Directory.GetLastWriteTimeUtc(dirPath))}).",
                     TechnicalExplanation = "Self-destructing or uninstalled clients frequently delete their primary executable/JAR while leaving profile settings directories behind.",
                     AlternativeLegitimateExplanations = "Historical remnant from a previous OS/mod test or older singleplayer experiment.",
                     WhatIsProven = $"Directory '{dirPath}' with {fileCount} configuration file(s) exists on disk.",

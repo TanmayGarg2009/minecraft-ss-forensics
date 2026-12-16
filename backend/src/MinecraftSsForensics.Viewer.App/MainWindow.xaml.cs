@@ -99,7 +99,7 @@ public partial class MainWindow : Window
         }
 
         TxtReportId.Text = $"Report ID: {report.ReportId} ({report.ScanMode} SCAN)";
-        TxtReportMeta.Text = $"Target OS: {report.TargetSystem.OsName} ({report.TargetSystem.Architecture}) | Scanned: {report.ScanStartedAt:yyyy-MM-dd HH:mm:ss} UTC | Policy: {report.PolicyEvaluation.AppliedGamemode}";
+        TxtReportMeta.Text = $"Target OS: {report.TargetSystem.OsName} ({report.TargetSystem.Architecture}) | Scanned: {ForensicTimeFormatter.FormatIstDateTime(report.ScanStartedAt)} | Policy: {report.PolicyEvaluation.AppliedGamemode}";
 
         // 2. Metrics Counters
         TxtCountChecks.Text = report.SummaryCounts.TotalChecks.ToString();

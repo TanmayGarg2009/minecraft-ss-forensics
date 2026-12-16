@@ -119,7 +119,7 @@ public static class MarkdownExporter
             {
                 string procStr = f.TargetProcessId.HasValue ? $"PID {f.TargetProcessId} ({f.TargetProcessName})" : "None";
                 string pathStr = !string.IsNullOrEmpty(f.GetRedactedPath()) ? $"`{Path.GetFileName(f.GetRedactedPath())}`" : "-";
-                string timeStr = f.ObservedTimestamp.HasValue ? f.ObservedTimestamp.Value.ToString("yyyy-MM-dd HH:mm") : "-";
+                string timeStr = f.ObservedTimestamp.HasValue ? ForensicTimeFormatter.FormatIstDateTime(f.ObservedTimestamp.Value) : "-";
                 if (f.IsInScanWindow) timeStr += " (Active)";
 
                 string interp = CleanCell(!string.IsNullOrEmpty(f.Interpretation) ? f.Interpretation : f.TechnicalExplanation);

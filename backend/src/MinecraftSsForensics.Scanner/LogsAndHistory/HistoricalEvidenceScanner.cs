@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
+using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.LogsAndHistory;
 
@@ -163,12 +164,23 @@ public class HistoricalEvidenceScanner
                 foreach (var pf in pfFiles)
                 {
                     string nameUpper = pf.Name.ToUpperInvariant();
-                    bool isJavaOrMinecraft = nameUpper.Contains("JAVA") || nameUpper.Contains("MINECRAFT");
+                    bool isJavaOrMinecraft = nameUpper.Contains("JAVA") || nameUpper.Contains("MINECRAFT") ||
+                        nameUpper.Contains("SKLAUNCHER") || nameUpper.Contains("MODRINTH") ||
+                        nameUpper.Contains("PRISM") || nameUpper.Contains("FEATHER") ||
+                        nameUpper.Contains("LUNAR") || nameUpper.Contains("BADLION");
+
+                    bool isWiperOrMacroTool =
+                        nameUpper.StartsWith("FSUTIL") || nameUpper.StartsWith("VSSADMIN") ||
+                        nameUpper.StartsWith("WEVTUTIL") || nameUpper.StartsWith("CIPHER") ||
+                        nameUpper.StartsWith("SDELETE") || nameUpper.StartsWith("BLEACHBIT") ||
+                        nameUpper.StartsWith("AUTOHOTKEY") || nameUpper.StartsWith("SUBST") ||
+                        nameUpper.StartsWith("IMDISK") || nameUpper.StartsWith("OSFMOUNT") ||
+                        nameUpper.StartsWith("VERACRYPT");
 
                     var cheatMatch = CheatDetectionDatabase.Signatures.FirstOrDefault(s =>
                         s.KnownFileNames.Any(k => nameUpper.StartsWith(Path.GetFileNameWithoutExtension(k).ToUpperInvariant())));
 
-                    if (isJavaOrMinecraft || cheatMatch != null)
+                    if (isJavaOrMinecraft || isWiperOrMacroTool || cheatMatch != null)
                     {
                         // Parse MAM compressed or uncompressed prefetch header
                         var parsed = PrefetchParser.ParsePrefetchFile(pf.FullName);
@@ -184,22 +196,27 @@ public class HistoricalEvidenceScanner
                             {
                                 desc = $"Prefetch execution matching cheat '{cheatMatch.Name}' (Run Count: {parsed.RunCount}, Compression: {parsed.CompressionType})";
                             }
+                            else if (isWiperOrMacroTool)
+                            {
+                                desc = $"Prefetch anti-forensic / mount / macro tool execution: {pf.Name} (Run Count: {parsed.RunCount})";
+                            }
                             else
                             {
                                 desc = $"Prefetch execution record: {pf.Name} (Run Count: {parsed.RunCount})";
                             }
 
-                            // Inspect referenced modules for injected hooks
+                            // Inspect ALL referenced modules/files inside Prefetch against full CheatDetectionDatabase
                             if (parsed.LoadedFilesAndModules.Count > 0)
                             {
-                                var suspiciousRef = parsed.LoadedFilesAndModules.FirstOrDefault(m =>
-                                    m.Contains("vape", StringComparison.OrdinalIgnoreCase) ||
-                                    m.Contains("slinky", StringComparison.OrdinalIgnoreCase) ||
-                                    m.Contains("doomsday", StringComparison.OrdinalIgnoreCase));
-
-                                if (suspiciousRef != null)
+                                foreach (string loaded in parsed.LoadedFilesAndModules)
                                 {
-                                    desc += $" • References suspicious module: {suspiciousRef}";
+                                    var modCheat = CheatDetectionDatabase.MatchFileName(loaded);
+                                    string? modInd = modCheat == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(loaded) : null;
+                                    if (modCheat != null || modInd != null)
+                                    {
+                                        desc += $" • References suspicious module: {loaded} ({modCheat?.Name ?? modInd})";
+                                        break;
+                                    }
                                 }
                             }
 
@@ -572,20 +589,52 @@ public class HistoricalEvidenceScanner
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        string sysDrive = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows))?.TrimEnd('\\') ?? "C:";
+        var drivesToScan = new List<string>();
+        try
+        {
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                if (d.DriveType == DriveType.Fixed && d.IsReady &&
+                    string.Equals(d.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase))
+                {
+                    drivesToScan.Add(d.Name.TrimEnd('\\'));
+                }
+            }
+        }
+        catch { }
+
+        if (drivesToScan.Count == 0)
+        {
+            string sysDrive = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows))?.TrimEnd('\\') ?? "C:";
+            drivesToScan.Add(sysDrive);
+        }
+
+        string primaryDrive = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows))?.TrimEnd('\\') ?? "C:";
+
+        foreach (string volumeDrive in drivesToScan.Distinct(StringComparer.OrdinalIgnoreCase).Take(4))
+        {
+            ScanSingleVolumeUsnJournal(volumeDrive, string.Equals(volumeDrive, primaryDrive, StringComparison.OrdinalIgnoreCase), records);
+        }
+    }
+
+    private static void ScanSingleVolumeUsnJournal(string sysDrive, bool isPrimarySystemVolume, List<HistoricalArtifactRecord> records)
+    {
         IntPtr hVol = CreateFileW(@"\\.\" + sysDrive, 0x80000000u /* GENERIC_READ */, 7 /* RW|D */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0, IntPtr.Zero);
         if (hVol == IntPtr.Zero || hVol == new IntPtr(-1))
         {
-            int err = Marshal.GetLastWin32Error();
-            records.Add(new HistoricalArtifactRecord
+            if (isPrimarySystemVolume)
             {
-                Source = "UsnJournal",
-                Path = sysDrive,
-                HasAccessDenied = err == 5,
-                LimitationNote = err == 5
-                    ? $"NTFS USN Journal inspection on {sysDrive} requires Administrator privileges."
-                    : $"Unable to open {sysDrive} volume handle for USN Journal read (Win32 {err})."
-            });
+                int err = Marshal.GetLastWin32Error();
+                records.Add(new HistoricalArtifactRecord
+                {
+                    Source = "UsnJournal",
+                    Path = sysDrive,
+                    HasAccessDenied = err == 5,
+                    LimitationNote = err == 5
+                        ? $"NTFS USN Journal inspection on {sysDrive} requires Administrator privileges."
+                        : $"Unable to open {sysDrive} volume handle for USN Journal read (Win32 {err})."
+                });
+            }
             return;
         }
 
@@ -602,38 +651,45 @@ public class HistoricalEvidenceScanner
         {
             if (!DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, IntPtr.Zero, 0, queryPtr, Marshal.SizeOf<USN_JOURNAL_DATA_V0>(), out _, IntPtr.Zero))
             {
-                int err = Marshal.GetLastWin32Error();
-                if (err == 1179) // ERROR_JOURNAL_NOT_ACTIVE
+                if (isPrimarySystemVolume)
                 {
-                    records.Add(new HistoricalArtifactRecord
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 1179) // ERROR_JOURNAL_NOT_ACTIVE
                     {
-                        Source = "UsnJournal",
-                        Path = sysDrive,
-                        Description = $"NTFS USN Journal on {sysDrive} is INACTIVE / disabled (possible fsutil usn deleteJournal).",
-                        IsDeletedIndicator = true
-                    });
-                }
-                else
-                {
-                    records.Add(new HistoricalArtifactRecord
+                        records.Add(new HistoricalArtifactRecord
+                        {
+                            Source = "UsnJournal",
+                            Path = sysDrive,
+                            Description = $"NTFS USN Journal on {sysDrive} is INACTIVE / disabled (possible fsutil usn deleteJournal).",
+                            IsDeletedIndicator = true
+                        });
+                    }
+                    else
                     {
-                        Source = "UsnJournal",
-                        Path = sysDrive,
-                        HasAccessDenied = err == 5,
-                        LimitationNote = $"USN Journal query unavailable on {sysDrive} (Win32 {err})."
-                    });
+                        records.Add(new HistoricalArtifactRecord
+                        {
+                            Source = "UsnJournal",
+                            Path = sysDrive,
+                            HasAccessDenied = err == 5,
+                            LimitationNote = $"USN Journal query unavailable on {sysDrive} (Win32 {err})."
+                        });
+                    }
                 }
                 return;
             }
 
             var journal = Marshal.PtrToStructure<USN_JOURNAL_DATA_V0>(queryPtr);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            DateTime cutoffUtc = DateTime.UtcNow.AddMinutes(-45);
+            DateTime cheatCutoffUtc = DateTime.UtcNow.AddDays(-10);
+            DateTime burstCutoffUtc = DateTime.UtcNow.AddMinutes(-45);
             DateTime approxBootUtc = DateTime.UtcNow.AddMilliseconds(-Environment.TickCount64);
             DateTime? earliestTimestampSeen = null;
+            DateTime? latestCheatEventUtc = null;
+            DateTime? latestBurstEventUtc = null;
 
             int relevantDeleteBurst = 0;
             var matchedDeletedCheats = new List<string>();
+            var matchedRawFileNames = new List<string>();
             var readParams = new READ_USN_JOURNAL_DATA_V0
             {
                 StartUsn = journal.FirstUsn,
@@ -645,7 +701,7 @@ public class HistoricalEvidenceScanner
             };
 
             byte[] managed = new byte[256 * 1024];
-            for (int iter = 0; iter < 400 && sw.ElapsedMilliseconds < 750; iter++)
+            for (int iter = 0; iter < 500 && sw.ElapsedMilliseconds < 700; iter++)
             {
                 Marshal.StructureToPtr(readParams, readInPtr, false);
                 if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, readInPtr, Marshal.SizeOf<READ_USN_JOURNAL_DATA_V0>(), outBufPtr, 256 * 1024, out int bytesRet, IntPtr.Zero))
@@ -677,20 +733,49 @@ public class HistoricalEvidenceScanner
                             DateTime tsUtc = DateTime.FromFileTimeUtc(fileTime);
                             earliestTimestampSeen ??= tsUtc;
 
-                            if (tsUtc >= cutoffUtc)
+                            string name = Encoding.Unicode.GetString(managed, offset + nameOff, nameLen);
+                            bool isMonitoredExt =
+                                name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) ||
+                                name.EndsWith(".lua", StringComparison.OrdinalIgnoreCase);
+
+                            if (isMonitoredExt && tsUtc >= burstCutoffUtc)
                             {
-                                string name = Encoding.Unicode.GetString(managed, offset + nameOff, nameLen);
-                                if (name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase) ||
-                                    name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
-                                    name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-                                    name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
-                                    name.EndsWith(".bat", StringComparison.OrdinalIgnoreCase) ||
-                                    name.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase))
+                                relevantDeleteBurst++;
+                                if (latestBurstEventUtc == null || tsUtc > latestBurstEventUtc)
+                                    latestBurstEventUtc = tsUtc;
+                            }
+
+                            if (tsUtc >= cheatCutoffUtc)
+                            {
+                                bool isArchiveScriptOrTemp = isMonitoredExt ||
+                                    name.EndsWith(".hta", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".rar", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                                    name.EndsWith(".dat", StringComparison.OrdinalIgnoreCase) ||
+                                    !name.Contains('.');
+
+                                if (isArchiveScriptOrTemp)
                                 {
-                                    relevantDeleteBurst++;
                                     var sig = CheatDetectionDatabase.MatchFileName(name);
-                                    if (sig != null && matchedDeletedCheats.Count < 10 && !matchedDeletedCheats.Contains($"{name} ({sig.Name})"))
-                                        matchedDeletedCheats.Add($"{name} ({sig.Name})");
+                                    if (sig != null)
+                                    {
+                                        if (latestCheatEventUtc == null || tsUtc > latestCheatEventUtc)
+                                            latestCheatEventUtc = tsUtc;
+                                        if (matchedDeletedCheats.Count < 10 && !matchedDeletedCheats.Contains($"{name} ({sig.Name})"))
+                                        {
+                                            matchedDeletedCheats.Add($"{name} ({sig.Name})");
+                                            matchedRawFileNames.Add(name);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -703,7 +788,8 @@ public class HistoricalEvidenceScanner
                 readParams.StartUsn = nextUsn;
             }
 
-            if (earliestTimestampSeen.HasValue &&
+            if (isPrimarySystemVolume &&
+                earliestTimestampSeen.HasValue &&
                 earliestTimestampSeen.Value > approxBootUtc.AddMinutes(5) &&
                 journal.NextUsn - journal.FirstUsn < 1024 * 1024)
             {
@@ -712,30 +798,32 @@ public class HistoricalEvidenceScanner
                     Source = "UsnJournal",
                     Path = sysDrive,
                     Timestamp = earliestTimestampSeen,
-                    Description = $"NTFS USN Journal on {sysDrive} starts post-boot at {earliestTimestampSeen:yyyy-MM-dd HH:mm:ss} UTC (<1 MB active span); possible recent journal deletion/recreation.",
+                    Description = $"NTFS USN Journal on {sysDrive} starts post-boot at {ForensicTimeFormatter.FormatIstDateTime(earliestTimestampSeen.Value)} (<1 MB active span); possible recent journal deletion/recreation.",
                     IsDeletedIndicator = true
                 });
             }
 
             if (matchedDeletedCheats.Count > 0)
             {
+                DateTime eventTime = latestCheatEventUtc ?? DateTime.UtcNow;
                 records.Add(new HistoricalArtifactRecord
                 {
                     Source = "UsnJournal",
-                    Path = sysDrive,
-                    Timestamp = DateTime.UtcNow,
-                    Description = $"USN Journal recorded recent deletion/rename events matching known cheat filenames: {string.Join(", ", matchedDeletedCheats)}.",
+                    Path = $"{sysDrive}\\ ({string.Join(", ", matchedRawFileNames.Take(4))})",
+                    Timestamp = eventTime,
+                    Description = $"USN Journal on {sysDrive} recorded deletion/rename events within last 10 days (latest {ForensicTimeFormatter.FormatIstDateTime(eventTime)}) matching known cheats: {string.Join(", ", matchedDeletedCheats)}.",
                     IsDeletedIndicator = true
                 });
             }
             else if (relevantDeleteBurst >= 20)
             {
+                DateTime burstTime = latestBurstEventUtc ?? DateTime.UtcNow;
                 records.Add(new HistoricalArtifactRecord
                 {
                     Source = "UsnJournal",
                     Path = sysDrive,
-                    Timestamp = DateTime.UtcNow,
-                    Description = $"USN Journal recorded {relevantDeleteBurst} recent .pf/.jar/.exe/.dll/script deletions in the last 45 minutes.",
+                    Timestamp = burstTime,
+                    Description = $"USN Journal recorded {relevantDeleteBurst} recent .pf/.jar/.exe/.dll/script deletions in the last 45 minutes (latest {ForensicTimeFormatter.FormatIstDateTime(burstTime)}).",
                     IsDeletedIndicator = true
                 });
             }

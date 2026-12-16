@@ -25,8 +25,8 @@ public static class TxtReportExporter
         sb.AppendLine($"Report ID        : {report.ReportId}");
         sb.AppendLine($"Schema Version   : {report.SchemaVersion} | Scanner: {report.ScannerVersion}");
         sb.AppendLine($"OS / Arch        : {report.TargetSystem.OsName} ({report.TargetSystem.Architecture})");
-        sb.AppendLine($"Started (UTC)    : {report.ScanStartedAt:yyyy-MM-dd HH:mm:ss} UTC");
-        sb.AppendLine($"Completed (UTC)  : {report.ScanCompletedAt:yyyy-MM-dd HH:mm:ss} UTC ({report.ScanDurationMs} ms)");
+        sb.AppendLine($"Started (IST)    : {ForensicTimeFormatter.FormatIstDateTime(report.ScanStartedAt)}");
+        sb.AppendLine($"Completed (IST)  : {ForensicTimeFormatter.FormatIstDateTime(report.ScanCompletedAt)} ({report.ScanDurationMs} ms)");
         sb.AppendLine($"Policy           : {report.PolicyEvaluation.AppliedGamemode} ({report.PolicyEvaluation.AppliedPolicyName} v{report.PolicyEvaluation.AppliedPolicyVersion})");
         sb.AppendLine($"Integrity Seal   : {report.ReportIntegrityHash}");
         sb.AppendLine();
@@ -76,7 +76,7 @@ public static class TxtReportExporter
                 if (f.ProcessId.HasValue)
                     sb.AppendLine($"    Process          : {f.ProcessName ?? "unknown"} (PID {f.ProcessId})");
                 if (f.ObservedTimestamp.HasValue)
-                    sb.AppendLine($"    Timestamp (UTC)  : {f.ObservedTimestamp.Value:yyyy-MM-dd HH:mm:ss} UTC");
+                    sb.AppendLine($"    Timestamp (IST)  : {ForensicTimeFormatter.FormatIstDateTime(f.ObservedTimestamp.Value)}");
                 if (!string.IsNullOrWhiteSpace(f.Interpretation))
                     sb.AppendLine($"    What Was Found   : {f.Interpretation}");
                 if (!string.IsNullOrWhiteSpace(f.WhatIsProven))

@@ -740,4 +740,133 @@ public class V31ForensicEnhancementsTests : IDisposable
         Assert.Equal("Very High", corroboratedResult.Band);
         Assert.Contains("not running during scan", corroboratedResult.Summary, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public void ForensicTimeFormatter_FormatsUtcTimestampsIn12HourIst()
+    {
+        var afternoonUtc = new DateTimeOffset(2026, 12, 16, 7, 35, 10, TimeSpan.Zero); // 1:05:10 PM IST
+        string formattedPm = ForensicTimeFormatter.FormatIstDateTime(afternoonUtc);
+        Assert.Contains("1:05:10 PM IST", formattedPm);
+
+        var nightUtc = new DateTimeOffset(2026, 12, 16, 18, 32, 51, TimeSpan.Zero); // 2026-12-17 12:02:51 AM IST
+        string formattedAm = ForensicTimeFormatter.FormatIstDateTime(nightUtc);
+        Assert.Equal("2026-12-17 12:02:51 AM IST", formattedAm);
+    }
+
+    [Fact]
+    public void CheatingLikelihood_DeletedCheatHistoryWithin10Days_ScoresAbove80Percent()
+    {
+        DateTimeOffset scanTime = new(2026, 12, 16, 19, 15, 0, TimeSpan.Zero);
+        var report = new StandaloneReport
+        {
+            ScanStartedAt = scanTime,
+            Verdict = new InvestigationVerdict { OverallAssessment = InvestigationVerdict.ProhibitedArtifactNotActive }
+        };
+
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "REG-DIALOG-MRU-CHEAT",
+            FindingTitle = "File Open/Save Dialog Trace: Prestige Client",
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "FILE-RECENT-LNK-CHEAT",
+            FindingTitle = "Windows Recent Shortcut References Cheat Name: prestige-0.1.0",
+            FilePath = @"C:\Users\Player\AppData\Roaming\Microsoft\Windows\Recent\prestige-0.1.0.lnk",
+            ObservedTimestamp = scanTime.AddDays(-7),
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "HIST-USN-DELETION-TRACE",
+            FindingTitle = "USN Journal Records Deletion of Cheat-Named File",
+            ObservedTimestamp = scanTime.AddHours(-2),
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.FileDeletion
+        });
+
+        var result = CheatingLikelihoodCalculator.Evaluate(report, false);
+        Assert.True(result.ScorePercent >= 82, $"Expected >= 82%, got {result.ScorePercent}%");
+        Assert.Equal("Very High", result.Band);
+        Assert.Contains("within 10 days", result.Summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BrowserHistoryScanner_ParsesChromiumDownloadsTableForCheatDownloads()
+    {
+        string chromeHist = Path.Combine(_workspace, "History");
+        using (var conn = new SqliteConnection($"Data Source={chromeHist}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+                CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, current_path TEXT, tab_url TEXT, start_time INTEGER);";
+            cmd.ExecuteNonQuery();
+
+            long webkitUs = (DateTimeOffset.UtcNow.ToFileTime() / 10L);
+            cmd.CommandText = $"INSERT INTO downloads (target_path, current_path, tab_url, start_time) VALUES ('C:\\\\Users\\\\Player\\\\Downloads\\\\prestige-0.1.0.jar', '', 'https://cdn.example/dl', {webkitUs});";
+            cmd.ExecuteNonQuery();
+        }
+
+        var items = new List<BrowserHistoryItem>();
+        var findings = new List<FindingRecord>();
+        var scanner = new BrowserHistoryScanner();
+
+        bool ok = scanner.QueryChromiumSqlite("Google Chrome", chromeHist, items, findings, out string err);
+
+        Assert.True(ok, err);
+        Assert.Contains(findings, f => f.RuleId == "BROWSER-CHEAT-DOWNLOAD" && f.Severity == Severity.Critical);
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_DetectsLauncherProfileJavaAgentOverride()
+    {
+        string instDir = Path.Combine(_workspace, "OfflineAgentProfile");
+        Directory.CreateDirectory(instDir);
+
+        var engine = new StandaloneScannerEngine(installationDiscoveryOverride: () => new List<DiscoveredInstallation>
+        {
+            new DiscoveredInstallation
+            {
+                InstanceId = "agent-inst",
+                Name = "Custom Agent Profile",
+                LauncherType = "Official Launcher",
+                GameDirectory = instDir,
+                ModsPath = Path.Combine(instDir, "mods"),
+                ConfigPath = Path.Combine(instDir, "config"),
+                LogsPath = Path.Combine(instDir, "logs"),
+                DiscoverySource = "launcher_profiles.json",
+                DirectoryExists = true,
+                IsAccessible = true,
+                ConfiguredJavaArgs = new List<string> { "-Xmx2G -javaagent:C:\\Users\\Public\\prestige-agent.jar" }
+            }
+        });
+
+        var consent = new ConsentScopeConfig
+        {
+            ConsentGiven = true,
+            InspectMinecraftMods = false,
+            InspectProcessesAndModules = false,
+            InspectExecutionArtifacts = false,
+            InspectRegistryArtifacts = false,
+            InspectUsbHistory = false,
+            InspectFileDiscovery = false,
+            InspectServicesAndDrivers = false,
+            InspectAntiForensics = false,
+            InspectDnsCache = false
+        };
+
+        var report = await engine.ExecuteScanAsync(consent, policy: new ModPolicyRegistry().GetPolicy("all"));
+
+        Assert.Contains(report.Findings, f =>
+            f.RuleId == "LAUNCHER-JVM-AGENT-CONFIG" &&
+            f.Severity == Severity.Critical);
+    }
 }

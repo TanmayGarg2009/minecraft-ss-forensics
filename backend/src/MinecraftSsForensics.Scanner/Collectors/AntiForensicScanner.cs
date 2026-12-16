@@ -96,7 +96,7 @@ public class AntiForensicScanner
                     EvidenceSource = "Registry:PrefetchParameters",
                     ObservedTimestamp = lastWriteUtc,
                     Interpretation = modifiedPostBoot
-                        ? $"EnablePrefetcher is 0 and PrefetchParameters key was modified at {lastWriteUtc:yyyy-MM-dd HH:mm:ss} UTC (after boot ~{approxBootUtc:yyyy-MM-dd HH:mm:ss} UTC)."
+                        ? $"EnablePrefetcher is 0 and PrefetchParameters key was modified at {ForensicTimeFormatter.FormatIstDateTime(lastWriteUtc)} (after boot ~{ForensicTimeFormatter.FormatIstDateTime(approxBootUtc)})."
                         : "Windows Prefetch logging is disabled in registry (EnablePrefetcher = 0).",
                     AlternativeLegitimateExplanations = "SSD optimization scripts, Windows tuning presets (debloaters), or custom OS image.",
                     WhatIsProven = "EnablePrefetcher registry value equals 0.",
@@ -260,7 +260,7 @@ public class AntiForensicScanner
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
                         EvidenceSource = $"EventLog:{logName}",
                         ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
-                        Interpretation = $"{title} recorded at {(tc.HasValue ? tc.Value.ToString("yyyy-MM-dd HH:mm:ss") + " UTC" : "unknown time")}.",
+                        Interpretation = $"{title} recorded at {(tc.HasValue ? ForensicTimeFormatter.FormatIstDateTime(tc.Value) : "unknown time")}.",
                         AlternativeLegitimateExplanations = "Administrative troubleshooting, disk cleanup, or log rotation maintenance.",
                         WhatIsProven = $"Windows Event Log '{logName}' contains an official record for Event ID {rec.Id}.",
                         WhatIsNotProven = "Event log clear does not identify specific cleared software entries.",
@@ -323,7 +323,7 @@ public class AntiForensicScanner
                             DetectionMethod = DetectionMethod.HistoricalArtifact,
                             EvidenceSource = "EventLog:Security",
                             ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
-                            Interpretation = $"System clock shifted by {deltaSecs / 60.0:F1} minutes ({prev:yyyy-MM-dd HH:mm:ss}Z -> {next:yyyy-MM-dd HH:mm:ss}Z).",
+                            Interpretation = $"System clock shifted by {deltaSecs / 60.0:F1} minutes ({ForensicTimeFormatter.FormatIstDateTime(prev)} -> {ForensicTimeFormatter.FormatIstDateTime(next)}).",
                             AlternativeLegitimateExplanations = "Dual-boot UTC/local RTC correction, VM clock resync, or manual timezone change.",
                             WhatIsProven = "Security Event 4616 recorded a non-trivial clock change by non-W32Time process.",
                             WhatIsNotProven = "Does not establish intentional timeline manipulation without corroboration.",

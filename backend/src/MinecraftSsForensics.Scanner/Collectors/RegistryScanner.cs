@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
@@ -35,7 +36,8 @@ public class RegistryScanner
             ScanJumpLists(records, findings);
             ScanRecentShortcuts(records, findings);
             ScanRunKeys(records);
-            ScanRecentDocs(records);
+            ScanRecentDocs(records, findings);
+            ScanTypedPathsAndSubstDrives(records, findings);
         }
         catch { /* Fallback */ }
 
@@ -80,7 +82,7 @@ public class RegistryScanner
                                 }
                             }
 
-                            string valDataDesc = $"Run Count: {runCount}" + (lastExecution.HasValue ? $", Last Executed: {lastExecution:yyyy-MM-dd HH:mm:ss} UTC" : "");
+                            string valDataDesc = $"Run Count: {runCount}" + (lastExecution.HasValue ? $", Last Executed: {ForensicTimeFormatter.FormatIstDateTime(lastExecution.Value)}" : "");
 
                             records.Add(new RegistryEvidenceItem
                             {
@@ -92,7 +94,9 @@ public class RegistryScanner
 
                             if (isCheatMatch)
                             {
-                                string clusterId = "CLUSTER-" + sig!.Name.ToLowerInvariant().Replace(" ", "-");
+                                bool highRiskClient = sig!.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                                    sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
+                                string clusterId = "CLUSTER-" + sig.Name.ToLowerInvariant().Replace(" ", "-");
                                 findings.Add(new FindingRecord
                                 {
                                     RuleId = "REG-USERASSIST-CHEAT",
@@ -100,8 +104,8 @@ public class RegistryScanner
                                     FindingTitle = $"UserAssist Execution Record: {sig.Name}",
                                     Category = FindingCategory.RegistryArtifact,
                                     EvidenceCategory = EvidenceCategory.Historical,
-                                    Classification = FindingClassification.StrongIndicator,
-                                    Severity = Severity.Medium,
+                                    Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                                    Severity = highRiskClient ? Severity.Critical : Severity.Medium,
                                     EvidenceStrength = EvidenceStrength.Strong,
                                     Confidence = ConfidenceLevel.High,
                                     DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -112,9 +116,9 @@ public class RegistryScanner
                                     ObservedTimestamp = lastExecution,
                                     IsInScanWindow = false,
                                     EvidenceClusterId = clusterId,
-                                    Interpretation = $"Decoded UserAssist ROT13 registry entry '{decodedName}' proves GUI launch of '{sig.Name}'. Run Count: {runCount}." + (lastExecution.HasValue ? $" Last Executed: {lastExecution:yyyy-MM-dd HH:mm:ss} UTC." : ""),
+                                    Interpretation = $"Decoded UserAssist ROT13 registry entry '{decodedName}' proves GUI launch of '{sig.Name}'. Run Count: {runCount}." + (lastExecution.HasValue ? $" Last Executed: {ForensicTimeFormatter.FormatIstDateTime(lastExecution.Value)}." : ""),
                                     TechnicalExplanation = $"Decoded UserAssist ROT13 registry entry '{decodedName}' matches known cheat identifier '{sig.Name}'. " +
-                                        $"Recorded Run Count: {runCount}. " + (lastExecution.HasValue ? $"Last Executed: {lastExecution:yyyy-MM-dd HH:mm:ss} UTC." : ""),
+                                        $"Recorded Run Count: {runCount}. " + (lastExecution.HasValue ? $"Last Executed: {ForensicTimeFormatter.FormatIstDateTime(lastExecution.Value)}." : ""),
                                     WhyItMatters = "Proves this executable was launched on this Windows user account via the graphical desktop interface.",
                                     AlternativeLegitimateExplanations = "Does not prove execution during the competitive Minecraft match session unless correlated with session timestamps.",
                                     WhatIsProven = "The application was executed via Windows Explorer interface on this machine.",
@@ -167,6 +171,8 @@ public class RegistryScanner
 
                         if (sig != null)
                         {
+                            bool highRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                                sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                             string clusterId = "CLUSTER-" + sig.Name.ToLowerInvariant().Replace(" ", "-");
                             findings.Add(new FindingRecord
                             {
@@ -175,8 +181,8 @@ public class RegistryScanner
                                 FindingTitle = $"Program Compatibility Record: {sig.Name}",
                                 Category = FindingCategory.RegistryArtifact,
                                 EvidenceCategory = EvidenceCategory.Historical,
-                                Classification = FindingClassification.StrongIndicator,
-                                Severity = Severity.Medium,
+                                Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                                Severity = highRiskClient ? Severity.Critical : Severity.Medium,
                                 EvidenceStrength = EvidenceStrength.Strong,
                                 Confidence = ConfidenceLevel.High,
                                 DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -224,41 +230,84 @@ public class RegistryScanner
         catch { /* Non-fatal */ }
     }
 
-    private void ScanRecentDocs(List<RegistryEvidenceItem> records)
+    private void ScanRecentDocs(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
-        try
+        string[] subKeys =
         {
-            using var recentKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.jar");
-            if (recentKey != null)
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.jar",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.exe",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.dll",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.ahk",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.lua",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.zip",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.rar",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs\.7z",
+            @"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs"
+        };
+
+        var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string regPath in subKeys)
+        {
+            try
             {
+                using var recentKey = Registry.CurrentUser.OpenSubKey(regPath);
+                if (recentKey == null) continue;
+
                 foreach (string valName in recentKey.GetValueNames())
                 {
-                    if (valName != "MRUListEx")
-                    {
-                        string fileName = valName;
-                        if (recentKey.GetValue(valName) is byte[] bytes && bytes.Length > 2)
-                        {
-                            // In RecentDocs, the binary data begins with a UTF-16LE null-terminated filename
-                            string decoded = Encoding.Unicode.GetString(bytes);
-                            int nullIdx = decoded.IndexOf('\0');
-                            if (nullIdx > 0)
-                            {
-                                fileName = decoded[..nullIdx];
-                            }
-                        }
+                    if (valName == "MRUListEx") continue;
 
-                        records.Add(new RegistryEvidenceItem
+                    string fileName = valName;
+                    if (recentKey.GetValue(valName) is byte[] bytes && bytes.Length > 2)
+                    {
+                        string decoded = Encoding.Unicode.GetString(bytes);
+                        int nullIdx = decoded.IndexOf('\0');
+                        if (nullIdx > 0)
+                            fileName = decoded[..nullIdx];
+                    }
+
+                    if (string.IsNullOrWhiteSpace(fileName) || IsCrossPlatformBuildName(fileName)) continue;
+
+                    records.Add(new RegistryEvidenceItem
+                    {
+                        KeyPath = $@"HKCU\...\{regPath.Split('\\')[^1]}",
+                        ValueName = valName,
+                        ValueData = fileName,
+                        Significance = $"Recent file interaction: {fileName}"
+                    });
+
+                    var sig = CheatDetectionDatabase.MatchFileName(fileName);
+                    if (sig != null && seenFiles.Add(fileName))
+                    {
+                        bool highRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                            sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
+                        findings.Add(new FindingRecord
                         {
-                            KeyPath = @"HKCU\...\Explorer\RecentDocs\.jar",
-                            ValueName = valName,
-                            ValueData = fileName,
-                            Significance = $"Recent JAR file interaction: {fileName}"
+                            RuleId = "REG-RECENTDOCS-CHEAT",
+                            DetectionName = $"Windows RecentDocs Traces Cheat File: {fileName}",
+                            FindingTitle = $"Windows RecentDocs Traces Cheat File: {sig.Name} ({fileName})",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                            Severity = highRiskClient ? Severity.Critical : Severity.Medium,
+                            EvidenceStrength = highRiskClient ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = $"Registry ({regPath.Split('\\')[^1]})",
+                            FilePath = fileName,
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows Explorer RecentDocs retains interaction record for '{fileName}' matching '{sig.Name}'.",
+                            AlternativeLegitimateExplanations = "File was opened or previewed earlier in Windows Explorer.",
+                            WhatIsProven = $"RecentDocs registry MRU recorded interaction with '{fileName}'.",
+                            WhatIsNotProven = "RecentDocs interaction does not establish live injection during gameplay.",
+                            RecommendedReview = "Correlate with USN deletions, Recycle Bin, and Recent shortcuts."
                         });
                     }
                 }
             }
+            catch { /* Non-fatal */ }
         }
-        catch { /* Non-fatal */ }
     }
 
     private void ScanMuiCacheAndAppCompatLayers(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
@@ -294,6 +343,8 @@ public class RegistryScanner
                             Significance = $"Windows shell/appcompat cache retains trace matching '{cheatLabel}'"
                         });
 
+                        bool highRiskClient = sig != null && sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                            sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                         findings.Add(new FindingRecord
                         {
                             RuleId = "REG-MUICACHE-CHEAT",
@@ -301,8 +352,8 @@ public class RegistryScanner
                             FindingTitle = $"Windows Shell/AppCompat Execution Trace: {cheatLabel}",
                             Category = FindingCategory.RegistryArtifact,
                             EvidenceCategory = EvidenceCategory.Historical,
-                            Classification = FindingClassification.StrongIndicator,
-                            Severity = Severity.Medium,
+                            Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                            Severity = highRiskClient ? Severity.Critical : Severity.Medium,
                             EvidenceStrength = EvidenceStrength.Moderate,
                             Confidence = ConfidenceLevel.High,
                             DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -389,6 +440,8 @@ public class RegistryScanner
                     if (sig != null || memInd != null)
                     {
                         string matched = sig?.Name ?? memInd!;
+                        bool highRiskClient = sig != null && sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                            sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                         records.Add(new RegistryEvidenceItem
                         {
                             KeyPath = @"HKCU\...\Explorer\RunMRU",
@@ -396,6 +449,55 @@ public class RegistryScanner
                             ValueData = cmd,
                             Significance = $"Win+R RunMRU entry matched '{matched}'"
                         });
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "REG-RUNMRU-CHEAT",
+                            DetectionName = $"Win+R RunMRU Command References Cheat Tool: {matched}",
+                            FindingTitle = $"Win+R RunMRU Command References Cheat Tool: {matched}",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                            Severity = highRiskClient ? Severity.Critical : Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = "Registry (RunMRU)",
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows Run dialog history (Win+R) recorded command '{cmd}' matching '{matched}'.",
+                            AlternativeLegitimateExplanations = "File was launched or opened outside Minecraft.",
+                            WhatIsProven = $"RunMRU registry key stored command '{cmd}'.",
+                            WhatIsNotProven = "Does not establish active injection into a live Minecraft process."
+                        });
+                    }
+                    else
+                    {
+                        string lowerCmd = cmd.ToLowerInvariant();
+                        bool isEvasionCmd = lowerCmd.Contains("fsutil usn") || lowerCmd.Contains("vssadmin") ||
+                            lowerCmd.Contains("wevtutil") || lowerCmd.Contains("cipher /w") ||
+                            lowerCmd.Contains("sdelete") || lowerCmd.StartsWith("subst ") ||
+                            (lowerCmd.Contains("prefetch") && (lowerCmd.Contains("del ") || lowerCmd.Contains("remove-item")));
+                        if (isEvasionCmd)
+                        {
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "ANTIFORENSIC-RUNMRU-COMMAND",
+                                DetectionName = "Win+R RunMRU Contains Log/Disk Cleanup or Virtual Mount Command",
+                                FindingTitle = "Win+R RunMRU Contains Anti-Forensic or Virtual Mount Command",
+                                Category = FindingCategory.RegistryArtifact,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.Suspicious,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                EvidenceSource = "Registry (RunMRU)",
+                                IsInScanWindow = false,
+                                Interpretation = $"Windows Run history contains evasion/wiping command: '{cmd}'.",
+                                AlternativeLegitimateExplanations = "Manual administrative disk cleanup or drive mapping.",
+                                WhatIsProven = "Win+R RunMRU recorded the listed command string.",
+                                WhatIsNotProven = "Does not prove cheat binaries were executed."
+                            });
+                        }
                     }
                 }
             }
@@ -545,6 +647,8 @@ public class RegistryScanner
                     Significance = $"ShimCache retains historical path matching '{label}'"
                 });
 
+                bool highRiskClient = sig != null && sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                    sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                 findings.Add(new FindingRecord
                 {
                     RuleId = "REG-SHIMCACHE-CHEAT",
@@ -552,8 +656,8 @@ public class RegistryScanner
                     FindingTitle = $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}",
                     Category = FindingCategory.RegistryArtifact,
                     EvidenceCategory = EvidenceCategory.Historical,
-                    Classification = FindingClassification.StrongIndicator,
-                    Severity = Severity.Medium,
+                    Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                    Severity = highRiskClient ? Severity.Critical : Severity.Medium,
                     EvidenceStrength = EvidenceStrength.Strong,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -600,10 +704,12 @@ public class RegistryScanner
                         {
                             KeyPath = jf.Name,
                             ValueName = Path.GetFileName(pathStr),
-                            ValueData = $"{pathStr} (Modified {jf.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC)",
+                            ValueData = $"{pathStr} (Modified {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)})",
                             Significance = $"Windows Jump List references '{sig.Name}'"
                         });
 
+                        bool highRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                            sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                         findings.Add(new FindingRecord
                         {
                             RuleId = "FILE-JUMPLIST-CHEAT",
@@ -611,8 +717,8 @@ public class RegistryScanner
                             FindingTitle = $"Windows Jump List Retains Path: {Path.GetFileName(pathStr)}",
                             Category = FindingCategory.RegistryArtifact,
                             EvidenceCategory = EvidenceCategory.Historical,
-                            Classification = FindingClassification.StrongIndicator,
-                            Severity = Severity.Medium,
+                            Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                            Severity = highRiskClient ? Severity.Critical : Severity.Medium,
                             EvidenceStrength = EvidenceStrength.Moderate,
                             Confidence = ConfidenceLevel.High,
                             DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -621,7 +727,7 @@ public class RegistryScanner
                             FilePath = pathStr,
                             ObservedTimestamp = jf.LastWriteTimeUtc,
                             IsInScanWindow = false,
-                            Interpretation = $"Windows Jump List '{jf.Name}' (updated {jf.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC) preserves target path '{pathStr}' matching '{sig.Name}'.",
+                            Interpretation = $"Windows Jump List '{jf.Name}' (updated {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)}) preserves target path '{pathStr}' matching '{sig.Name}'.",
                             AlternativeLegitimateExplanations = "Historical archive opened in Windows Explorer or WinRAR/7-Zip.",
                             WhatIsProven = $"Path '{pathStr}' is stored inside AutomaticDestinations Jump List '{jf.Name}'.",
                             WhatIsNotProven = "Jump List entries prove shell interaction history, not active cheat injection."
@@ -725,9 +831,7 @@ public class RegistryScanner
             foreach (var lnk in lnkFiles)
             {
                 string baseName = Path.GetFileNameWithoutExtension(lnk.Name);
-                if (baseName.Contains("linux-", StringComparison.OrdinalIgnoreCase) ||
-                    baseName.Contains("macos", StringComparison.OrdinalIgnoreCase) ||
-                    baseName.Contains("darwin", StringComparison.OrdinalIgnoreCase))
+                if (IsCrossPlatformBuildName(baseName))
                     continue;
                 var sig = CheatDetectionDatabase.MatchFileName(baseName);
                 if (sig != null)
@@ -736,7 +840,7 @@ public class RegistryScanner
                     {
                         KeyPath = recentDir,
                         ValueName = lnk.Name,
-                        ValueData = $"Accessed: {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC",
+                        ValueData = $"Accessed: {ForensicTimeFormatter.FormatIstDateTime(lnk.LastWriteTimeUtc)}",
                         Significance = $"Recent Windows shortcut matches known cheat artifact '{sig.Name}'"
                     });
                     bool isHighRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
@@ -758,9 +862,9 @@ public class RegistryScanner
                         FilePath = lnk.FullName,
                         ObservedTimestamp = lnk.LastWriteTimeUtc,
                         IsInScanWindow = false,
-                        Interpretation = $"Windows Recent shortcut '{lnk.Name}' (last accessed {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC) matches '{sig.Name}'. Shortcuts often survive when target cheat files are deleted.",
+                        Interpretation = $"Windows Recent shortcut '{lnk.Name}' (last accessed {ForensicTimeFormatter.FormatIstDateTime(lnk.LastWriteTimeUtc)}) matches '{sig.Name}'. Shortcuts often survive when target cheat files are deleted.",
                         AlternativeLegitimateExplanations = "Archived file opened outside Minecraft or inspected manually.",
-                        WhatIsProven = $"Windows created/updated Recent shortcut '{lnk.Name}' at {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC.",
+                        WhatIsProven = $"Windows created/updated Recent shortcut '{lnk.Name}' at {ForensicTimeFormatter.FormatIstDateTime(lnk.LastWriteTimeUtc)}.",
                         WhatIsNotProven = "Shortcut existence alone does not prove active injection into Minecraft."
                     });
                 }
@@ -768,6 +872,136 @@ public class RegistryScanner
         }
         catch { }
     }
+
+    private static bool IsCrossPlatformBuildName(string name) =>
+        name.Contains("linux-", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("macos", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("darwin", StringComparison.OrdinalIgnoreCase);
+
+    private void ScanTypedPathsAndSubstDrives(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            using var tpKey = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\TypedPaths");
+            if (tpKey != null)
+            {
+                foreach (string valName in tpKey.GetValueNames())
+                {
+                    string typed = tpKey.GetValue(valName)?.ToString() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(typed)) continue;
+                    var sig = CheatDetectionDatabase.MatchFileName(typed);
+                    string? memInd = sig == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(typed) : null;
+                    if (sig != null || memInd != null)
+                    {
+                        string matched = sig?.Name ?? memInd!;
+                        records.Add(new RegistryEvidenceItem
+                        {
+                            KeyPath = @"HKCU\...\Explorer\TypedPaths",
+                            ValueName = valName,
+                            ValueData = typed,
+                            Significance = $"Explorer address bar typed path matched '{matched}'"
+                        });
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "REG-TYPEDPATHS-CHEAT",
+                            DetectionName = $"Explorer Address Bar Path Traces Cheat Location: {matched}",
+                            FindingTitle = $"Explorer Typed Path Traces Cheat Location: {matched}",
+                            Category = FindingCategory.RegistryArtifact,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = "Registry (Explorer\\TypedPaths)",
+                            FilePath = typed,
+                            IsInScanWindow = false,
+                            Interpretation = $"Windows File Explorer address bar history contains '{typed}' matching '{matched}'.",
+                            WhatIsProven = "Explorer address bar history recorded manual navigation to the listed path.",
+                            WhatIsNotProven = "Navigation history alone does not prove execution during Minecraft."
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
+
+        foreach (string substMapping in DiscoverSubstMappings())
+        {
+            records.Add(new RegistryEvidenceItem
+            {
+                KeyPath = "DosDevices (SUBST)",
+                ValueName = substMapping.Split("=>")[0].Trim(),
+                ValueData = substMapping,
+                Significance = "Virtual SUBST drive letter mapped to local folder"
+            });
+            findings.Add(new FindingRecord
+            {
+                RuleId = "ANTIFORENSIC-SUBST-DRIVE",
+                DetectionName = $"Virtual SUBST Drive Mapped: {substMapping.Split("=>")[0].Trim()}",
+                FindingTitle = $"Virtual SUBST Drive Mapped: {substMapping}",
+                Category = FindingCategory.RegistryArtifact,
+                EvidenceCategory = EvidenceCategory.Disk,
+                Classification = FindingClassification.NeedsReview,
+                Severity = Severity.Medium,
+                EvidenceStrength = EvidenceStrength.Weak,
+                Confidence = ConfidenceLevel.Certain,
+                DetectionMethod = DetectionMethod.MetadataRule,
+                EvidenceSource = "Win32:QueryDosDevice",
+                FilePath = substMapping,
+                Interpretation = $"Active virtual drive mapping detected ({substMapping}). Virtual drives can obscure true folder paths from standard scanners.",
+                AlternativeLegitimateExplanations = "Developer workspace shortcut mapping.",
+                WhatIsProven = $"Windows DOS device table maps the virtual drive letter as shown.",
+                WhatIsNotProven = "Drive mapping alone does not prove cheat storage."
+            });
+        }
+    }
+
+    public static List<string> DiscoverSubstDriveTargets()
+    {
+        var targets = new List<string>();
+        foreach (string mapping in DiscoverSubstMappings())
+        {
+            int idx = mapping.IndexOf("=>", StringComparison.Ordinal);
+            if (idx > 0)
+            {
+                string path = mapping[(idx + 2)..].Trim();
+                if (Directory.Exists(path))
+                    targets.Add(path);
+            }
+        }
+        return targets;
+    }
+
+    private static List<string> DiscoverSubstMappings()
+    {
+        var results = new List<string>();
+        if (!OperatingSystem.IsWindows()) return results;
+
+        var buf = new char[512];
+        for (char drive = 'A'; drive <= 'Z'; drive++)
+        {
+            string dev = $"{drive}:";
+            try
+            {
+                uint len = QueryDosDeviceW(dev, buf, (uint)buf.Length);
+                if (len == 0) continue;
+                string target = new string(buf, 0, (int)len).Split('\0')[0];
+                if (target.StartsWith(@"\??\", StringComparison.Ordinal) &&
+                    !target.StartsWith(@"\??\Volume{", StringComparison.OrdinalIgnoreCase) &&
+                    !target.StartsWith(@"\??\UNC\", StringComparison.OrdinalIgnoreCase))
+                {
+                    string cleanTarget = target[4..];
+                    results.Add($"{dev} => {cleanTarget}");
+                }
+            }
+            catch { }
+        }
+        return results;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint QueryDosDeviceW(string lpDeviceName, [Out] char[] lpTargetPath, uint ucchMax);
 
     private static string Rot13(string input)
     {

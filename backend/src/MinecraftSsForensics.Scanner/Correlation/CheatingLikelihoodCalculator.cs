@@ -37,8 +37,11 @@ public static class CheatingLikelihoodCalculator
         bool hasActiveCheatProcess = false;
         bool hasConfirmedCheatArtifactOrProhibitedMod = false;
         bool hasConfirmedCheatBytecodeInMc = false;
+        bool hasRecentCheatWithin10Days = false;
         bool hasExecutionHistoryHit = false;
         int corroboratingCheatSignals = 0;
+        int recentHistorySignals = 0;
+        DateTimeOffset referenceNow = report.ScanStartedAt != default ? report.ScanStartedAt : DateTimeOffset.UtcNow;
 
         var seenClusters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -93,6 +96,11 @@ public static class CheatingLikelihoodCalculator
                 {
                     hasConfirmedCheatBytecodeInMc = true;
                 }
+                if (IsRecentWithin10Days(f, referenceNow) && f.Severity >= Severity.High)
+                {
+                    hasRecentCheatWithin10Days = true;
+                    recentHistorySignals++;
+                }
 
                 if (firstInCluster)
                 {
@@ -118,12 +126,27 @@ public static class CheatingLikelihoodCalculator
             else if (IsExecutionOrMacroCheatSignal(f))
             {
                 hasExecutionHistoryHit = true;
+                bool isRecentCheat = IsRecentWithin10Days(f, referenceNow) &&
+                    (f.Classification == FindingClassification.ConfirmedCheatArtifact ||
+                     f.Severity >= Severity.High ||
+                     f.RuleId is "EXEC-PREFETCH-CHEAT" or "EXEC-BAM-CHEAT" or "HIST-USN-DELETION-TRACE");
+                if (isRecentCheat)
+                {
+                    hasRecentCheatWithin10Days = true;
+                }
+                if (f.Classification == FindingClassification.ConfirmedCheatArtifact || f.Severity >= Severity.High)
+                {
+                    hasConfirmedCheat = true;
+                }
                 if (firstInCluster)
                 {
-                    int pts = f.Severity >= Severity.Critical ? 20 : (f.Severity >= Severity.High ? 16 : 12);
+                    recentHistorySignals++;
+                    int pts = isRecentCheat
+                        ? (f.Severity >= Severity.Critical ? 46 : 40)
+                        : (f.Severity >= Severity.Critical ? 24 : (f.Severity >= Severity.High ? 18 : 12));
                     executionBucket += pts;
                     corroboratingCheatSignals++;
-                    factors.Add($"+Execution/access indicator ({f.RuleId}): {f.FindingTitle}");
+                    factors.Add($"+{(isRecentCheat ? "Recent (<=10d) cheat trace" : "Execution/access indicator")} ({f.RuleId}): {f.FindingTitle}");
                 }
             }
             else if (IsAntiForensicSignal(f))
@@ -159,11 +182,16 @@ public static class CheatingLikelihoodCalculator
 
         runtimeBucket = Math.Min(58, runtimeBucket);
         artifactBucket = Math.Min(hasConfirmedCheatBytecodeInMc ? 82 : 36, artifactBucket);
-        executionBucket = Math.Min(28, executionBucket);
+        executionBucket = Math.Min(hasRecentCheatWithin10Days ? 72 : 28, executionBucket);
         tamperBucket = Math.Min(20, tamperBucket);
         contextBucket = Math.Min(14, contextBucket);
 
         int rawScore = runtimeBucket + artifactBucket + executionBucket + tamperBucket + contextBucket;
+
+        // Treat corroborated multi-source Critical/High cheat deletion/dialog traces (e.g. USN deletion + OpenSavePidlMRU + Defender exclusions) as recent past-10d cheat evidence
+        bool hasCorroboratedDeletedOrRecentCheat = hasRecentCheatWithin10Days ||
+            (hasConfirmedCheat && recentHistorySignals >= 2 && findings.Any(f =>
+                f.RuleId is "HIST-USN-DELETION-TRACE" or "EXEC-PREFETCH-CHEAT" or "EXEC-BAM-CHEAT" or "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "FILE-RECENT-LNK-CHEAT"));
 
         // Strict forensic calibration ceilings to prevent uncorroborated overstatement
         if (!hasDirectMinecraftRuntime && !hasActiveCheatProcess && !hasConfirmedCheatArtifactOrProhibitedMod && !hasExecutionHistoryHit)
@@ -180,9 +208,15 @@ public static class CheatingLikelihoodCalculator
                 int minFloor = corroboratingCheatSignals >= 2 ? 95 : 91;
                 rawScore = Math.Clamp(rawScore, minFloor, 98);
             }
+            else if (hasCorroboratedDeletedOrRecentCheat)
+            {
+                // Confirmed or corroborated cheat execution, deletion, or access evidence within the 10-day window (>80%)
+                int minFloor = corroboratingCheatSignals >= 2 ? 86 : 82;
+                rawScore = Math.Clamp(rawScore, minFloor, 94);
+            }
             else
             {
-                // Unverified/external disk or historical evidence without active Minecraft process association
+                // Unverified/external disk or older historical evidence without active Minecraft process association
                 int diskCeiling = hasConfirmedCheat || prohibitedModsCount > 0 ? 68 : 48;
                 rawScore = Math.Min(rawScore, diskCeiling);
             }
@@ -203,7 +237,7 @@ public static class CheatingLikelihoodCalculator
         };
 
         string summary = BuildSummary(finalScore, band, hasDirectMinecraftRuntime, hasActiveCheatProcess,
-            hasConfirmedCheatArtifactOrProhibitedMod, hasConfirmedCheatBytecodeInMc, hasExecutionHistoryHit, hasUnavailableRequiredTelemetry);
+            hasConfirmedCheatArtifactOrProhibitedMod, hasConfirmedCheatBytecodeInMc, hasCorroboratedDeletedOrRecentCheat, hasExecutionHistoryHit, hasUnavailableRequiredTelemetry);
 
         if (hasUnavailableRequiredTelemetry)
         {
@@ -225,24 +259,27 @@ public static class CheatingLikelihoodCalculator
         bool hasCheatProcess,
         bool hasArtifactOrMod,
         bool hasConfirmedCheatBytecodeInMc,
+        bool hasRecentOrDeletedCheat10Days,
         bool hasExec,
         bool incompleteTelemetry)
     {
-        string baseText = (hasDirectMcRuntime, hasCheatProcess, hasConfirmedCheatBytecodeInMc, hasArtifactOrMod, hasExec) switch
+        string baseText = (hasDirectMcRuntime, hasCheatProcess, hasConfirmedCheatBytecodeInMc, hasRecentOrDeletedCheat10Days, hasArtifactOrMod, hasExec) switch
         {
-            (true, _, _, _, _) =>
+            (true, _, _, _, _, _) =>
                 $"{score}% ({band}): Direct runtime or active session association with prohibited software was observed on Minecraft.",
-            (false, true, _, _, _) =>
+            (false, true, _, _, _, _) =>
                 $"{score}% ({band}): A known cheat/macro process was active on the system alongside scan telemetry.",
-            (false, false, true, _, true) =>
+            (false, false, true, _, _, true) =>
                 $"{score}% ({band}): Confirmed hack client bytecode was found installed in an active Minecraft profile with corroborating user-access history (not running during scan).",
-            (false, false, true, _, false) =>
+            (false, false, true, _, _, false) =>
                 $"{score}% ({band}): Confirmed hack client bytecode was found installed inside an active Minecraft profile (no active game process running during scan).",
-            (false, false, false, true, true) =>
+            (false, false, false, true, _, _) =>
+                $"{score}% ({band}): Recent cheat client usage, deletion, or access evidence (within 10 days) was corroborated across system forensics.",
+            (false, false, false, false, true, true) =>
                 $"{score}% ({band}): Prohibited artifacts are corroborated by historical execution evidence, though active in-game use is unconfirmed.",
-            (false, false, false, true, false) =>
+            (false, false, false, false, true, false) =>
                 $"{score}% ({band}): Prohibited mod or cheat artifact was found on disk; no active runtime injection was observed during scan.",
-            (false, false, false, false, true) =>
+            (false, false, false, false, false, true) =>
                 $"{score}% ({band}): Historical execution or automation script indicators require staff verification.",
             _ => score >= 15
                 ? $"{score}% ({band}): Contextual anomalies or anti-forensic changes detected without confirmed cheat binaries."
@@ -252,6 +289,18 @@ public static class CheatingLikelihoodCalculator
         return incompleteTelemetry
             ? baseText + " Telemetry coverage was partially restricted (incomplete checks)."
             : baseText;
+    }
+
+    private static bool IsRecentWithin10Days(FindingRecord f, DateTimeOffset referenceNow)
+    {
+        if (f.RuleId.Equals("HIST-USN-DELETION-TRACE", StringComparison.OrdinalIgnoreCase) && !f.ObservedTimestamp.HasValue)
+            return true;
+
+        if (!f.ObservedTimestamp.HasValue || f.ObservedTimestamp.Value <= DateTimeOffset.MinValue)
+            return false;
+
+        double ageDays = (referenceNow - f.ObservedTimestamp.Value).TotalDays;
+        return ageDays <= 10.0 && ageDays >= -0.05;
     }
 
     private static bool IsInformationalNonCheat(FindingRecord f) =>
@@ -304,8 +353,10 @@ public static class CheatingLikelihoodCalculator
         f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("HIST-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId is "REG-DIALOG-MRU-CHEAT" or "FILE-RECENT-LNK-CHEAT" or "FILE-SCRIPT-STAGER-OR-CLICKER" or
-            "PROC-MACRO-RUNTIME" or "PROC-JVM-CRASHLOG-AGENT";
+        f.RuleId is "REG-DIALOG-MRU-CHEAT" or "FILE-RECENT-LNK-CHEAT" or "REG-USERASSIST-CHEAT" or "REG-PCA-CHEAT" or
+            "REG-RECENTDOCS-CHEAT" or "REG-RUNMRU-CHEAT" or "REG-MUICACHE-CHEAT" or "REG-SHIMCACHE-CHEAT" or
+            "FILE-JUMPLIST-CHEAT" or "BROWSER-CHEAT-DOWNLOAD" or "FILE-SCRIPT-STAGER-OR-CLICKER" or
+            "PROC-MACRO-RUNTIME" or "PROC-JVM-CRASHLOG-AGENT" or "LAUNCHER-JVM-AGENT-CONFIG";
 
     private static bool IsAntiForensicSignal(FindingRecord f) =>
         f.RuleId.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase);

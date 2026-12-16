@@ -215,7 +215,7 @@ public class BrowserHistoryScanner
                     ObservedTimestamp = visitTime,
                     IsInScanWindow = false,
                     EvidenceClusterId = "CLUSTER-WEB-" + matchedDomain.ToLowerInvariant(),
-                    Interpretation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history." + (visitTime.HasValue ? $" Recorded visit time: {visitTime:yyyy-MM-dd HH:mm:ss} UTC." : ""),
+                    Interpretation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history." + (visitTime.HasValue ? $" Recorded visit time: {ForensicTimeFormatter.FormatIstDateTime(visitTime.Value)}." : ""),
                     WhatIsProven = $"A URL containing '{matchedDomain}' was visited in {browserName} on this user profile.",
                     WhatIsNotProven = "Does not prove that cheat software was downloaded, executed, or active during a Minecraft session.",
                     AlternativeLegitimateExplanations = "Player followed a link from a video, guide, or forum discussion without downloading software.",
@@ -377,9 +377,9 @@ public class BrowserHistoryScanner
                     ObservedTimestamp = authenticVisitTime,
                     IsInScanWindow = false,
                     EvidenceClusterId = "CLUSTER-WEB-" + matchedDomain.ToLowerInvariant(),
-                    Interpretation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history database." + (authenticVisitTime.HasValue ? $" Recorded visit time: {authenticVisitTime:yyyy-MM-dd HH:mm:ss} UTC." : ""),
+                    Interpretation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history database." + (authenticVisitTime.HasValue ? $" Recorded visit time: {ForensicTimeFormatter.FormatIstDateTime(authenticVisitTime.Value)}." : ""),
                     TechnicalExplanation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history database. " +
-                        (authenticVisitTime.HasValue ? $"Authentic recorded visit time: {authenticVisitTime:yyyy-MM-dd HH:mm:ss} UTC." : "Timestamp unrecorded."),
+                        (authenticVisitTime.HasValue ? $"Authentic recorded visit time: {ForensicTimeFormatter.FormatIstDateTime(authenticVisitTime.Value)}." : "Timestamp unrecorded."),
                     WhyItMatters = "Indicates that the player navigated to or researched known cheat client websites.",
                     AlternativeLegitimateExplanations = "Player may have followed a link from a news article, YouTube video, or forum discussion without downloading cheat software.",
                     WhatIsProven = $"A URL containing '{matchedDomain}' was visited in {browserName} on this user profile.",
@@ -390,6 +390,68 @@ public class BrowserHistoryScanner
                     EvidenceWeakeningFinding = "No executable, JAR, or memory artifacts matching the cheat were found on the machine."
                 });
             }
+
+            // Also inspect Chromium downloads table (survives when browsing urls history is partially cleared)
+            try
+            {
+                using var dlCmd = conn.CreateCommand();
+                dlCmd.CommandText = "SELECT target_path, current_path, tab_url, start_time FROM downloads ORDER BY start_time DESC LIMIT 300";
+                using var dlReader = dlCmd.ExecuteReader();
+                while (dlReader.Read())
+                {
+                    string targetPath = dlReader.IsDBNull(0) ? string.Empty : dlReader.GetString(0);
+                    string currentPath = dlReader.IsDBNull(1) ? string.Empty : dlReader.GetString(1);
+                    string tabUrl = dlReader.IsDBNull(2) ? string.Empty : dlReader.GetString(2);
+                    long startTimeUs = dlReader.IsDBNull(3) ? 0 : dlReader.GetInt64(3);
+
+                    DateTimeOffset? dlTime = ParseWebKitTimestamp(startTimeUs);
+                    string fileCandidate = !string.IsNullOrWhiteSpace(targetPath) ? Path.GetFileName(targetPath) : Path.GetFileName(currentPath);
+                    var fileSig = CheatDetectionDatabase.MatchFileName(fileCandidate);
+                    string? matchedDom = domainList.FirstOrDefault(d => tabUrl.Contains(d, StringComparison.OrdinalIgnoreCase));
+
+                    if (fileSig == null && matchedDom == null) continue;
+
+                    string displayLabel = fileSig?.Name ?? matchedDom!;
+                    bool highRisk = fileSig != null && fileSig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                        fileSig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
+
+                    items.Add(new BrowserHistoryItem
+                    {
+                        BrowserName = browserName,
+                        Domain = matchedDom ?? fileCandidate,
+                        MatchedCheatCategory = "Browser Download Record",
+                        VisitTime = dlTime ?? DateTimeOffset.MinValue,
+                        VisitCount = 1
+                    });
+
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "BROWSER-CHEAT-DOWNLOAD",
+                        DetectionName = $"Browser Download History Match: {displayLabel} ({fileCandidate})",
+                        FindingTitle = $"Browser Download History Match: {displayLabel}",
+                        Category = FindingCategory.BrowserHistory,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = highRisk ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                        Severity = highRisk ? Severity.Critical : Severity.Medium,
+                        EvidenceStrength = fileSig != null ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"Browser Downloads ({browserName})",
+                        FilePath = string.IsNullOrWhiteSpace(targetPath) ? currentPath : targetPath,
+                        ObservedTimestamp = dlTime,
+                        IsInScanWindow = false,
+                        EvidenceClusterId = "CLUSTER-WEBDL-" + displayLabel.ToLowerInvariant().Replace(" ", "-"),
+                        Interpretation = $"Browser download history in {browserName} records download of '{fileCandidate}'" +
+                            (!string.IsNullOrWhiteSpace(matchedDom) ? $" from '{matchedDom}'" : string.Empty) +
+                            (dlTime.HasValue ? $" on {ForensicTimeFormatter.FormatIstDateTime(dlTime.Value)}." : "."),
+                        AlternativeLegitimateExplanations = "File was downloaded earlier and later removed without executing in Minecraft.",
+                        WhatIsProven = $"Browser download database recorded file '{fileCandidate}' at the listed timestamp.",
+                        WhatIsNotProven = "Browser download records do not prove execution or injection into Minecraft.",
+                        RecommendedReview = "Check Downloads, $Recycle.Bin, Prefetch, and USN deletion traces."
+                    });
+                }
+            }
+            catch { /* Table schema may differ or be absent */ }
 
             return true;
         }
