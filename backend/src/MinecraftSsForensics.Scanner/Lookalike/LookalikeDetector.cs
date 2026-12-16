@@ -125,11 +125,12 @@ public class LookalikeDetector
             // 4. Check for suspicious Java Agent entrypoints in mod folder
             if (mod.Metadata.HasSuspiciousEntrypoints)
             {
+                bool hasCheatSig = mod.Metadata.MatchedCheatSignatures.Count > 0;
                 findings.Add(new LookalikeFinding
                 {
                     RuleId = "MOD-JAVA-AGENT-ENTRYPOINT",
                     Title = $"Java Agent Instrumentation Defined in Mod Archive: '{mod.FileName}'",
-                    Severity = "High",
+                    Severity = hasCheatSig ? "Critical" : "High",
                     Confidence = "Certain",
                     Explanation = $"JAR manifest specifies 'Premain-Class' or 'Agent-Class'. Java Agents can manipulate class bytecode dynamically at runtime.",
                     ObservedValue = string.Join("; ", mod.Metadata.SuspiciousNotes),

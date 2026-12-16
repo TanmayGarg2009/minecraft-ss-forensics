@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.1.1";
+    private const string Version = "3.1.2";
 
     public static async Task<int> RunInteractiveAsync()
     {
@@ -71,40 +71,28 @@ public static class TerminalUi
             PerformOnlineVerification = true
         };
 
+        Console.WriteLine();
         var engine = new StandaloneScannerEngine();
         StandaloneReport report;
-        string? lastStageKey = null;
-        var progress = new Progress<ScanProgressUpdate>(u =>
+        using (var progressBar = new SmoothConsoleProgressBar(Console.Out))
         {
-            var pct = Math.Clamp(u.PercentComplete, 0, 100);
-            string stageKey = u.CurrentAction.StartsWith("Verifying ", StringComparison.OrdinalIgnoreCase)
-                ? "ModrinthVerify"
-                : u.CurrentCategory;
-
-            if (!string.Equals(stageKey, lastStageKey, StringComparison.Ordinal))
+            try
             {
-                lastStageKey = stageKey;
-                string message = stageKey == "Mod Folder Discovery"
-                    ? "Checking mods, resourcepacks, shaderpacks & archive contents..."
-                    : u.CurrentAction;
-                Console.WriteLine($"  [{pct,3}%] {message}");
+                report = await engine.ExecuteScanAsync(
+                    consent,
+                    scanMode: "FULL",
+                    customDirectory: null,
+                    onlyCustomDirectory: false,
+                    progress: progressBar,
+                    policy: selectedPolicy);
+                progressBar.Complete();
             }
-        });
-
-        try
-        {
-            report = await engine.ExecuteScanAsync(
-                consent,
-                scanMode: "FULL",
-                customDirectory: null,
-                onlyCustomDirectory: false,
-                progress: progress,
-                policy: selectedPolicy);
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"Scan failed: {ex.Message}");
-            return 1;
+            catch (Exception ex)
+            {
+                Console.WriteLine();
+                Console.Error.WriteLine($"Scan failed: {ex.Message}");
+                return 1;
+            }
         }
 
         Console.WriteLine();

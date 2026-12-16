@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.1.1",
+            ScannerVersion = "3.1.2",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -155,13 +155,13 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         var observations = new List<IObservation>();
         var outcomes = new List<CollectionOutcome>();
 
-        var update = new ScanProgressUpdate { PercentComplete = 5, CurrentCategory = "Initialization", CurrentAction = "Starting forensic audit..." };
+        var update = new ScanProgressUpdate { PercentComplete = 2, CurrentCategory = "Initialization", CurrentAction = "Starting forensic audit..." };
         progress?.Report(update);
 
         // 1. Locate Minecraft Installations
         update.CurrentCategory = "Game Installation Discovery";
         update.CurrentAction = "Searching for Minecraft and third-party launcher directories...";
-        update.PercentComplete = 10;
+        update.PercentComplete = 5;
         progress?.Report(update);
 
         var swInst = Stopwatch.StartNew();
@@ -293,13 +293,13 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 : $"Located {discoveredInstallations.Count} instance(s); {accessibleInstallations.Count} accessible for inspection."
         });
 
-        // 2. Discover and Inspect Mod JARs
+            // 2. Discover and Inspect Mod JARs
         if (consent.InspectMinecraftMods)
         {
             var swMods = Stopwatch.StartNew();
             update.CurrentCategory = "Mod Folder Discovery";
             update.CurrentAction = "Scanning active mods, calculating SHA-256 hashes, and inspecting JAR contents...";
-            update.PercentComplete = 25;
+            update.PercentComplete = 14;
             progress?.Report(update);
 
             var modJars = new List<(string Path, DiscoveredInstallation Instance)>();
@@ -368,7 +368,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 string fileName = Path.GetFileName(jarPath);
 
                 update.CurrentAction = $"Inspecting mod ({i + 1}/{modJars.Count}): {fileName}";
-                update.PercentComplete = 25 + (int)((double)i / Math.Max(1, modJars.Count) * 20);
+                update.PercentComplete = 15 + (int)((double)(i + 1) / Math.Max(1, modJars.Count) * 33);
                 progress?.Report(update);
 
                 var hashResult = await _hasher.ComputeHashesAsync(jarPath, ct);
@@ -415,7 +415,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             if (consent.PerformOnlineVerification && preparedMods.Count > 0 && _verifier is CompositeModVerifier batchVerifier)
             {
                 update.CurrentAction = $"Verifying {preparedMods.Count} mod hash(es) against Modrinth online catalog...";
-                update.PercentComplete = 47;
+                update.PercentComplete = 50;
                 progress?.Report(update);
                 await batchVerifier.PreloadBatchVerificationsAsync(preparedMods.Select(p => p.DiscoveredMod), ct);
             }
@@ -425,6 +425,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             for (int i = 0; i < preparedMods.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
+                update.PercentComplete = 53 + (int)((double)(i + 1) / Math.Max(1, preparedMods.Count) * 6);
+                progress?.Report(update);
                 var (jarPath, instanceId, instanceInfo, fileName, hashResult, meta, discoveredMod) = preparedMods[i];
 
                 // Mod Verification (hits preloaded cache for batch-matched Modrinth releases)
@@ -563,7 +565,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         Category = FindingCategory.CheatArtifact,
                         EvidenceCategory = EvidenceCategory.ModIntegrity,
                         Classification = FindingClassification.ConfirmedCheatArtifact,
-                        Severity = Severity.High,
+                        Severity = Severity.Critical,
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.Certain,
                         DetectionMethod = DetectionMethod.BytecodeStructure,
@@ -720,7 +722,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         Category = FindingCategory.ModIntegrity,
                         EvidenceCategory = EvidenceCategory.Disk,
                         Classification = isDisguisedPe || hasCheatSignals ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
-                        Severity = isDisguisedPe || hasCheatSignals ? Severity.High : Severity.Medium,
+                        Severity = hasCheatSignals ? Severity.Critical : (isDisguisedPe ? Severity.High : Severity.Medium),
                         EvidenceStrength = EvidenceStrength.Moderate,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.Heuristic,
@@ -801,7 +803,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     };
                 FindingClassification mappedClass = isAuthentic
                     ? FindingClassification.Informational
-                    : mappedSeverity >= Severity.High ? FindingClassification.Suspicious : FindingClassification.NeedsReview;
+                    : mappedSeverity == Severity.Critical
+                        ? FindingClassification.StrongIndicator
+                        : mappedSeverity >= Severity.High ? FindingClassification.Suspicious : FindingClassification.NeedsReview;
 
                 report.Findings.Add(new FindingRecord
                 {
@@ -1985,7 +1989,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             var swHist = Stopwatch.StartNew();
             update.CurrentCategory = "Execution History";
             update.CurrentAction = "Auditing Windows Prefetch, BAM, PCA, and command history...";
-            update.PercentComplete = 75;
+            update.PercentComplete = 66;
             progress?.Report(update);
 
             var histRecords = _historicalScanner.ScanHistoricalArtifacts();
@@ -2168,7 +2172,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             var swReg = Stopwatch.StartNew();
             update.CurrentCategory = "Registry Forensics";
             update.CurrentAction = "Inspecting UserAssist, PcaSvc, and Run keys...";
-            update.PercentComplete = 85;
+            update.PercentComplete = 76;
             progress?.Report(update);
 
             var regItems = _registryScanner.ScanRegistryArtifacts(out var regFindings);
@@ -2222,6 +2226,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // 6. USB Storage History
         if (consent.InspectUsbHistory)
         {
+            update.PercentComplete = 80;
+            progress?.Report(update);
             var swUsb = Stopwatch.StartNew();
             var usbDevices = _usbScanner.ScanUsbStorageDevices(out var usbFindings);
             report.UsbEvidence.AddRange(usbDevices);
@@ -2312,7 +2318,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             var swFile = Stopwatch.StartNew();
             update.CurrentCategory = "File Discovery";
             update.CurrentAction = "Auditing user staging folders and $Recycle.Bin for cheat files...";
-            update.PercentComplete = 90;
+            update.PercentComplete = 84;
             progress?.Report(update);
 
             var discoveredFiles = _fileDiscoveryScanner.DiscoverFiles(out var fileFindings);
@@ -2361,7 +2367,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             var swSvc = Stopwatch.StartNew();
             update.CurrentCategory = "Services & Drivers";
             update.CurrentAction = "Auditing Windows services, kernel drivers, and driver installation history...";
-            update.PercentComplete = 95;
+            update.PercentComplete = 90;
             progress?.Report(update);
 
             var serviceRecords = _serviceScanner.ScanServicesAndDrivers(out var serviceFindings, out var serviceDiag);
@@ -2407,6 +2413,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // 10. Anti-Forensic & Tampering Indicators (Prefetch, Event 104/1102/4616/3079, IFEO, GPO, Hosts, WinRAR, Defender)
         if (consent.InspectAntiForensics)
         {
+            update.PercentComplete = 94;
+            progress?.Report(update);
             var swAnti = Stopwatch.StartNew();
             var antiFindings = _antiForensicScanner.ScanAntiForensicIndicators(out var antiOutcomes, out var antiLimitations);
             report.Findings.AddRange(antiFindings);
@@ -2469,6 +2477,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         // Workstream A (F-001, F-002, F-003, F-014, F-015, F-016):
         // Attach observations, collection outcomes, and build in-memory Evidence Graph
+        update.PercentComplete = 98;
+        progress?.Report(update);
         report.RawObservations = observations;
         report.CollectionOutcomes = outcomes;
 
@@ -2700,6 +2710,10 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
     {
         if (meta.EmbeddedExecutables.Count > 0)
         {
+            bool isCheatNativeOrMatched = meta.MatchedCheatSignatures.Count > 0 ||
+                meta.EmbeddedExecutables.Any(e =>
+                    Cheats.CheatDetectionDatabase.MatchFileName(Path.GetFileName(e)) != null ||
+                    e.Contains("imgui", StringComparison.OrdinalIgnoreCase));
             report.Findings.Add(new FindingRecord
             {
                 RuleId = "MOD-EMBEDDED-EXECUTABLE",
@@ -2707,8 +2721,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 FindingTitle = $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
                 Category = FindingCategory.ModIntegrity,
                 EvidenceCategory = EvidenceCategory.Disk,
-                Classification = FindingClassification.StrongIndicator,
-                Severity = Severity.High,
+                Classification = meta.MatchedCheatSignatures.Count > 0 ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                Severity = isCheatNativeOrMatched ? Severity.Critical : Severity.High,
                 EvidenceStrength = EvidenceStrength.Strong,
                 Confidence = ConfidenceLevel.Certain,
                 DetectionMethod = DetectionMethod.BytecodeStructure,
@@ -2733,6 +2747,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         if (meta.DisguisedMagicEntries.Count > 0 || meta.HiddenZipHeaderDelta >= 2)
         {
+            bool hasMatchedCheat = meta.MatchedCheatSignatures.Count > 0;
             report.Findings.Add(new FindingRecord
             {
                 RuleId = "MOD-DISGUISED-OR-POLYGLOT-ARCHIVE",
@@ -2740,9 +2755,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 FindingTitle = $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
                 Category = FindingCategory.ModIntegrity,
                 EvidenceCategory = EvidenceCategory.ModIntegrity,
-                Classification = FindingClassification.NeedsReview,
-                Severity = Severity.Medium,
-                EvidenceStrength = EvidenceStrength.Moderate,
+                Classification = hasMatchedCheat ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                Severity = hasMatchedCheat ? Severity.Critical : Severity.Medium,
+                EvidenceStrength = hasMatchedCheat ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
                 Confidence = ConfidenceLevel.High,
                 DetectionMethod = DetectionMethod.Heuristic,
                 EvidenceState = EvidenceState.STRONG_INDICATOR,
@@ -3050,6 +3065,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                               clsVal.Contains("spongepowered", StringComparison.OrdinalIgnoreCase);
             if (!isKnownLib)
             {
+                bool hasMatchedCheat = meta.MatchedCheatSignatures.Count > 0;
                 report.Findings.Add(new FindingRecord
                 {
                     RuleId = "MOD-MANIFEST-AGENT",
@@ -3057,9 +3073,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     FindingTitle = $"Mod Declares JVM Agent Entrypoint: {modItem.Name}",
                     Category = FindingCategory.JvmEnvironment,
                     EvidenceCategory = EvidenceCategory.ModIntegrity,
-                    Classification = FindingClassification.NeedsReview,
-                    Severity = Severity.Low,
-                    EvidenceStrength = EvidenceStrength.Weak,
+                    Classification = hasMatchedCheat ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                    Severity = hasMatchedCheat ? Severity.Critical : Severity.Low,
+                    EvidenceStrength = hasMatchedCheat ? EvidenceStrength.Strong : EvidenceStrength.Weak,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.MetadataRule,
                     SoftwareState = SoftwareEvidenceState.SoftwareInstalled,

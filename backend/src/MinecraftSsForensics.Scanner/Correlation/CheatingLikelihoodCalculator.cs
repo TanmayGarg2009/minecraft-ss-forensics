@@ -36,7 +36,9 @@ public static class CheatingLikelihoodCalculator
         bool hasDirectMinecraftRuntime = false;
         bool hasActiveCheatProcess = false;
         bool hasConfirmedCheatArtifactOrProhibitedMod = false;
+        bool hasConfirmedCheatBytecodeInMc = false;
         bool hasExecutionHistoryHit = false;
+        int corroboratingCheatSignals = 0;
 
         var seenClusters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -49,7 +51,6 @@ public static class CheatingLikelihoodCalculator
                 ? f.EvidenceClusterId
                 : $"{f.RuleId}:{f.FilePath ?? f.FindingTitle}";
             bool firstInCluster = seenClusters.Add(dedupKey);
-            int clusterScale = firstInCluster ? 1 : 0; // Avoid inflating identical artifact duplicates across backups
 
             if (IsDirectMinecraftRuntimeCheat(f))
             {
@@ -82,39 +83,52 @@ public static class CheatingLikelihoodCalculator
                     hasConfirmedCheat = true;
 
                 bool inMinecraftDir = IsInsideMinecraftDirectory(f.FilePath, report.MinecraftInstallations);
-                int pts = inMinecraftDir
-                    ? (f.Classification == FindingClassification.ConfirmedCheatArtifact ? 34 : 26)
-                    : (f.Classification == FindingClassification.ConfirmedCheatArtifact ? 24 : 16);
+                bool isConfirmedBytecodeOrPayload =
+                    f.RuleId.Equals("CHEAT-BYTECODE-CLASS", StringComparison.OrdinalIgnoreCase) ||
+                    f.RuleId.Equals("RECYCLE-BIN-CHEAT-DELETED-VERIFIED", StringComparison.OrdinalIgnoreCase) ||
+                    f.RuleId.Equals("MOD-EMBEDDED-EXECUTABLE", StringComparison.OrdinalIgnoreCase) ||
+                    (f.RuleId.Equals("MOD-CONCEALED-IN-MODS", StringComparison.OrdinalIgnoreCase) && f.Severity >= Severity.High);
 
-                if (clusterScale == 1)
+                if (inMinecraftDir && (f.RuleId.Equals("CHEAT-BYTECODE-CLASS", StringComparison.OrdinalIgnoreCase) || f.Severity == Severity.Critical))
                 {
+                    hasConfirmedCheatBytecodeInMc = true;
+                }
+
+                if (firstInCluster)
+                {
+                    int pts = inMinecraftDir
+                        ? (isConfirmedBytecodeOrPayload ? 64 : (f.Classification == FindingClassification.ConfirmedCheatArtifact ? 36 : 26))
+                        : (isConfirmedBytecodeOrPayload ? 42 : (f.Classification == FindingClassification.ConfirmedCheatArtifact ? 24 : 16));
                     artifactBucket += pts;
-                    factors.Add($"+{(inMinecraftDir ? "Active/instance" : "Disk/archive")} artifact ({f.RuleId}): {f.FindingTitle}");
+                    corroboratingCheatSignals++;
+                    factors.Add($"+{(inMinecraftDir ? "Active/instance" : "Disk/archive")} cheat artifact ({f.RuleId}): {f.FindingTitle}");
                 }
             }
             else if (IsDisguisedOrCloakedPayload(f))
             {
                 hasConfirmedCheatArtifactOrProhibitedMod = f.Severity >= Severity.High || hasConfirmedCheatArtifactOrProhibitedMod;
-                if (clusterScale == 1)
+                if (firstInCluster)
                 {
-                    int pts = f.Severity >= Severity.High ? 22 : 12;
+                    int pts = f.Severity >= Severity.Critical ? 24 : (f.Severity >= Severity.High ? 18 : 12);
                     artifactBucket += pts;
+                    corroboratingCheatSignals++;
                     factors.Add($"+Cloaked or disguised payload ({f.RuleId}): {f.FindingTitle}");
                 }
             }
             else if (IsExecutionOrMacroCheatSignal(f))
             {
                 hasExecutionHistoryHit = true;
-                if (clusterScale == 1)
+                if (firstInCluster)
                 {
-                    int pts = f.Severity >= Severity.High ? 20 : 12;
+                    int pts = f.Severity >= Severity.Critical ? 20 : (f.Severity >= Severity.High ? 16 : 12);
                     executionBucket += pts;
-                    factors.Add($"+Execution/automation indicator ({f.RuleId}): {f.FindingTitle}");
+                    corroboratingCheatSignals++;
+                    factors.Add($"+Execution/access indicator ({f.RuleId}): {f.FindingTitle}");
                 }
             }
             else if (IsAntiForensicSignal(f))
             {
-                if (clusterScale == 1)
+                if (firstInCluster)
                 {
                     int pts = f.Severity >= Severity.High ? 12 : 6;
                     tamperBucket += pts;
@@ -123,7 +137,7 @@ public static class CheatingLikelihoodCalculator
             }
             else if (f.Severity >= Severity.Low && f.Classification != FindingClassification.Informational)
             {
-                if (clusterScale == 1 && !IsBenignUnknownOrNoiseRule(f.RuleId))
+                if (firstInCluster && !IsBenignUnknownOrNoiseRule(f.RuleId))
                 {
                     int pts = f.Severity >= Severity.Medium ? 7 : 3;
                     contextBucket += pts;
@@ -144,8 +158,8 @@ public static class CheatingLikelihoodCalculator
         }
 
         runtimeBucket = Math.Min(58, runtimeBucket);
-        artifactBucket = Math.Min(36, artifactBucket);
-        executionBucket = Math.Min(24, executionBucket);
+        artifactBucket = Math.Min(hasConfirmedCheatBytecodeInMc ? 82 : 36, artifactBucket);
+        executionBucket = Math.Min(28, executionBucket);
         tamperBucket = Math.Min(20, tamperBucket);
         contextBucket = Math.Min(14, contextBucket);
 
@@ -159,9 +173,19 @@ public static class CheatingLikelihoodCalculator
         }
         else if (!hasDirectMinecraftRuntime && !hasActiveCheatProcess)
         {
-            // Disk, mod folder, or historical evidence without active Minecraft process association
-            int diskCeiling = hasConfirmedCheat || prohibitedModsCount > 0 ? 68 : 48;
-            rawScore = Math.Min(rawScore, diskCeiling);
+            if (hasConfirmedCheatBytecodeInMc)
+            {
+                // Confirmed hack-client bytecode in an active Minecraft profile (e.g., Prestige/Doomsday JAR in mods/)
+                // scores >90% even when Minecraft is currently closed, while reserving 99% for live active injection.
+                int minFloor = corroboratingCheatSignals >= 2 ? 95 : 91;
+                rawScore = Math.Clamp(rawScore, minFloor, 98);
+            }
+            else
+            {
+                // Unverified/external disk or historical evidence without active Minecraft process association
+                int diskCeiling = hasConfirmedCheat || prohibitedModsCount > 0 ? 68 : 48;
+                rawScore = Math.Min(rawScore, diskCeiling);
+            }
         }
         else if (report.Verdict.OverallAssessment == InvestigationVerdict.StrongEvidenceMinecraft)
         {
@@ -179,7 +203,7 @@ public static class CheatingLikelihoodCalculator
         };
 
         string summary = BuildSummary(finalScore, band, hasDirectMinecraftRuntime, hasActiveCheatProcess,
-            hasConfirmedCheatArtifactOrProhibitedMod, hasExecutionHistoryHit, hasUnavailableRequiredTelemetry);
+            hasConfirmedCheatArtifactOrProhibitedMod, hasConfirmedCheatBytecodeInMc, hasExecutionHistoryHit, hasUnavailableRequiredTelemetry);
 
         if (hasUnavailableRequiredTelemetry)
         {
@@ -200,20 +224,25 @@ public static class CheatingLikelihoodCalculator
         bool hasDirectMcRuntime,
         bool hasCheatProcess,
         bool hasArtifactOrMod,
+        bool hasConfirmedCheatBytecodeInMc,
         bool hasExec,
         bool incompleteTelemetry)
     {
-        string baseText = (hasDirectMcRuntime, hasCheatProcess, hasArtifactOrMod, hasExec) switch
+        string baseText = (hasDirectMcRuntime, hasCheatProcess, hasConfirmedCheatBytecodeInMc, hasArtifactOrMod, hasExec) switch
         {
-            (true, _, _, _) =>
+            (true, _, _, _, _) =>
                 $"{score}% ({band}): Direct runtime or active session association with prohibited software was observed on Minecraft.",
-            (false, true, _, _) =>
+            (false, true, _, _, _) =>
                 $"{score}% ({band}): A known cheat/macro process was active on the system alongside scan telemetry.",
-            (false, false, true, true) =>
+            (false, false, true, _, true) =>
+                $"{score}% ({band}): Confirmed hack client bytecode was found installed in an active Minecraft profile with corroborating user-access history (not running during scan).",
+            (false, false, true, _, false) =>
+                $"{score}% ({band}): Confirmed hack client bytecode was found installed inside an active Minecraft profile (no active game process running during scan).",
+            (false, false, false, true, true) =>
                 $"{score}% ({band}): Prohibited artifacts are corroborated by historical execution evidence, though active in-game use is unconfirmed.",
-            (false, false, true, false) =>
+            (false, false, false, true, false) =>
                 $"{score}% ({band}): Prohibited mod or cheat artifact was found on disk; no active runtime injection was observed during scan.",
-            (false, false, false, true) =>
+            (false, false, false, false, true) =>
                 $"{score}% ({band}): Historical execution or automation script indicators require staff verification.",
             _ => score >= 15
                 ? $"{score}% ({band}): Contextual anomalies or anti-forensic changes detected without confirmed cheat binaries."
@@ -251,10 +280,11 @@ public static class CheatingLikelihoodCalculator
     private static bool IsConfirmedCheatArtifactOrDisallowedMod(FindingRecord f)
     {
         if (f.RuleId is "MOD-PROHIBITED-POLICY" or "FILE-STAGED-CHEAT-JAR" or "FILE-PE-CHEAT-STRINGS" or
-            "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "MOD-LIBRARY-TAMPER")
-            return true;
+            "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "MOD-LIBRARY-TAMPER" or "MOD-EMBEDDED-EXECUTABLE")
+            return f.Severity >= Severity.High;
 
-        if (f.Classification == FindingClassification.ConfirmedCheatArtifact)
+        if (f.Classification == FindingClassification.ConfirmedCheatArtifact &&
+            f.RuleId is not "REG-DIALOG-MRU-CHEAT" and not "FILE-RECENT-LNK-CHEAT")
             return true;
 
         if (f.RuleId.StartsWith("CHEAT-", StringComparison.OrdinalIgnoreCase) &&
@@ -266,6 +296,7 @@ public static class CheatingLikelihoodCalculator
 
     private static bool IsDisguisedOrCloakedPayload(FindingRecord f) =>
         f.RuleId is "MOD-CONCEALED-IN-MODS" or "MOD-CONCEALED-PAYLOAD" or "FILE-DISGUISED-PAYLOAD" or
+            "MOD-DISGUISED-OR-POLYGLOT-ARCHIVE" or "MOD-JAVA-AGENT-ENTRYPOINT" or "MOD-MANIFEST-AGENT" or
             "FILE-HIDDEN-NTFS-ADS" or "FILE-CONCEALED-ATTRIBUTE" or "MOD-PACK-CLOAKED-PAYLOAD" or
             "MOD-RESOURCEPACK-XRAY" or "MOD-SHADERPACK-XRAY";
 
@@ -273,7 +304,8 @@ public static class CheatingLikelihoodCalculator
         f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("HIST-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId is "FILE-SCRIPT-STAGER-OR-CLICKER" or "PROC-MACRO-RUNTIME" or "PROC-JVM-CRASHLOG-AGENT";
+        f.RuleId is "REG-DIALOG-MRU-CHEAT" or "FILE-RECENT-LNK-CHEAT" or "FILE-SCRIPT-STAGER-OR-CLICKER" or
+            "PROC-MACRO-RUNTIME" or "PROC-JVM-CRASHLOG-AGENT";
 
     private static bool IsAntiForensicSignal(FindingRecord f) =>
         f.RuleId.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase);

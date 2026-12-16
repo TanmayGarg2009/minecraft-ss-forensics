@@ -43,7 +43,7 @@ Running `.\build.ps1` restores NuGet packages, runs the full test suite, and out
    - Audits running `java`/`javaw`/macro processes for loaded DLLs, JVM `-javaagent`/`-Dfabric.addMods` flags, open kernel file handles, external memory handles, PEB-unlinked DLLs, unbacked threads, `wglSwapBuffers` render hooks, spoofed Windows system process paths, and bounded memory cheat strings.
    - Checks Prefetch (`.pf`), BAM/DAM, ShimCache, NTFS `$UsnJrnl` deletion records, UserAssist, Jump Lists, WER/CrashDumps, `%TEMP%\hsperfdata_*`, `ConsoleHost_history.txt`, Downloads/Desktop/Startup/Temp/`$Recycle.Bin`, peripheral macro profiles (LGHUB/Synapse/Wooting/Bloody7), offline DNS cache, Chrome/Edge/Brave/Opera/Firefox cheat-domain history, and Windows anti-forensic tampering (cleared Event Logs `104`/`1102`, clock jumps `4616`, `vssadmin`/shadow deletion commands, ReadOnly Prefetch, IFEO, Defender exclusions, `hosts` overrides).
 3. **Interactive Post-Scan Menu**:
-   - `[G]` **Show in GUI**: Opens the offline interactive HTML report with 4 clean views (`Overview`, `Instances & Mods`, `Findings`, and `System & Coverage`), hiding technical forensic tables inside expandable sections by default.
+   - `[G]` **Show in GUI**: Opens the detailed offline interactive HTML dashboard (`Overview` with Cheat Likelihood gauge + key alerts + running processes, `Instances & Mods`, `All Findings`, `Processes & DLLs`, `History & Files`, and `Correlation & Scope`).
    - `[S]` **Save Report**: Exports sealed `.json`, `.txt`, `.csv`, `.md`, and/or `.html`.
    - `[M]`, `[F]`, `[C]`, `[V]`: Inspect mods, detailed findings, collector outcomes, or verify an existing JSON report SHA-256 seal in CMD.
 

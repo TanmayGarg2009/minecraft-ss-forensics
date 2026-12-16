@@ -389,6 +389,17 @@ public class V31ForensicEnhancementsTests : IDisposable
         report.CollectionOutcomes.Add(MinecraftSsForensics.Scanner.Observations.CollectionOutcome.PartiallySucceeded(
             "Instance:test", 0, TimeSpan.Zero, @"No mod folder at C:\Users\VictimUser\AppData\Roaming\.minecraft\mods"));
 
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "CHEAT-BYTECODE-CLASS",
+            FindingTitle = "Cheat Bytecode Match: ExampleClient",
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            FilePath = @"C:\Users\VictimUser\AppData\Roaming\.minecraft\mods\client.jar",
+            WhatIsProven = "Cheat package signature present inside JAR.",
+            WhatIsNotProven = "Active runtime injection not established while game is closed."
+        });
+
         string html = StandaloneHtmlExporter.ExportToHtml(report);
         string json = PortableJsonExporter.ExportToJson(report);
 
@@ -399,8 +410,12 @@ public class V31ForensicEnhancementsTests : IDisposable
         Assert.Contains("[REDACTED_USER]", json);
         Assert.Contains("64%", html);
         Assert.Contains("Instances &amp; Mods", html);
-        Assert.Contains("System &amp; Coverage", html);
-        Assert.Contains("Important (", html);
+        Assert.Contains("Processes &amp; DLLs", html);
+        Assert.Contains("History &amp; Files", html);
+        Assert.Contains("Correlation &amp; Scope", html);
+        Assert.Contains("What This Proves", html);
+        Assert.Contains("Limitations &amp; Not Proven", html);
+        Assert.Contains("Key Cheat &amp; Security Alerts", html);
         Assert.Contains("1,234,567 downloads", html);
     }
 
@@ -470,6 +485,7 @@ public class V31ForensicEnhancementsTests : IDisposable
 
         Assert.Single(findings);
         Assert.Equal("FILE-RECENT-LNK-CHEAT", findings[0].RuleId);
+        Assert.Equal(Severity.Critical, findings[0].Severity);
         Assert.Contains("prestige-client", findings[0].FindingTitle, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -650,5 +666,78 @@ public class V31ForensicEnhancementsTests : IDisposable
         Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-BYTECODE-AUTOMATION");
         Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-SECURITY-PRIMITIVE");
         Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-MODRINTH-LOW-DOWNLOADS");
+    }
+
+    [Fact]
+    public void CheatingLikelihood_ConfirmedHackClientBytecodeInModsFolder_ScoresAbove90Percent()
+    {
+        string modsJar = @"C:\Users\Player\AppData\Roaming\.sklauncher\instances\fabric-1-21-11\mods\no-chat-report.jar";
+        var report = new StandaloneReport
+        {
+            Verdict = new InvestigationVerdict { OverallAssessment = InvestigationVerdict.ProhibitedArtifactNotActive }
+        };
+        report.MinecraftInstallations.Add(new MinecraftInstallationInfo
+        {
+            InstanceId = "sk-1",
+            Name = "fabric-1-21-11",
+            RootPath = @"C:\Users\Player\AppData\Roaming\.sklauncher\instances\fabric-1-21-11",
+            ModsPath = @"C:\Users\Player\AppData\Roaming\.sklauncher\instances\fabric-1-21-11\mods"
+        });
+
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "CHEAT-BYTECODE-CLASS",
+            FindingTitle = "Cheat Bytecode / Class Match: Prestige Client",
+            FilePath = modsJar,
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.ModIntegrity
+        });
+
+        var bytecodeOnlyResult = CheatingLikelihoodCalculator.Evaluate(report, false);
+        Assert.InRange(bytecodeOnlyResult.ScorePercent, 91, 98);
+        Assert.Equal("Very High", bytecodeOnlyResult.Band);
+        Assert.Contains("no active game process", bytecodeOnlyResult.Summary, StringComparison.OrdinalIgnoreCase);
+
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "MOD-EMBEDDED-EXECUTABLE",
+            FindingTitle = "Executable Payload Embedded in Mod JAR: Prestige",
+            FilePath = modsJar,
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Disk
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "MOD-JAVA-AGENT-ENTRYPOINT",
+            FindingTitle = "Java Agent Instrumentation Defined in Mod Archive: 'no-chat-report.jar'",
+            FilePath = modsJar,
+            Severity = Severity.Critical,
+            Classification = FindingClassification.StrongIndicator,
+            EvidenceCategory = EvidenceCategory.ModIntegrity
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "REG-DIALOG-MRU-CHEAT",
+            FindingTitle = "File Open/Save Dialog Trace: Prestige Client",
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "FILE-RECENT-LNK-CHEAT",
+            FindingTitle = "Windows Recent Shortcut References Cheat Name: prestige-0.1.0",
+            FilePath = @"C:\Users\Player\AppData\Roaming\Microsoft\Windows\Recent\prestige-0.1.0.lnk",
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+
+        var corroboratedResult = CheatingLikelihoodCalculator.Evaluate(report, false);
+        Assert.InRange(corroboratedResult.ScorePercent, 95, 98);
+        Assert.Equal("Very High", corroboratedResult.Band);
+        Assert.Contains("not running during scan", corroboratedResult.Summary, StringComparison.OrdinalIgnoreCase);
     }
 }

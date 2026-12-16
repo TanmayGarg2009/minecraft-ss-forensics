@@ -486,6 +486,8 @@ public class RegistryScanner
                                     ValueData = extracted[..Math.Min(180, extracted.Length)],
                                     Significance = $"File dialog history matched '{sig.Name}'"
                                 });
+                                bool isHighRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                                    sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                                 findings.Add(new FindingRecord
                                 {
                                     RuleId = "REG-DIALOG-MRU-CHEAT",
@@ -493,9 +495,9 @@ public class RegistryScanner
                                     FindingTitle = $"File Open/Save Dialog Trace: {sig.Name}",
                                     Category = FindingCategory.RegistryArtifact,
                                     EvidenceCategory = EvidenceCategory.Historical,
-                                    Classification = FindingClassification.StrongIndicator,
-                                    Severity = Severity.Medium,
-                                    EvidenceStrength = EvidenceStrength.Moderate,
+                                    Classification = isHighRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                                    Severity = isHighRiskClient ? Severity.Critical : Severity.Medium,
+                                    EvidenceStrength = isHighRiskClient ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
                                     Confidence = ConfidenceLevel.High,
                                     DetectionMethod = DetectionMethod.HistoricalArtifact,
                                     SoftwareState = SoftwareEvidenceState.SoftwarePresent,
@@ -737,6 +739,8 @@ public class RegistryScanner
                         ValueData = $"Accessed: {lnk.LastWriteTimeUtc:yyyy-MM-dd HH:mm:ss} UTC",
                         Significance = $"Recent Windows shortcut matches known cheat artifact '{sig.Name}'"
                     });
+                    bool isHighRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                        sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                     findings.Add(new FindingRecord
                     {
                         RuleId = "FILE-RECENT-LNK-CHEAT",
@@ -744,9 +748,9 @@ public class RegistryScanner
                         FindingTitle = $"Windows Recent Shortcut References Cheat Name: {baseName}",
                         Category = FindingCategory.RegistryArtifact,
                         EvidenceCategory = EvidenceCategory.Historical,
-                        Classification = FindingClassification.StrongIndicator,
-                        Severity = Severity.Medium,
-                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Classification = isHighRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                        Severity = isHighRiskClient ? Severity.Critical : Severity.Medium,
+                        EvidenceStrength = isHighRiskClient ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
                         SoftwareState = SoftwareEvidenceState.SoftwarePresent,

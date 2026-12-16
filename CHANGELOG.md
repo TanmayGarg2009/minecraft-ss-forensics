@@ -4,6 +4,15 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.1.2] - 2026-12-16
+
+### Critical Hack-Client Risk Scoring, Smooth Real-Time ETA Bar & Full Browser Dashboard
+- **Confirmed Hack Client Severity & >90% Risk Calibration**: Elevated `CHEAT-BYTECODE-CLASS`, disguised cheat payloads (`MOD-EMBEDDED-EXECUTABLE`, `MOD-JAVA-AGENT-ENTRYPOINT`, `MOD-DISGUISED-OR-POLYGLOT-ARCHIVE` when matched against known cheat bytecode/natives), and high-risk cheat client Windows shell artifacts (`REG-DIALOG-MRU-CHEAT`, `FILE-RECENT-LNK-CHEAT`) to `Severity.Critical`. Calibrated `CheatingLikelihoodCalculator` so confirmed cheat client bytecode inside a Minecraft profile scores `91-98%` (`Very High`) without falsely raising clean/unverified mods (`0%`) or isolated non-Minecraft staging downloads.
+- **Smooth 1%-by-1% Console Progress Bar & Real-Time ETA**: Added `SmoothConsoleProgressBar` displaying a clean single-line filling bar (`1%, 2%, ... 100%`) with live elapsed time and smoothed ETA instead of printing per-stage milestone text.
+- **Full Detailed Browser GUI Preserved**: Restored the complete 6-tab offline HTML dashboard (`Overview`, `Instances & Mods`, `All Findings`, `Processes & DLLs`, `History & Files`, `Correlation & Scope`) with Key Alerts preview on Overview, collapsible empty profiles, per-instance SHA-256 mod inventories, and full `What This Proves` / `Limitations & Not Proven` technical panels.
+
+---
+
 ## [3.1.1] - 2026-12-16
 
 ### Simplified CMD/GUI UX & False-Positive Reduction
