@@ -317,8 +317,14 @@ public class SafeArchiveInspector : ISafeArchiveInspector
                 bool isStandardNativesDll =
                     entry.FullName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
                     (entry.FullName.StartsWith("natives/", StringComparison.OrdinalIgnoreCase) ||
+                     entry.FullName.StartsWith("native/", StringComparison.OrdinalIgnoreCase) ||
                      entry.FullName.Contains("/natives/", StringComparison.OrdinalIgnoreCase) ||
-                     entry.FullName.StartsWith("META-INF/natives/", StringComparison.OrdinalIgnoreCase));
+                     entry.FullName.Contains("/native/", StringComparison.OrdinalIgnoreCase) ||
+                     entry.FullName.StartsWith("META-INF/natives/", StringComparison.OrdinalIgnoreCase) ||
+                     entry.FullName.StartsWith("META-INF/native/", StringComparison.OrdinalIgnoreCase) ||
+                     entry.FullName.StartsWith("com/sun/jna/", StringComparison.OrdinalIgnoreCase) ||
+                     entry.FullName.StartsWith("org/sqlite/native/", StringComparison.OrdinalIgnoreCase)) &&
+                    CheatDetectionDatabase.MatchFileName(Path.GetFileName(entry.FullName)) == null;
 
                 if (!isStandardNativesDll)
                 {

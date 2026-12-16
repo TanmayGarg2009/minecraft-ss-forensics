@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
+using MinecraftSsForensics.Scanner.Process;
 
 namespace MinecraftSsForensics.Scanner.App;
 
@@ -38,29 +39,13 @@ public static class ConsoleReportRenderer
 
     public static void RenderSummary(TextWriter output, StandaloneReport report, bool useColors = false)
     {
+        report = PrivacyBoundary.CreateSanitizedCopy(report);
         bool color = useColors && !Console.IsOutputRedirected;
 
-        WriteLineColored(output, new string('=', 74), ConsoleColor.DarkCyan, color);
-        WriteLineColored(output, " MINECRAFT SS FORENSICS - CMD INVESTIGATION SUMMARY", ConsoleColor.Cyan, color);
-        WriteLineColored(output, new string('=', 74), ConsoleColor.DarkCyan, color);
-        output.WriteLine($" Scan ID       : {report.ReportId}");
-        output.WriteLine($" Timestamp     : {report.ScanStartedAt:yyyy-MM-dd HH:mm:ss} UTC ({report.ScanDurationMs} ms)");
-        output.WriteLine($" Mode / Policy : {report.ScanMode} / {report.PolicyEvaluation.AppliedGamemode}");
-        output.WriteLine($" Online Hash   : {(report.Consent.PerformOnlineVerification ? "Enabled (Opt-In)" : "Disabled (Offline Only)")}");
-        output.WriteLine($" Browser Audit : {(report.Consent.InspectBrowserHistory ? "Enabled (Opt-In)" : "Skipped (Opt-Out)")}");
-        output.WriteLine();
-
-        var verdictColor = report.Verdict.OverallAssessment switch
-        {
-            InvestigationVerdict.StrongEvidenceMinecraft => ConsoleColor.Red,
-            InvestigationVerdict.SuspiciousRuntimeReview => ConsoleColor.Yellow,
-            InvestigationVerdict.ProhibitedArtifactNotActive => ConsoleColor.DarkYellow,
-            InvestigationVerdict.InconclusiveTelemetry => ConsoleColor.Magenta,
-            _ => ConsoleColor.Green
-        };
-
-        output.Write(" VERDICT       : ");
-        WriteLineColored(output, report.Verdict.OverallAssessment, verdictColor, color);
+        WriteLineColored(output, new string('=', 68), ConsoleColor.DarkCyan, color);
+        WriteLineColored(output, " MINECRAFT SS FORENSICS - SCAN SUMMARY", ConsoleColor.Cyan, color);
+        WriteLineColored(output, new string('=', 68), ConsoleColor.DarkCyan, color);
+        output.WriteLine($" Report ID   : {report.ReportId} ({report.ScanDurationMs / 1000.0:F1}s)");
 
         var likelihoodColor = report.Verdict.LikelihoodScorePercent switch
         {
@@ -70,98 +55,90 @@ public static class ConsoleReportRenderer
             >= 15 => ConsoleColor.Cyan,
             _ => ConsoleColor.Green
         };
-        output.Write(" CHEAT RISK    : ");
+        output.Write(" Cheat Risk  : ");
         WriteLineColored(output, $"{report.Verdict.LikelihoodScorePercent}% ({report.Verdict.LikelihoodBand})", likelihoodColor, color);
+
+        var verdictColor = report.Verdict.OverallAssessment switch
+        {
+            InvestigationVerdict.StrongEvidenceMinecraft => ConsoleColor.Red,
+            InvestigationVerdict.SuspiciousRuntimeReview => ConsoleColor.Yellow,
+            InvestigationVerdict.ProhibitedArtifactNotActive => ConsoleColor.DarkYellow,
+            InvestigationVerdict.InconclusiveTelemetry => ConsoleColor.Magenta,
+            _ => ConsoleColor.Green
+        };
+        output.Write(" Verdict     : ");
+        WriteLineColored(output, report.Verdict.OverallAssessment, verdictColor, color);
         if (!string.IsNullOrWhiteSpace(report.Verdict.LikelihoodSummary))
-            output.WriteLine($" Likelihood    : {SanitizeForConsole(report.Verdict.LikelihoodSummary)}");
+            output.WriteLine($" Basis       : {SanitizeForConsole(report.Verdict.LikelihoodSummary)}");
 
-        output.WriteLine($" Summary       : {SanitizeForConsole(report.Verdict.Recommendation)}");
-        foreach (var t in report.Verdict.KeyTakeaways)
-            output.WriteLine($"   * {SanitizeForConsole(t)}");
-        output.WriteLine();
-
-        WriteLineColored(output, new string('-', 74), ConsoleColor.DarkGray, color);
-        output.WriteLine($" Installations : {report.MinecraftInstallations.Count}   |  Mods Audited  : {report.ModInventory.Count} (Verified: {report.SummaryCounts.VerifiedMods}, Unknown: {report.SummaryCounts.UnverifiedMods}, Prohibited: {report.SummaryCounts.ProhibitedMods})");
-        output.WriteLine($" Processes     : {report.RunningProcesses.Count}   |  Modules Loaded: {report.LoadedModules.Count}");
-        output.WriteLine($" Findings      : {report.SummaryCounts.TotalFindings}  (Critical: {report.SummaryCounts.Critical}, High: {report.SummaryCounts.High}, Medium: {report.SummaryCounts.Medium}, Low: {report.SummaryCounts.Low}, Info: {report.SummaryCounts.Informational})");
-        output.WriteLine($" Incomplete    : {report.SummaryCounts.IncompleteOrFailedChecks} check(s) limited/unavailable");
-        output.WriteLine($" Integrity     : {report.ReportIntegrityHash}");
-        WriteLineColored(output, new string('-', 74), ConsoleColor.DarkGray, color);
+        WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
+        output.WriteLine($" Profiles: {report.MinecraftInstallations.Count} | Mods: {report.ModInventory.Count} ({report.SummaryCounts.VerifiedMods} verified, {report.SummaryCounts.ProhibitedMods} prohibited)");
+        output.WriteLine($" Active Processes: {report.RunningProcesses.Count} | Findings: {report.SummaryCounts.TotalFindings} | Limited Checks: {report.SummaryCounts.IncompleteOrFailedChecks}");
+        WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
 
         if (report.RunningProcesses.Count > 0)
         {
             output.WriteLine();
-            WriteLineColored(output, "[*] ACTIVE PROCESSES INSPECTED", ConsoleColor.Cyan, color);
+            WriteLineColored(output, "RUNNING MINECRAFT / TARGET PROCESSES", ConsoleColor.Cyan, color);
             foreach (var p in report.RunningProcesses)
             {
-                output.WriteLine($"  - PID {p.ProcessId,-6} {SanitizeForConsole(p.ProcessName),-18} Modules={p.ModuleStatus} Start={p.StartTime?.ToUniversalTime().ToString("HH:mm:ss 'UTC'") ?? "?"}");
+                output.WriteLine($"  - PID {p.ProcessId,-6} {SanitizeForConsole(p.ProcessName)} ({p.ModuleStatus})");
                 if (!string.IsNullOrWhiteSpace(p.ExecutablePath))
-                    output.WriteLine($"      Path : {SanitizeForConsole(p.ExecutablePath)}");
-                if (!string.IsNullOrWhiteSpace(p.AmbiguityReason))
-                    output.WriteLine($"      Note : {SanitizeForConsole(p.AmbiguityReason)}");
+                    output.WriteLine($"    Path: {SanitizeForConsole(p.ExecutablePath)}");
             }
         }
 
-        if (report.Findings.Count > 0)
+        var actionable = report.Findings
+            .Where(f => f.Classification != FindingClassification.Informational && f.Severity >= Severity.Medium)
+            .OrderByDescending(f => f.Severity)
+            .ThenByDescending(f => f.Classification)
+            .ToList();
+        int hiddenCount = report.Findings.Count - actionable.Count;
+
+        if (actionable.Count > 0)
         {
             output.WriteLine();
-            WriteLineColored(output, $"[!] FORENSIC FINDINGS ({report.Findings.Count})", ConsoleColor.Yellow, color);
+            WriteLineColored(output, $"KEY FINDINGS ({actionable.Count})", ConsoleColor.Yellow, color);
             int idx = 1;
-            foreach (var f in report.Findings.OrderByDescending(x => x.Severity))
+            foreach (var f in actionable.Take(12))
             {
                 var sevColor = f.Severity switch
                 {
                     Severity.Critical => ConsoleColor.Red,
                     Severity.High => ConsoleColor.DarkRed,
                     Severity.Medium => ConsoleColor.Yellow,
-                    Severity.Low => ConsoleColor.Cyan,
-                    _ => ConsoleColor.Gray
+                    _ => ConsoleColor.Cyan
                 };
 
-                output.Write($"  [{idx++,2}] ");
-                WriteColored(output, $"[{f.Severity.ToString().ToUpperInvariant(),-8}]", sevColor, color);
+                output.Write($"  {idx++,2}. ");
+                WriteColored(output, $"[{f.Severity.ToString().ToUpperInvariant()}]", sevColor, color);
                 output.WriteLine($" {SanitizeForConsole(f.FindingTitle)}");
-                output.WriteLine($"       Rule: {f.RuleId} | State: {f.SoftwareState} | Source: {SanitizeForConsole(f.EvidenceSource)} | Conf: {f.Confidence}");
                 if (!string.IsNullOrWhiteSpace(f.FilePath))
-                    output.WriteLine($"       Path: {SanitizeForConsole(f.FilePath)}");
+                    output.WriteLine($"      File: {SanitizeForConsole(f.GetRedactedPath())}");
                 if (!string.IsNullOrWhiteSpace(f.Interpretation))
-                    output.WriteLine($"       Fact: {SanitizeForConsole(f.Interpretation)}");
-                if (!string.IsNullOrWhiteSpace(f.Limitations))
-                    output.WriteLine($"       Limit: {SanitizeForConsole(f.Limitations)}");
+                {
+                    string shortFact = f.Interpretation.Length > 150 ? f.Interpretation[..150] + "..." : f.Interpretation;
+                    output.WriteLine($"      Note: {SanitizeForConsole(shortFact)}");
+                }
             }
+            if (actionable.Count > 12)
+                output.WriteLine($"  ... +{actionable.Count - 12} more (press [G] for Browser GUI or [F] for full list).");
         }
         else
         {
             output.WriteLine();
-            WriteLineColored(output, "[OK] No suspicious findings or policy violations recorded in inspected scope.", ConsoleColor.Green, color);
+            WriteLineColored(output, "[OK] No high-risk or suspicious findings detected in inspected scope.", ConsoleColor.Green, color);
         }
 
-        var limitedOutcomes = report.CollectionOutcomes
-            .Where(o => o.Status != CollectionStatus.Success)
-            .ToList();
-        if (limitedOutcomes.Count > 0)
+        if (hiddenCount > 0)
         {
-            output.WriteLine();
-            WriteLineColored(output, "[i] COLLECTION SCOPE & LIMITATIONS", ConsoleColor.DarkYellow, color);
-            foreach (var o in limitedOutcomes)
-            {
-                output.WriteLine($"  - {o.CollectorName}: {o.Status} — {SanitizeForConsole(o.Reason)}");
-            }
-        }
-
-        if (report.TimelineEvents.Count > 0)
-        {
-            output.WriteLine();
-            WriteLineColored(output, "[*] RECENT FORENSIC TIMELINE (LATEST 12 UTC EVENTS)", ConsoleColor.Cyan, color);
-            foreach (var ev in report.TimelineEvents.Take(12))
-            {
-                output.WriteLine($"  - {ev.Timestamp:yyyy-MM-dd HH:mm:ss} UTC | {ev.Source,-24} | {SanitizeForConsole(ev.Description)}");
-            }
+            output.WriteLine($"  (+{hiddenCount} low/informational note(s) hidden for clarity — press [F] or [G] to view all)");
         }
     }
 
     public static void RenderCategoryDetails(TextWriter output, StandaloneReport report, string mode)
     {
+        report = PrivacyBoundary.CreateSanitizedCopy(report);
         output.WriteLine();
         switch (mode)
         {

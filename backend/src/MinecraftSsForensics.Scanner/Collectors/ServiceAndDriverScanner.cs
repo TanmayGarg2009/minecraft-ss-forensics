@@ -141,7 +141,8 @@ public class ServiceAndDriverScanner
                         };
 
                         // Verify Authenticode digital signature
-                        if (File.Exists(cleanPath))
+                        bool binaryExists = File.Exists(cleanPath);
+                        if (binaryExists)
                         {
                             var trust = AuthenticodeTrustValidator.VerifyFileTrust(cleanPath);
                             record.IsSigned = trust.IsSigned;
@@ -152,35 +153,41 @@ public class ServiceAndDriverScanner
 
                         records.Add(record);
 
-                        // If an unsigned or untrusted driver or service is registered in a user directory, flag as suspicious
+                        // If a service or driver is registered in a user directory, distinguish live unsigned binaries from stale missing temp drivers (e.g. HWiNFO)
                         if (isUserDir && !record.IsTrustedSignature)
                         {
                             findings.Add(new FindingRecord
                             {
                                 RuleId = "DRV-SUSP-USERDIR-SERVICE",
-                                DetectionName = $"Unsigned / Untrusted Service or Driver in User Directory: {subKeyName}",
-                                FindingTitle = $"Unsigned / Untrusted Service or Driver in User Directory: {subKeyName}",
-                                Category = FindingCategory.ProcessInjection,
-                                EvidenceCategory = EvidenceCategory.RunningProcess,
-                                Classification = FindingClassification.Suspicious,
-                                Severity = Severity.Medium,
-                                EvidenceStrength = EvidenceStrength.Moderate,
-                                Confidence = ConfidenceLevel.High,
+                                DetectionName = binaryExists
+                                    ? $"Unsigned / Untrusted Service or Driver in User Directory: {subKeyName}"
+                                    : $"Stale Service/Driver Entry Pointing to Missing Temp File: {subKeyName}",
+                                FindingTitle = binaryExists
+                                    ? $"Unsigned / Untrusted Service or Driver in User Directory: {subKeyName}"
+                                    : $"Stale Service/Driver Entry Pointing to Missing Temp File: {subKeyName}",
+                                Category = binaryExists ? FindingCategory.ProcessInjection : FindingCategory.RegistryArtifact,
+                                EvidenceCategory = binaryExists ? EvidenceCategory.RunningProcess : EvidenceCategory.Historical,
+                                Classification = binaryExists ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
+                                Severity = binaryExists ? Severity.Medium : Severity.Low,
+                                EvidenceStrength = binaryExists ? EvidenceStrength.Moderate : EvidenceStrength.Weak,
+                                Confidence = binaryExists ? ConfidenceLevel.High : ConfidenceLevel.Low,
                                 DetectionMethod = DetectionMethod.MetadataRule,
                                 EvidenceSource = "Registry:Services",
                                 FilePath = cleanPath,
                                 IsInScanWindow = false,
                                 EvidenceClusterId = "CLUSTER-SVC-" + subKeyName.ToLowerInvariant(),
-                                Interpretation = $"Service '{subKeyName}' is registered pointing to file '{cleanPath}' without trusted signature.",
-                                TechnicalExplanation = $"Service '{subKeyName}' (Type {serviceType}) has ImagePath pointing to user directory: '{cleanPath}'. Digital signature verification: {record.TrustStatusExplanation ?? "Unsigned"}.",
-                                WhyItMatters = "Vulnerable driver exploitation (BYOVD) and custom ghost client kernel loaders often register temporary services from %TEMP% or user folders.",
-                                AlternativeLegitimateExplanations = "Custom development tools, peripheral drivers, or gaming software installed to non-standard paths.",
-                                WhatIsProven = $"Service '{subKeyName}' is registered in HKLM Services pointing to a file in a user-writable directory.",
-                                WhatIsNotProven = "Does not prove the service or driver interacts with Minecraft or modifies memory without runtime driver telemetry.",
-                                Limitations = "Service registry configuration. Does not establish active memory interaction with javaw.exe.",
-                                RecommendedReview = "Examine binary exports and driver certificate.",
-                                EvidenceStrengtheningFinding = "Service ImagePath matches a known vulnerable driver hash (e.g. gdrv.sys, mhyprot2.sys, kprocesshacker.sys).",
-                                EvidenceWeakeningFinding = "Service belongs to an established software vendor and is signed with a valid certificate."
+                                Interpretation = binaryExists
+                                    ? $"Service '{subKeyName}' is registered pointing to file '{cleanPath}' without trusted signature."
+                                    : $"Service/driver key '{subKeyName}' points to '{cleanPath}', which no longer exists on disk (common leftover from temporary hardware monitors or uninstalled tools).",
+                                TechnicalExplanation = $"Service '{subKeyName}' (Type {serviceType}) has ImagePath pointing to user directory: '{cleanPath}'. {(binaryExists ? $"Digital signature verification: {record.TrustStatusExplanation ?? "Unsigned"}." : "Target binary does not exist on disk.")}",
+                                WhyItMatters = "Temporary kernel drivers in %TEMP% can belong to either benign hardware monitors (HWiNFO/CPU-Z) or custom BYOVD loaders.",
+                                AlternativeLegitimateExplanations = "Hardware diagnostic tools (e.g., HWiNFO, GPU-Z, Corsair/Razer updaters) that extract and delete temporary drivers on exit.",
+                                WhatIsProven = $"Service '{subKeyName}' is registered in HKLM Services pointing to a user-writable path{(binaryExists ? "." : ", though the target file is currently absent.")}",
+                                WhatIsNotProven = "Does not prove the service or driver interacted with Minecraft or ran unsigned code without a live binary.",
+                                Limitations = binaryExists
+                                    ? "Service registry configuration. Does not establish active memory interaction with javaw.exe."
+                                    : "Binary missing on disk; digital signature could not be evaluated.",
+                                RecommendedReview = binaryExists ? "Examine binary exports and driver certificate." : "Confirm whether the key belongs to a benign monitoring utility."
                             });
                         }
 

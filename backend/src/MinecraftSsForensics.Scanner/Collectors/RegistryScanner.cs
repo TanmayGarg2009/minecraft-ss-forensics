@@ -704,7 +704,16 @@ public class RegistryScanner
         try
         {
             string recentDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Recent");
-            if (!Directory.Exists(recentDir)) return;
+            ScanRecentShortcutsInDirectory(recentDir, records, findings);
+        }
+        catch { }
+    }
+
+    public static void ScanRecentShortcutsInDirectory(string recentDir, List<RegistryEvidenceItem> records, List<FindingRecord> findings)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(recentDir) || !Directory.Exists(recentDir)) return;
 
             var lnkFiles = new DirectoryInfo(recentDir)
                 .GetFiles("*.lnk", SearchOption.TopDirectoryOnly)
@@ -714,6 +723,10 @@ public class RegistryScanner
             foreach (var lnk in lnkFiles)
             {
                 string baseName = Path.GetFileNameWithoutExtension(lnk.Name);
+                if (baseName.Contains("linux-", StringComparison.OrdinalIgnoreCase) ||
+                    baseName.Contains("macos", StringComparison.OrdinalIgnoreCase) ||
+                    baseName.Contains("darwin", StringComparison.OrdinalIgnoreCase))
+                    continue;
                 var sig = CheatDetectionDatabase.MatchFileName(baseName);
                 if (sig != null)
                 {

@@ -399,6 +399,256 @@ public class V31ForensicEnhancementsTests : IDisposable
         Assert.Contains("[REDACTED_USER]", json);
         Assert.Contains("64%", html);
         Assert.Contains("Instances &amp; Mods", html);
+        Assert.Contains("System &amp; Coverage", html);
+        Assert.Contains("Important (", html);
         Assert.Contains("1,234,567 downloads", html);
+    }
+
+    [Fact]
+    public async Task SafeArchiveInspector_IgnoresBenignNativeLibsWhileFlaggingCheatDlls()
+    {
+        var inspector = new SafeArchiveInspector();
+
+        string benignJar = Path.Combine(_workspace, "netty-benign.jar");
+        using (var zip = ZipFile.Open(benignJar, ZipArchiveMode.Create))
+        {
+            var modJson = zip.CreateEntry("fabric.mod.json");
+            using (var w = new StreamWriter(modJson.Open()))
+                await w.WriteAsync("{\"schemaVersion\":1,\"id\":\"benignnetty\",\"name\":\"Benign Netty\",\"version\":\"1.0.0\"}");
+
+            foreach (string benignDll in new[]
+            {
+                "META-INF/native/netty_quiche42_windows_x86_64.dll",
+                "com/sun/jna/win32-x86-64/jnidispatch.dll",
+                "org/sqlite/native/Windows/x86_64/sqlitejdbc.dll"
+            })
+            {
+                var e = zip.CreateEntry(benignDll);
+                using var s = e.Open();
+                await s.WriteAsync(new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+            }
+        }
+
+        var benignMeta = await inspector.InspectModJarAsync(benignJar);
+        Assert.Empty(benignMeta.EmbeddedExecutables);
+
+        string suspectJar = Path.Combine(_workspace, "disguised-cheat.jar");
+        using (var zip = ZipFile.Open(suspectJar, ZipArchiveMode.Create))
+        {
+            foreach (string cheatNative in new[]
+            {
+                "io/imgui/java/native-bin/imgui-java64.dll",
+                "META-INF/native/slinkyhook.dll",
+                "payload/helper.exe"
+            })
+            {
+                var e = zip.CreateEntry(cheatNative);
+                using var s = e.Open();
+                await s.WriteAsync(new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+            }
+        }
+
+        var suspectMeta = await inspector.InspectModJarAsync(suspectJar);
+        Assert.Contains("io/imgui/java/native-bin/imgui-java64.dll", suspectMeta.EmbeddedExecutables);
+        Assert.Contains("META-INF/native/slinkyhook.dll", suspectMeta.EmbeddedExecutables);
+        Assert.Contains("payload/helper.exe", suspectMeta.EmbeddedExecutables);
+    }
+
+    [Fact]
+    public void RegistryScanner_IgnoresNonWindowsBuildShortcutsWhileFlaggingCheatShortcuts()
+    {
+        string recentDir = Path.Combine(_workspace, "Recent");
+        Directory.CreateDirectory(recentDir);
+
+        File.WriteAllBytes(Path.Combine(recentDir, "prestige-0.1.0-linux-x86_64.lnk"), new byte[] { 0x4C, 0x00, 0x00, 0x00 });
+        File.WriteAllBytes(Path.Combine(recentDir, "meteor-macos-arm64.lnk"), new byte[] { 0x4C, 0x00, 0x00, 0x00 });
+        File.WriteAllBytes(Path.Combine(recentDir, "prestige-client.lnk"), new byte[] { 0x4C, 0x00, 0x00, 0x00 });
+
+        var records = new List<RegistryEvidenceItem>();
+        var findings = new List<FindingRecord>();
+        RegistryScanner.ScanRecentShortcutsInDirectory(recentDir, records, findings);
+
+        Assert.Single(findings);
+        Assert.Equal("FILE-RECENT-LNK-CHEAT", findings[0].RuleId);
+        Assert.Contains("prestige-client", findings[0].FindingTitle, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void StaticBytecodeAnalyzer_RequiresRobotClassForConstantPoolInputSimulation()
+    {
+        static byte[] CreateClassBytes(string internalClassName, string literal)
+        {
+            using var ms = new MemoryStream();
+            void WriteU2(ushort v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)(v & 0xFF)); }
+            void WriteU4(uint v) { WriteU2((ushort)(v >> 16)); WriteU2((ushort)(v & 0xFFFF)); }
+            void WriteUtf8(string s)
+            {
+                byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(s);
+                ms.WriteByte(1);
+                WriteU2((ushort)utf8.Length);
+                ms.Write(utf8, 0, utf8.Length);
+            }
+
+            WriteU4(0xCAFEBABE);
+            WriteU2(0);
+            WriteU2(52);
+            WriteU2(6); // 5 entries (#1..#5)
+            ms.WriteByte(7); WriteU2(2); // #1 Class -> #2 (this)
+            WriteUtf8(internalClassName); // #2
+            ms.WriteByte(7); WriteU2(4); // #3 Class -> #4 (super)
+            WriteUtf8("java/lang/Object"); // #4
+            WriteUtf8(literal); // #5
+
+            WriteU2(0x0021); // access_flags
+            WriteU2(1); // this_class #1
+            WriteU2(3); // super_class #3
+            WriteU2(0); // interfaces_count
+            WriteU2(0); // fields_count
+            WriteU2(0); // methods_count
+            WriteU2(0); // attributes_count
+            return ms.ToArray();
+        }
+
+        string safeJar = Path.Combine(_workspace, "glfw-safe.jar");
+        using (var zip = ZipFile.Open(safeJar, ZipArchiveMode.Create))
+        {
+            var e = zip.CreateEntry("me/example/SafeScreen.class");
+            using var s = e.Open();
+            byte[] cls = CreateClassBytes("me/example/SafeScreen", "glfwSetCursorPos");
+            s.Write(cls, 0, cls.Length);
+        }
+
+        using (var za = ZipFile.OpenRead(safeJar))
+        {
+            var safeBc = StaticBytecodeAnalyzer.AnalyzeArchive(za);
+            Assert.DoesNotContain(safeBc.DetectedCapabilities, c => c.CapabilityType == BytecodeCapabilityType.InputSimulation);
+        }
+
+        string robotJar = Path.Combine(_workspace, "robot-sim.jar");
+        using (var zip = ZipFile.Open(robotJar, ZipArchiveMode.Create))
+        {
+            var e = zip.CreateEntry("me/example/AutoClicker.class");
+            using var s = e.Open();
+            byte[] cls = CreateClassBytes("me/example/AutoClicker", "java/awt/Robot");
+            s.Write(cls, 0, cls.Length);
+        }
+
+        using (var za = ZipFile.OpenRead(robotJar))
+        {
+            var robotBc = StaticBytecodeAnalyzer.AnalyzeArchive(za);
+            Assert.Contains(robotBc.DetectedCapabilities, c => c.CapabilityType == BytecodeCapabilityType.InputSimulation);
+        }
+    }
+
+    private sealed class StubArchiveInspector : ISafeArchiveInspector
+    {
+        private readonly ModMetadata _meta;
+        public StubArchiveInspector(ModMetadata meta) => _meta = meta;
+        public Task<ModMetadata> InspectModJarAsync(string filePath, CancellationToken cancellationToken = default) => Task.FromResult(_meta);
+    }
+
+    private sealed class StubVerifier : IModVerifier
+    {
+        private readonly ModVerificationResult _result;
+        public StubVerifier(ModVerificationResult result) => _result = result;
+        public Task<ModVerificationResult> VerifyModAsync(DiscoveredMod mod, CancellationToken ct = default) => Task.FromResult(_result);
+    }
+
+    [Fact]
+    public async Task StandaloneScannerEngine_SuppressesNoisySecurityAndAutomationFlagsOnHighTrustModrinthMods()
+    {
+        string instDir = Path.Combine(_workspace, "PackProfile");
+        string modsDir = Path.Combine(instDir, "mods");
+        Directory.CreateDirectory(modsDir);
+        string modJar = Path.Combine(modsDir, "ImmediatelyFast-1.2.21.jar");
+        File.WriteAllBytes(modJar, new byte[] { 0x50, 0x4B, 0x03, 0x04 });
+
+        ModMetadata CreateMeta() => new ModMetadata
+        {
+            ModId = "immediatelyfast",
+            ModName = "ImmediatelyFast",
+            Version = "1.2.21",
+            Loader = "Fabric",
+            DuplicateZipEntryCount = 2,
+            ObfuscationFlags = new List<string> { "Single-letter classes: 22%" },
+            SecurityBehaviorFlags = new List<string>
+            {
+                "Encrypted/encoded dynamic payload loading markers (AES/Cipher + Base64 + defineClass/URLClassLoader).",
+                "Reflective classloader/MethodHandles URL injection primitive (addUrlFwd / lenni0451 reflect) detected."
+            },
+            BytecodeAnalysis = new BytecodeAnalysisResult
+            {
+                DetectedCapabilities = new List<BytecodeCapabilityFinding>
+                {
+                    new() { CapabilityType = BytecodeCapabilityType.PacketManipulation, ClassName = "net/raphimc/Foo" }
+                }
+            }
+        };
+
+        List<DiscoveredInstallation> Discover() => new()
+        {
+            new DiscoveredInstallation
+            {
+                InstanceId = "pack-1",
+                Name = "Pack Profile",
+                LauncherType = "Official Launcher",
+                GameDirectory = instDir,
+                ModsPath = modsDir,
+                ConfigPath = Path.Combine(instDir, "config"),
+                LogsPath = Path.Combine(instDir, "logs"),
+                DirectoryExists = true,
+                IsAccessible = true
+            }
+        };
+
+        var consent = new ConsentScopeConfig
+        {
+            ConsentGiven = true,
+            PerformOnlineVerification = true,
+            InspectProcessesAndModules = false,
+            InspectExecutionArtifacts = false,
+            InspectRegistryArtifacts = false,
+            InspectUsbHistory = false,
+            InspectFileDiscovery = false,
+            InspectServicesAndDrivers = false,
+            InspectAntiForensics = false,
+            InspectDnsCache = false
+        };
+
+        var trustedEngine = new StandaloneScannerEngine(
+            archiveInspector: new StubArchiveInspector(CreateMeta()),
+            verifier: new StubVerifier(new ModVerificationResult
+            {
+                State = ModVerificationState.VERIFIED_EXACT_RELEASE,
+                Provider = "Modrinth",
+                ProjectName = "ImmediatelyFast",
+                DownloadCount = 120_000
+            }),
+            installationDiscoveryOverride: Discover);
+
+        var trustedReport = await trustedEngine.ExecuteScanAsync(consent, policy: new ModPolicyRegistry().GetPolicy("all"));
+
+        Assert.DoesNotContain(trustedReport.Findings, f => f.RuleId == "MOD-BYTECODE-AUTOMATION");
+        Assert.DoesNotContain(trustedReport.Findings, f => f.RuleId == "MOD-SECURITY-PRIMITIVE");
+        Assert.DoesNotContain(trustedReport.Findings, f => f.RuleId == "MOD-ARCHIVE-ANOMALY");
+        Assert.DoesNotContain(trustedReport.Findings, f => f.RuleId == "MOD-OBFUSCATED-BYTECODE");
+        Assert.DoesNotContain(trustedReport.Findings, f => f.RuleId == "MOD-MODRINTH-LOW-DOWNLOADS");
+
+        var lowDownloadEngine = new StandaloneScannerEngine(
+            archiveInspector: new StubArchiveInspector(CreateMeta()),
+            verifier: new StubVerifier(new ModVerificationResult
+            {
+                State = ModVerificationState.VERIFIED_EXACT_RELEASE,
+                Provider = "Modrinth",
+                ProjectName = "UnknownLowMod",
+                DownloadCount = 120
+            }),
+            installationDiscoveryOverride: Discover);
+
+        var lowReport = await lowDownloadEngine.ExecuteScanAsync(consent, policy: new ModPolicyRegistry().GetPolicy("all"));
+
+        Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-BYTECODE-AUTOMATION");
+        Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-SECURITY-PRIMITIVE");
+        Assert.Contains(lowReport.Findings, f => f.RuleId == "MOD-MODRINTH-LOW-DOWNLOADS");
     }
 }

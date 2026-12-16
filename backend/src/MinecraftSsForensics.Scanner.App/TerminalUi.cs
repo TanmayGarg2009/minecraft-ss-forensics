@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.1.0";
+    private const string Version = "3.1.1";
 
     public static async Task<int> RunInteractiveAsync()
     {
@@ -22,12 +22,11 @@ public static class TerminalUi
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine("========================================================================");
-        Console.WriteLine($"  {AppName.ToUpperInvariant()} - FORENSIC SCANNER v{Version}");
+        Console.WriteLine($"  {AppName} v{Version}");
         Console.WriteLine("========================================================================");
         Console.ResetColor();
-        Console.WriteLine("Mode      : Read-Only CMD Scanner + Optional Local GUI Report");
-        Console.WriteLine("Privacy   : Runs locally; browser history checks only cheat domains (no passwords/cookies).");
-        Console.WriteLine();
+        Console.WriteLine("Read-only local scan of Minecraft folders, running processes,");
+        Console.WriteLine("Modrinth hashes, history, staging files, and cheat domains.");
 
         bool isAdmin = false;
         try
@@ -43,40 +42,26 @@ public static class TerminalUi
 
         Console.ForegroundColor = isAdmin ? ConsoleColor.Green : ConsoleColor.Yellow;
         Console.WriteLine(isAdmin
-            ? "[+] Privileges: Administrator (full Prefetch, Event Log, and handle visibility enabled)."
-            : "[!] Privileges: Standard User (Prefetch/Security Event Logs/some handles may be restricted).");
+            ? "Privileges: Administrator (full system visibility enabled)."
+            : "Privileges: Standard User (run as Administrator for Prefetch & Security Logs).");
         Console.ResetColor();
         Console.WriteLine();
 
-        Console.WriteLine("Automatic Full Audit Scope (no extra configuration prompts):");
-        Console.WriteLine("  1. Auto-detect all Minecraft root folders, launchers, and active game sessions");
-        Console.WriteLine("  2. Audit mods, resourcepacks, shaderpacks, hidden/disguised files & Modrinth hashes");
-        Console.WriteLine("  3. Audit java/javaw processes, loaded DLLs, JVM args, unbacked threads & render hooks");
-        Console.WriteLine("  4. Audit Windows Prefetch, BAM/DAM, UserAssist, ShimCache, USN, JumpLists & PSReadLine");
-        Console.WriteLine("  5. Audit staging folders, $Recycle.Bin, macro tools, browser cheat domains & anti-forensics");
-        Console.WriteLine();
-
-        Console.Write("Grant explicit consent to start read-only scan? [Y/n]: ");
+        Console.Write("Start read-only scan? [Y/n]: ");
         string? consentAnswer = Console.ReadLine()?.Trim();
         if (!string.IsNullOrEmpty(consentAnswer) && !consentAnswer.StartsWith("y", StringComparison.OrdinalIgnoreCase))
         {
-            Console.WriteLine("Consent declined. Scan cancelled.");
+            Console.WriteLine("Scan cancelled.");
             return 0;
         }
 
         var reg = new ModPolicyRegistry();
         ServerGamemodePolicy selectedPolicy = reg.GetPolicy("all-modes-v1");
 
-        Console.WriteLine();
         var locator = new InstallationLocator();
         var installations = locator.DiscoverInstallations();
-        Console.WriteLine($"Detected {installations.Count} Minecraft root profile(s) (+ any active runtime game directories):");
-        foreach (var inst in installations)
-        {
-            Console.WriteLine($"  - [{inst.LauncherType}] {ConsoleReportRenderer.SanitizeForConsole(inst.Name)} -> {ConsoleReportRenderer.SanitizeForConsole(inst.RootPath)}");
-        }
         Console.WriteLine();
-        Console.WriteLine($"Running FULL audit ({selectedPolicy.Gamemode} ruleset, browser cheat-domain check, Modrinth lookup)...");
+        Console.WriteLine($"Scanning {installations.Count} discovered Minecraft profile(s) (all rulesets + Modrinth + browser check)...");
 
         var consent = new ConsentScopeConfig
         {
@@ -88,10 +73,22 @@ public static class TerminalUi
 
         var engine = new StandaloneScannerEngine();
         StandaloneReport report;
+        string? lastStageKey = null;
         var progress = new Progress<ScanProgressUpdate>(u =>
         {
             var pct = Math.Clamp(u.PercentComplete, 0, 100);
-            Console.WriteLine($"[{pct,3}%] {u.CurrentCategory}: {u.CurrentAction}");
+            string stageKey = u.CurrentAction.StartsWith("Verifying ", StringComparison.OrdinalIgnoreCase)
+                ? "ModrinthVerify"
+                : u.CurrentCategory;
+
+            if (!string.Equals(stageKey, lastStageKey, StringComparison.Ordinal))
+            {
+                lastStageKey = stageKey;
+                string message = stageKey == "Mod Folder Discovery"
+                    ? "Checking mods, resourcepacks, shaderpacks & archive contents..."
+                    : u.CurrentAction;
+                Console.WriteLine($"  [{pct,3}%] {message}");
+            }
         });
 
         try
@@ -116,9 +113,10 @@ public static class TerminalUi
         while (true)
         {
             Console.WriteLine();
-            Console.WriteLine("Actions: [G] Show in GUI  [S] Save Report (JSON/TXT/CSV/MD/HTML)  [M] List Mods  [F] Findings  [C] Collectors  [V] Verify Seal  [Q] Quit");
-            Console.Write("Select action: ");
-            string? choice = Console.ReadLine()?.Trim().ToLowerInvariant();
+            Console.WriteLine("Next step:  [G] Open Browser GUI  |  [S] Save Report  |  [M] Mods  |  [F] Findings  |  [C] Coverage  |  [V] Verify Seal  |  [Q] Quit");
+            Console.Write("Select option [G]: ");
+            string? rawChoice = Console.ReadLine()?.Trim().ToLowerInvariant();
+            string choice = string.IsNullOrEmpty(rawChoice) ? "g" : rawChoice;
             switch (choice)
             {
                 case "g":

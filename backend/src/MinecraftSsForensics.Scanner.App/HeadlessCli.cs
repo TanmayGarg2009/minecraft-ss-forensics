@@ -33,7 +33,7 @@ public static class HeadlessCli
 
             if (verb is "--version" or "-v")
             {
-                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 3.1.0");
+                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 3.1.1");
                 return 0;
             }
 
@@ -76,12 +76,23 @@ public static class HeadlessCli
                 stdout.WriteLine();
             }
 
+            string? lastStage = null;
             var progress = options.Quiet
                 ? null
                 : new Progress<ScanProgressUpdate>(u =>
                 {
                     var pct = Math.Clamp(u.PercentComplete, 0, 100);
-                    stdout.WriteLine($"[{pct,3}%] {u.CurrentCategory}: {u.CurrentAction}");
+                    string stage = u.CurrentAction.StartsWith("Verifying ", StringComparison.OrdinalIgnoreCase)
+                        ? "ModrinthVerify"
+                        : u.CurrentCategory;
+                    if (!string.Equals(stage, lastStage, StringComparison.Ordinal))
+                    {
+                        lastStage = stage;
+                        string msg = stage == "Mod Folder Discovery"
+                            ? "Checking mods, resourcepacks & shaderpacks..."
+                            : u.CurrentAction;
+                        stdout.WriteLine($"[{pct,3}%] {msg}");
+                    }
                 });
 
             var engine = new StandaloneScannerEngine();
@@ -258,7 +269,7 @@ public static class HeadlessCli
 
     private static void PrintHelp(TextWriter output)
     {
-        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v3.1.0");
+        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v3.1.1");
         output.WriteLine();
         output.WriteLine("Usage:");
         output.WriteLine("  MinecraftSsForensics.exe                             Launch interactive CMD prompt");

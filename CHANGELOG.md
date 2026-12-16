@@ -4,6 +4,18 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.1.1] - 2026-12-16
+
+### Simplified CMD/GUI UX & False-Positive Reduction
+- **Cleaner CMD & Browser Experience**: Streamlined the CMD summary to highlight Cheating Risk, verdict, running processes, and actionable findings (`>= Medium`), collapsed 300+ per-mod scanning log lines into concise stage updates, and simplified `StandaloneHtmlExporter` into a 4-tab layout (`Overview`, `Instances & Mods`, `Findings`, `System & Coverage`) with plain-English verdict headlines and collapsible technical details.
+- **Reduced False Positives on Verified & Cross-Platform Files**:
+  - Whitelisted benign native DLL paths under `META-INF/native/`, `native/`, `com/sun/jna/`, and `org/sqlite/native/` (when not matching known cheat filenames), eliminating false flags on legitimate Netty Quiche, SQLite, and JNA libraries while preserving detection of disguised cheat natives (`imgui-java64.dll`, `slinkyhook.dll`).
+  - Exempted high-trust Modrinth exact-hash releases (`>= 5,000` downloads, non-prohibited, clean of cheat signatures) from benign `PacketManipulation`, `InputSimulation`, `lenni0451 reflect`/`Cipher+Base64` (`MOD-SECURITY-PRIMITIVE`), `MOD-ARCHIVE-ANOMALY` duplicate-entry, and `MOD-OBFUSCATED-BYTECODE` noise, and lowered `MOD-MODRINTH-LOW-DOWNLOADS` threshold from `< 2,000` to `< 500`.
+  - Required `java/awt/Robot` in constant-pool fallback checks for `InputSimulation` instead of bare `glfwSetCursorPos` string literals.
+  - Filtered non-Windows build archive shortcuts (`linux-`, `macos`, `darwin`) out of `WindowsRecentShortcuts` (`FILE-RECENT-LNK-CHEAT`).
+
+---
+
 ## [3.1.0] - 2026-12-16
 
 ### Interactive Browser GUI Dashboard, Zero-Prompt Audit Flow & Expanded Cloaking Detections

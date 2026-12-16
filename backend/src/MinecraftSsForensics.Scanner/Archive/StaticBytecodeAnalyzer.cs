@@ -635,7 +635,7 @@ public static class StaticBytecodeAnalyzer
                 });
             }
 
-            if (!hasInputSimulation && (folded.Contains("java/awt/Robot") || folded.Equals("glfwSetCursorPos", StringComparison.Ordinal)))
+            if (!hasInputSimulation && folded.Contains("java/awt/Robot", StringComparison.Ordinal))
             {
                 hasInputSimulation = true;
                 result.DetectedCapabilities.Add(new BytecodeCapabilityFinding

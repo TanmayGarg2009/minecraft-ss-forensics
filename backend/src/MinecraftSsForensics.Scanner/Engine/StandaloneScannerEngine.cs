@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.1.0",
+            ScannerVersion = "3.1.1",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -628,18 +628,32 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 }
                 else if (meta.BytecodeAnalysis != null &&
                          meta.BytecodeAnalysis.DetectedCapabilities.Any(c =>
-                             c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
-                             c.CapabilityType == BytecodeCapabilityType.CombatAutomation ||
-                             c.CapabilityType == BytecodeCapabilityType.PacketManipulation ||
-                             (!(isVerified && verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE && (verResult.DownloadCount ?? 0) >= 5000 && !polEval.Policy.IsProhibited()) &&
-                              c.CapabilityType == BytecodeCapabilityType.InputSimulation)))
+                         {
+                             bool highTrustVerified = isVerified &&
+                                                      verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
+                                                      (verResult.DownloadCount ?? 0) >= 5000 &&
+                                                      !polEval.Policy.IsProhibited() &&
+                                                      meta.MatchedCheatSignatures.Count == 0;
+                             if (c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
+                                 c.CapabilityType == BytecodeCapabilityType.CombatAutomation)
+                                 return true;
+                             if (!highTrustVerified &&
+                                 (c.CapabilityType == BytecodeCapabilityType.PacketManipulation ||
+                                  c.CapabilityType == BytecodeCapabilityType.InputSimulation))
+                                 return true;
+                             return false;
+                         }))
                 {
+                    bool highTrustVerified = isVerified &&
+                                             verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
+                                             (verResult.DownloadCount ?? 0) >= 5000 &&
+                                             !polEval.Policy.IsProhibited() &&
+                                             meta.MatchedCheatSignatures.Count == 0;
                     var automationCaps = meta.BytecodeAnalysis.DetectedCapabilities
                         .Where(c =>
                             c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
                             c.CapabilityType == BytecodeCapabilityType.CombatAutomation ||
-                            c.CapabilityType == BytecodeCapabilityType.PacketManipulation ||
-                            c.CapabilityType == BytecodeCapabilityType.InputSimulation)
+                            (!highTrustVerified && (c.CapabilityType == BytecodeCapabilityType.PacketManipulation || c.CapabilityType == BytecodeCapabilityType.InputSimulation)))
                         .Select(c => c.CapabilityType.ToString())
                         .Distinct()
                         .ToList();
@@ -1938,15 +1952,18 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             swProc.Stop();
             outcomes.Add(CollectionOutcome.Succeeded("ProcessScanner", processes.Count, swProc.Elapsed));
 
+            bool procModuleIncomplete = processes.Any(p => p.IsGameProcess && p.ModuleEnumerationStatus != ModuleEnumerationStatus.Complete);
             report.DiagnosticChecks.Add(new DiagnosticCheckItem
             {
                 CheckId = "CHK-PROCESS-MODULES",
                 CheckName = "Active Process & Loaded Module Audit",
                 Source = "ProcessScanner",
-                Status = processes.Any(p => p.IsGameProcess) ? CheckStatus.PASSED : CheckStatus.FLAGGED,
-                Reason = processes.Any(p => p.IsGameProcess)
-                    ? $"Audited active Minecraft game process (PID {processes.First(p => p.IsGameProcess).ProcessId}) and loaded modules."
-                    : "No active Minecraft javaw.exe process was running during scan."
+                Status = procModuleIncomplete ? CheckStatus.UNAVAILABLE : CheckStatus.PASSED,
+                Reason = procModuleIncomplete
+                    ? "Active Minecraft process found, but loaded module enumeration was restricted or incomplete."
+                    : processes.Any(p => p.IsGameProcess)
+                        ? $"Audited active Minecraft game process (PID {processes.First(p => p.IsGameProcess).ProcessId}) and loaded modules."
+                        : "Process scan complete; no active Minecraft javaw.exe process was running during scan."
             });
         }
         else
@@ -2794,7 +2811,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 f.Contains("Shell downloader", StringComparison.OrdinalIgnoreCase) ||
                 f.Contains("POST+", StringComparison.OrdinalIgnoreCase) ||
                 f.Contains("JDK namespace", StringComparison.OrdinalIgnoreCase) ||
-                f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase));
+                (!isHighTrustVerifiedMod && f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase)));
 
             bool hasRemoteDownload = meta.SecurityBehaviorFlags.Any(f => f.Contains("remote file download", StringComparison.OrdinalIgnoreCase));
             bool hasDynamicLoad = meta.SecurityBehaviorFlags.Any(f =>
@@ -2924,7 +2941,12 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
-        if (meta.DuplicateZipEntryCount > 0 || meta.UnreadableEntryCount > 0)
+        bool highTrustMod = verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
+                            (verResult.DownloadCount ?? 0) >= 5000 &&
+                            meta.MatchedCheatSignatures.Count == 0 &&
+                            !isPolicyProhibited;
+
+        if ((meta.DuplicateZipEntryCount > 0 && !highTrustMod) || meta.UnreadableEntryCount > 0)
         {
             report.Findings.Add(new FindingRecord
             {
@@ -2955,7 +2977,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
-        if (meta.ObfuscationFlags.Count > 0)
+        if (meta.ObfuscationFlags.Count > 0 && !highTrustMod)
         {
             report.Findings.Add(new FindingRecord
             {
@@ -2987,7 +3009,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
-        if (verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE && verResult.DownloadCount is < 2000)
+        if (verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE && verResult.DownloadCount is < 500)
         {
             report.Findings.Add(new FindingRecord
             {
