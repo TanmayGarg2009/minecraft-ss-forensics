@@ -26,6 +26,8 @@ public class DiscoveredProcess
     public bool IsLauncherProcess { get; set; }
     public bool IsCheatProcess { get; set; }
     public string? MatchedCheatName { get; set; }
+    public bool IsMacroScriptProcess { get; set; }
+    public string? MatchedMacroDetails { get; set; }
     public List<string> JavaAgents { get; set; } = new();
     public List<string> NativeAgents { get; set; } = new();
     public List<string> BootClasspathOverrides { get; set; } = new();

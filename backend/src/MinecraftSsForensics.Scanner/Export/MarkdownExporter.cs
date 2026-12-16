@@ -61,6 +61,9 @@ public static class MarkdownExporter
         sb.AppendLine("## 3. Investigation Verdict");
         sb.AppendLine();
         sb.AppendLine($"> ### **{report.Verdict.OverallAssessment}**");
+        sb.AppendLine($"> **Cheating Likelihood:** `{report.Verdict.LikelihoodScorePercent}%` ({report.Verdict.LikelihoodBand})");
+        if (!string.IsNullOrWhiteSpace(report.Verdict.LikelihoodSummary))
+            sb.AppendLine($"> **Score Basis:** {report.Verdict.LikelihoodSummary}");
         sb.AppendLine($"> **Recommendation:** {report.Verdict.Recommendation}");
         if (report.Verdict.KeyTakeaways.Count > 0)
         {

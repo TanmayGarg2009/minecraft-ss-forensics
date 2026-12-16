@@ -46,23 +46,43 @@ public class BrowserHistoryScanner
             Reason = "Audited local browser history using read-only SQLite parser for known Minecraft cheat distribution domains."
         };
 
-        var browserTargets = new (string BrowserName, string HistoryPath)[]
+        var targets = new List<(string BrowserName, string HistoryPath, bool IsFirefox)>();
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+        AddChromiumProfiles(targets, "Google Chrome", Path.Combine(localAppData, @"Google\Chrome\User Data"));
+        AddChromiumProfiles(targets, "Microsoft Edge", Path.Combine(localAppData, @"Microsoft\Edge\User Data"));
+        AddChromiumProfiles(targets, "Brave Browser", Path.Combine(localAppData, @"BraveSoftware\Brave-Browser\User Data"));
+        AddChromiumProfiles(targets, "Vivaldi", Path.Combine(localAppData, @"Vivaldi\User Data"));
+        targets.Add(("Opera", Path.Combine(appData, @"Opera Software\Opera Stable\History"), false));
+        targets.Add(("Opera GX", Path.Combine(appData, @"Opera Software\Opera GX Stable\History"), false));
+
+        string firefoxProfiles = Path.Combine(appData, @"Mozilla\Firefox\Profiles");
+        if (Directory.Exists(firefoxProfiles))
         {
-            ("Google Chrome", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Google\Chrome\User Data\Default\History")),
-            ("Microsoft Edge", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\Edge\User Data\Default\History")),
-            ("Brave Browser", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"BraveSoftware\Brave-Browser\User Data\Default\History")),
-            ("Opera", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Opera Software\Opera Stable\History"))
-        };
+            try
+            {
+                foreach (var profDir in Directory.EnumerateDirectories(firefoxProfiles).Take(10))
+                {
+                    string places = Path.Combine(profDir, "places.sqlite");
+                    if (File.Exists(places))
+                        targets.Add(($"Mozilla Firefox ({Path.GetFileName(profDir)})", places, true));
+                }
+            }
+            catch { }
+        }
 
         int auditedCount = 0;
         int failedCount = 0;
 
-        foreach (var (browser, path) in browserTargets)
+        foreach (var (browser, path, isFirefox) in targets.DistinctBy(t => t.HistoryPath, StringComparer.OrdinalIgnoreCase))
         {
             if (File.Exists(path))
             {
                 auditedCount++;
-                bool success = QueryChromiumSqlite(browser, path, items, findings, out string errorNote);
+                bool success = isFirefox
+                    ? QueryFirefoxSqlite(browser, path, items, findings, out _)
+                    : QueryChromiumSqlite(browser, path, items, findings, out _);
                 if (!success)
                 {
                     failedCount++;
@@ -73,15 +93,160 @@ public class BrowserHistoryScanner
         if (auditedCount == 0)
         {
             diagnostic.Status = CheckStatus.SKIPPED;
-            diagnostic.Reason = "No standard Chromium browser history databases were discovered on this user profile.";
+            diagnostic.Reason = "No standard Chromium or Firefox browser history databases were discovered on this user profile.";
         }
         else if (failedCount == auditedCount)
         {
             diagnostic.Status = CheckStatus.ERROR;
-            diagnostic.Reason = "All discovered Chromium browser history files could not be read or opened via SQLite.";
+            diagnostic.Reason = "All discovered browser history databases could not be read or opened via SQLite.";
         }
 
         return items;
+    }
+
+    private static void AddChromiumProfiles(
+        List<(string BrowserName, string HistoryPath, bool IsFirefox)> targets,
+        string browserName,
+        string userDataRoot)
+    {
+        if (string.IsNullOrWhiteSpace(userDataRoot) || !Directory.Exists(userDataRoot))
+            return;
+
+        try
+        {
+            foreach (var subDir in Directory.EnumerateDirectories(userDataRoot).Take(20))
+            {
+                string dirName = Path.GetFileName(subDir);
+                if (!dirName.Equals("Default", StringComparison.OrdinalIgnoreCase) &&
+                    !dirName.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase) &&
+                    !dirName.Equals("Guest Profile", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string histPath = Path.Combine(subDir, "History");
+                if (File.Exists(histPath))
+                {
+                    string label = dirName.Equals("Default", StringComparison.OrdinalIgnoreCase)
+                        ? browserName
+                        : $"{browserName} ({dirName})";
+                    targets.Add((label, histPath, false));
+                }
+            }
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Safely copies Firefox places.sqlite (plus -wal/-shm) and queries moz_places for known cheat domains.
+    /// </summary>
+    public bool QueryFirefoxSqlite(string browserName, string placesFilePath, List<BrowserHistoryItem> items, List<FindingRecord> findings, out string errorNote)
+    {
+        errorNote = string.Empty;
+        if (!File.Exists(placesFilePath)) return true;
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"ss_ffhist_{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(tempDir);
+            string tempDb = Path.Combine(tempDir, "places.sqlite");
+            CopyFileShared(placesFilePath, tempDb);
+            CopyFileShared(placesFilePath + "-wal", tempDb + "-wal");
+            CopyFileShared(placesFilePath + "-shm", tempDb + "-shm");
+
+            string connString = new SqliteConnectionStringBuilder
+            {
+                DataSource = tempDb,
+                Mode = SqliteOpenMode.ReadOnly
+            }.ToString();
+
+            using var conn = new SqliteConnection(connString);
+            conn.Open();
+
+            var domainList = new List<string>(CheatDetectionDatabase.KnownCheatDomains);
+            if (domainList.Count == 0) return true;
+
+            var whereClauses = new List<string>();
+            using var cmd = conn.CreateCommand();
+            for (int i = 0; i < domainList.Count; i++)
+            {
+                string paramName = $"@d{i}";
+                whereClauses.Add($"url LIKE {paramName}");
+                cmd.Parameters.AddWithValue(paramName, $"%{domainList[i]}%");
+            }
+
+            cmd.CommandText = $"SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE {string.Join(" OR ", whereClauses)}";
+
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string rawUrl = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                int visitCount = reader.IsDBNull(2) ? 1 : reader.GetInt32(2);
+                long prTimeUs = reader.IsDBNull(3) ? 0 : reader.GetInt64(3);
+                DateTimeOffset? visitTime = prTimeUs > 0
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(prTimeUs / 1000)
+                    : null;
+
+                string matchedDomain = domainList.FirstOrDefault(d => rawUrl.Contains(d, StringComparison.OrdinalIgnoreCase)) ?? string.Empty;
+                if (string.IsNullOrEmpty(matchedDomain)) continue;
+
+                items.Add(new BrowserHistoryItem
+                {
+                    BrowserName = browserName,
+                    Domain = matchedDomain,
+                    MatchedCheatCategory = "Known Cheat Distribution / Resource Portal",
+                    VisitTime = visitTime ?? DateTimeOffset.MinValue,
+                    VisitCount = visitCount
+                });
+
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "BROWSER-CHEAT-SITE-VISIT",
+                    DetectionName = $"Browser History Match: {matchedDomain}",
+                    FindingTitle = $"Browser History Match: {matchedDomain}",
+                    Category = FindingCategory.BrowserHistory,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = visitTime.HasValue ? ConfidenceLevel.High : ConfidenceLevel.Medium,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = $"Browser History ({browserName})",
+                    ObservedTimestamp = visitTime,
+                    IsInScanWindow = false,
+                    EvidenceClusterId = "CLUSTER-WEB-" + matchedDomain.ToLowerInvariant(),
+                    Interpretation = $"Discovered visit to known cheat domain '{matchedDomain}' in {browserName} history." + (visitTime.HasValue ? $" Recorded visit time: {visitTime:yyyy-MM-dd HH:mm:ss} UTC." : ""),
+                    WhatIsProven = $"A URL containing '{matchedDomain}' was visited in {browserName} on this user profile.",
+                    WhatIsNotProven = "Does not prove that cheat software was downloaded, executed, or active during a Minecraft session.",
+                    AlternativeLegitimateExplanations = "Player followed a link from a video, guide, or forum discussion without downloading software.",
+                    Limitations = "Web navigation record. Does not prove software download or execution.",
+                    RecommendedReview = "Check Downloads folder and execution history for software obtained around this timestamp."
+                });
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            errorNote = ex.Message;
+            return false;
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static void CopyFileShared(string srcPath, string dstPath)
+    {
+        if (!File.Exists(srcPath)) return;
+        try
+        {
+            using var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var dst = new FileStream(dstPath, FileMode.Create, FileAccess.Write);
+            src.CopyTo(dst);
+        }
+        catch { /* Best-effort SQLite/WAL snapshot */ }
     }
 
     /// <summary>

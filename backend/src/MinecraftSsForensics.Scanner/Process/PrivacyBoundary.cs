@@ -246,6 +246,24 @@ public static class PrivacyBoundary
             {
                 inst.RootPath = RedactPath(inst.RootPath);
             }
+            if (!string.IsNullOrEmpty(inst.ModsPath))
+            {
+                inst.ModsPath = RedactPath(inst.ModsPath);
+            }
+            if (!string.IsNullOrEmpty(inst.ConfigPath))
+            {
+                inst.ConfigPath = RedactPath(inst.ConfigPath);
+            }
+            if (!string.IsNullOrEmpty(inst.LogsPath))
+            {
+                inst.LogsPath = RedactPath(inst.LogsPath);
+            }
+        }
+
+        if (report.Verdict != null)
+        {
+            report.Verdict.LikelihoodSummary = RedactString(report.Verdict.LikelihoodSummary);
+            report.Verdict.LikelihoodFactors = report.Verdict.LikelihoodFactors.Select(RedactString).ToList();
         }
 
         // 7. Sanitize execution history
@@ -285,6 +303,71 @@ public static class PrivacyBoundary
             service.ImagePath = RedactString(service.ImagePath);
             service.Name = RedactString(service.Name);
             service.DisplayName = RedactString(service.DisplayName);
+        }
+
+        // 8b. Sanitize collector outcomes, diagnostics, limitations, and timeline events
+        report.CollectionOutcomes = report.CollectionOutcomes
+            .Select(o => o with
+            {
+                CollectorName = RedactString(o.CollectorName),
+                Reason = o.Reason != null ? RedactString(o.Reason) : null,
+                DiagnosticNotes = o.DiagnosticNotes.Select(RedactString).ToList()
+            })
+            .ToList();
+
+        foreach (var diag in report.DiagnosticChecks)
+        {
+            diag.Reason = RedactString(diag.Reason);
+            diag.Recommendation = RedactString(diag.Recommendation);
+        }
+
+        report.TechnicalLimitations = report.TechnicalLimitations
+            .Select(RedactString)
+            .ToList();
+
+        foreach (var ev in report.TimelineEvents)
+        {
+            ev.Source = RedactString(ev.Source);
+            ev.Description = RedactString(ev.Description);
+        }
+
+        foreach (var reg in report.RegistryEvidence)
+        {
+            reg.KeyPath = RedactString(reg.KeyPath);
+            reg.ValueName = RedactString(reg.ValueName);
+            reg.ValueData = RedactString(reg.ValueData);
+            reg.Significance = RedactString(reg.Significance);
+        }
+
+        foreach (var cheat in report.CheatDetections)
+        {
+            cheat.FilePath = RedactPath(cheat.FilePath);
+            cheat.MatchDetails = RedactString(cheat.MatchDetails);
+        }
+
+        foreach (var usb in report.UsbEvidence)
+        {
+            usb.DeviceName = RedactString(usb.DeviceName);
+            usb.MountLocation = RedactPath(usb.MountLocation);
+        }
+
+        if (report.RawObservations.Count > 0)
+        {
+            report.RawObservations = report.RawObservations
+                .Select(obs => obs is Observations.RawObservation ro
+                    ? (Observations.IObservation)(ro with
+                    {
+                        TargetEntityId = RedactString(ro.TargetEntityId),
+                        Provenance = RedactString(ro.Provenance),
+                        ReliabilityLimitations = RedactString(ro.ReliabilityLimitations),
+                        Properties = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(
+                            ro.Properties.ToDictionary(
+                                kv => RedactString(kv.Key),
+                                kv => RedactString(kv.Value),
+                                StringComparer.OrdinalIgnoreCase))
+                    })
+                    : obs)
+                .ToList();
         }
 
         // 9. Rebuild graph indices after redacting entity identifiers and all path-bearing properties.

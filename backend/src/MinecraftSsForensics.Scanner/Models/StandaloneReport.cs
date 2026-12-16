@@ -215,6 +215,8 @@ public class DiscoveredModItem
     public string VerificationState { get; set; } = "UNKNOWN";
     public string VerificationProvider { get; set; } = string.Empty;
     public string? ProjectUrl { get; set; }
+    public long? DownloadCount { get; set; }
+    public List<string> FlagsSummary { get; set; } = new();
     public string GameplayPolicy { get; set; } = "UNKNOWN";
     public string BehaviorCategory { get; set; } = "None";
     public string PolicyReason { get; set; } = string.Empty;
@@ -432,6 +434,10 @@ public class InvestigationVerdict
     public const string NoProhibitedIndicators = "No known prohibited indicators detected within the scanner's tested coverage";
 
     public string OverallAssessment { get; set; } = NoProhibitedIndicators;
+    public int LikelihoodScorePercent { get; set; } = 0;
+    public string LikelihoodBand { get; set; } = "Very Low";
+    public string LikelihoodSummary { get; set; } = string.Empty;
+    public List<string> LikelihoodFactors { get; set; } = new();
     public string Recommendation { get; set; } = "No known prohibited indicators detected within the scanner's tested coverage.";
     public List<string> KeyTakeaways { get; set; } = new();
     public List<string> UnansweredQuestions { get; set; } = new();

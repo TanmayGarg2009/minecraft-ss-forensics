@@ -1,8 +1,16 @@
 # Changelog
 
-All notable changes to the **Minecraft SS Forensics** project are documented in this file.
+Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+---
+
+## [3.1.0] - 2026-12-16
+
+### Interactive Browser GUI Dashboard, Zero-Prompt Audit Flow & Expanded Cloaking Detections
+- **One-Prompt Comprehensive Audit**: Streamlined interactive startup to a single consent prompt (`[Y/n]`) that automatically detects all Minecraft root profiles, evaluates the unified `all-modes-v1` competitive ruleset across all gamemodes, enables Chromium/Firefox cheat-domain checks, and performs online Modrinth hash verification. Fixed duplicate policy listing in `ModPolicyRegistry.GetAllPolicies()`.
+- **Calibrated Cheating Likelihood Percentage**: Added `CheatingLikelihoodCalculator` outputting `LikelihoodScorePercent` (`0-99%`), `LikelihoodBand`, `LikelihoodSummary`, and contributing factors across CMD summary, `.txt`, `.md`, and `.html` reports without inflating unknown legitimate mods.
+- **Interactive Offline Browser GUI (`[G] Show in GUI` & `--gui`)**: Redesigned `StandaloneHtmlExporter` into a multi-view local workstation dashboard with Overview gauge & running process locations, per-instance expandable mod inventories, filterable findings, loaded DLLs/processes, execution history, and collector coverage.
+- **Cloaked Payloads & Macro Coverage**: Added bounded depth-3 `mods/` recursion, verified `MZ+PE` & `PK` disguised payload checks (`BinaryMagicDetector`), `resourcepacks/` & `shaderpacks/` zip content inspection for cloaked `.jar`/`.class`/`.dll`/`.exe`/scripts, `config/`/`saves/`/`screenshots/`/`crash-reports/` binary scans, `.ahk`/`.lua` macro scripts, `autohotkey`/`wscript` runtime process checks, `LGHUB`/`Razer`/`Wooting`/`Glorious`/`Bloody7` peripheral macro profile scanning, VSS shadow-deletion command detection, spoofed Windows process handle alerts, multi-profile Chromium + Firefox `places.sqlite` history support.
 
 ---
 

@@ -1,64 +1,37 @@
-# Staff Guide — CMD Forensic Investigation & Report Review
+# Staff & Reviewer Guide
 
-This guide outlines the methodology for server staff, referees, and anti-cheat reviewers using **`MinecraftSsForensics.exe`** in Windows CMD / PowerShell to verify player reports, evaluate evidence, and render defensible disciplinary decisions.
+How server staff and tournament referees verify report seals and evaluate evidence produced by `MinecraftSsForensics.exe`.
 
----
+## 1. Verify the Report Seal First
 
-## 1. Opening & Verifying a Player Report (CMD)
+Before trusting any exported `.json` dossier, check its canonical SHA-256 digest:
 
-1. Save the `.json` report provided by the player.
-2. **Verify Cryptographic Seal**:
-   ```cmd
-   MinecraftSsForensics.exe verify player_report.json
-   ```
-   - `SEAL VALID`: Recomputed `SHA256-CANONICAL-V2` digest matches the embedded digest.
-   - `TAMPER DETECTED` (exit code `1`): Payload was altered after generation; reject tampered reports immediately.
-3. **Inspect Full Findings in CMD**:
-   ```cmd
-   MinecraftSsForensics.exe inspect player_report.json
-   ```
-   *(Or launch `MinecraftSsForensics.exe` with no arguments and choose `[V] Verify Existing Sealed Report JSON` in the CMD menu).*
+```cmd
+MinecraftSsForensics.exe verify player_report.json
+MinecraftSsForensics.exe inspect player_report.json
+```
 
----
+`SEAL VALID` confirms the payload matches its `SHA256-CANONICAL-V2` digest; `TamperedDigestMismatch` (exit code `2`) means the file was edited after export. Remember that a hash verifies file integrity since generation—not identity if the sender ran an altered scanner build, so players should share authentic reports generated cleanly during a supervised screenshare.
 
-## 2. Interpreting Output Sections
+## 2. Opening in the GUI or CMD
 
-The terminal inspector displays every forensic layer explicitly:
+- Interactive scans provide `[G] Show in GUI` to inspect the multi-tab browser report (`Overview` with the Likelihood % gauge & running processes, `Instances & Mods` grouped by each launcher root path, `All Findings`, `Processes & DLLs`, `History & Files`, and `Correlation & Scope`).
+- Headless CLI scans can pass `--gui` (or `--format all`) to write the same offline `.html` file alongside `.json`/`.txt`/`.csv`/`.md`.
 
-### 2.1 Overview & Collection Completeness
-- Displays differentiated assessment (`NoProhibitedIndicators`, `InconclusiveTelemetry`, `ProhibitedArtifactNotActive`, `SuspiciousRuntimeReview`, `StrongEvidenceMinecraft`).
-- Lists `CollectionOutcomes` and `TechnicalLimitations` explicitly so missing Admin permissions (`Prefetch`, `Security` Event Log 1102/4616) or skipped scopes are never mistaken for clean verification.
+## 3. Reading Likelihood %, Verdicts, and Collector Gaps
 
-### 2.2 Finding Records & Evidentiary Standards
-Every finding explicitly separates:
-- **Rule & Evidence Source**: Exact rule ID (`MOD-*`, `PROC-*`, `FILE-*`, `ANTIFORENSIC-*`, `DRV-*`, `NET-*`) and file/process/registry source.
-- **Software State & Execution State**: Distinguishes `SoftwarePresent`, `SoftwareInstalled`, `SoftwareExecuted`, `SoftwareActiveDuringSession`, `SoftwareInteractingWithMinecraft`, `SoftwareContainsProhibitedCapabilities`, and `ProhibitedFunctionalityUsed`.
-- **WhatIsProven vs. WhatIsNotProven**: Reviews must respect evidentiary limits. For example:
-  - Bytecode obfuscation (`MOD-OBFUSCATED-BYTECODE`), JVM flags (`PROC-ALLOW-ATTACH-SELF`), input/BYOVD drivers (`DRV-INPUT-MACRO-DRIVER`), or memory string hits (`PROC-MEMORY-CHEAT-STRING`) are flagged for review (`NeedsReview`/`Suspicious`) and NEVER constitute standalone proof of cheating.
-  - A staged `.jar`/`.exe`/script/NTFS ADS in `Downloads` or `%TEMP%` proves disk presence, not runtime execution, unless corroborated by Prefetch/BAM/UserAssist or active `javaw.exe` association (`-javaagent`, `-Dfabric.addMods`, open handle, or loaded module).
+- **`LikelihoodScorePercent` (0–99%)**: Summarizes corroborated weight cleanly without treating unlisted community mods (`UNKNOWN_OR_UNLISTED`) as cheat indicators.
+  - **78–99% (`StrongEvidenceMinecraft`)**: Direct runtime evidence attached to an active `javaw.exe` (injected DLL, Java agent, unbacked thread, open handle, or bytecode matched inside the active `--gameDir` + JVM memory).
+  - **35–68% (`ProhibitedArtifactNotActive` / `SuspiciousRuntimeReview`)**: Prohibited binary or execution trace discovered without proof it loaded into the running game session, or unverified runtime module/hook requiring review.
+  - **0–34% (`Very Low` / `Low`)**: Clean or minor contextual hit (e.g., browser visit without matching files).
+- **Incomplete Coverage (`InconclusiveTelemetry`)**: Whenever Prefetch, Security Event Logs, or process handles were restricted or skipped, the report marks `IncompleteOrFailedChecks > 0`. Never treat an incomplete scan as confirmed clean.
 
----
+## 4. Key Distinctions During Review
 
-## 3. Rendering a Defensible Verdict
-
-Staff must evaluate evidence according to the server's published policy:
-
-| Finding Scenario | Policy Standard | Recommended Staff Action |
+| Evidence Observed | What It Establishes | What Still Requires Corroboration |
 | :--- | :--- | :--- |
-| **Hacked Client in Downloads** | `PROHIBITED_POSSESSION` | Violation under possession rules once bytecode/hash identity is verified. |
-| **Hacked Client in Downloads** | `PROHIBITED_EXECUTION` | Not an execution violation unless Prefetch / BAM / JVM correlation confirms launch or match load. |
-| **Obfuscated / Nested / Security-Flag Mod** | `NEEDS_REVIEW` | Check `--online` Modrinth download count or inspect nested/referenced classes before acting. |
-| **Memory Cheat Strings Only** | `NEEDS_REVIEW` | Corroborate with loaded modules, JARs, and chat logs; chat/MOTD strings can appear in JVM heap. |
-| **Deleted Cheat in Recycle Bin** | `PROHIBITED_POSSESSION` | Check `$I` deletion timestamp vs active session start time. |
-| **Unsigned Temp DLL / Reflective MZ** | `SUSPICIOUS` / `PROHIBITED_EXECUTION` | Check signer provenance and rule out screen-recorders/overlays or JNA/LWJGL extracts. |
-| **Walksy Crystal Optimizer in Mods** | `PROHIBITED` in Crystal PvP | Competitive ruleset violation (`RULE-CRYSTAL-WALKSY`); distinguish from stealth malware/injectors. |
-
----
-
-## 4. Exporting Archival Records
-
-Players can export sanitized copies directly via interactive CMD or `--format json,txt,csv,markdown,html`:
-- **`.json`**: Sealed canonical report verifiable with `MinecraftSsForensics.exe verify`.
-- **`.txt`**: Pure plain-text CMD summary suitable for pasting or ticket attachments.
-- **`.csv`**: RFC-4180 tabular findings with CSV formula-injection guarding.
-- **`.md` / `.html`**: Structured human-readable and standalone browser reports.
+| Cheat JAR/EXE in `Downloads`, `$Recycle.Bin`, or `mods/*.jar.disabled` | Physical file possession on disk (`PROHIBITED_POSSESSION`) | Does not prove gameplay execution unless matched in Prefetch, BAM, JVM flags, or open handles |
+| Disguised PE / Cloaked `.class` inside `resourcepacks/` or `shaderpacks/` | Binary or archive stored abnormally on disk | External execution or manual loading path |
+| Anti-forensic anomaly (`SysMain` stopped, clock jump `4616`, missing `.pf`) | Telemetry gap or OS tweak occurred | Could come from Windows debloat/optimization scripts unless paired with cheat traces |
+| `Walksy Crystal Optimizer` or `Freecam` verified on Modrinth | Competitive ruleset violation under Crystal PvP / UHC / All-Modes | Distinct from malware/injectors; review match rules |
+| Memory cheat strings (`PROC-MEMORY-CHEAT-STRING`) | String appeared in readable JVM memory | Check `ChatFilteredMemoryHits`—players typing client names in chat or MOTDs leave heap strings |

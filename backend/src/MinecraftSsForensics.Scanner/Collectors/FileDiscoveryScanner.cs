@@ -60,15 +60,36 @@ public class FileDiscoveryScanner
         string temp = Path.GetTempPath();
         if (Directory.Exists(temp)) targetFolders.Add(temp);
 
+        string publicDownloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments), "..", "Downloads");
+        try
+        {
+            string normPublicDownloads = Path.GetFullPath(publicDownloads);
+            if (Directory.Exists(normPublicDownloads)) targetFolders.Add(normPublicDownloads);
+        }
+        catch { }
+
+        string savedGames = Path.Combine(userProfile, "Saved Games");
+        if (!string.IsNullOrEmpty(userProfile) && Directory.Exists(savedGames))
+            targetFolders.Add(savedGames);
+
+        string userStartup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup));
+        if (!string.IsNullOrEmpty(userStartup) && Directory.Exists(userStartup))
+            targetFolders.Add(userStartup);
+
+        string commonStartup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup));
+        if (!string.IsNullOrEmpty(commonStartup) && Directory.Exists(commonStartup))
+            targetFolders.Add(commonStartup);
+
         int peBudget = 80;
         int jarBudget = 60;
         int scriptBudget = 60;
+        int disguisedBudget = 120;
 
-        foreach (var folder in targetFolders)
+        foreach (var folder in targetFolders.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             try
             {
-                ScanDirectoryRecursive(folder, items, findings, currentDepth: 0, maxDepth: 2, ref peBudget, ref jarBudget, ref scriptBudget);
+                ScanDirectoryRecursive(folder, items, findings, currentDepth: 0, maxDepth: 2, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
             }
             catch (UnauthorizedAccessException)
             {
@@ -86,12 +107,15 @@ public class FileDiscoveryScanner
         // Check well-known orphaned cheat client configuration folders (non-execution historical remnants)
         ScanOrphanedCheatConfigDirectories(findings);
 
+        // Check mouse/keyboard software macro profiles for explicit PvP autoclicker keywords
+        ScanPeripheralMacroConfigs(findings);
+
         return items;
     }
 
     /// <summary>
     /// Scans an explicit directory tree for staged binaries, packed/injection PEs, cheat JARs,
-    /// clicker/stager scripts, hidden/system files, and secondary NTFS Alternate Data Streams.
+    /// clicker/stager scripts, hidden/system files, disguised payloads, and secondary NTFS Alternate Data Streams.
     /// </summary>
     public List<DiscoveredFileItem> ScanDirectoryForArtifacts(string directory, out List<FindingRecord> findings, int maxDepth = 2)
     {
@@ -100,7 +124,8 @@ public class FileDiscoveryScanner
         int peBudget = 80;
         int jarBudget = 60;
         int scriptBudget = 60;
-        ScanDirectoryRecursive(directory, items, findings, currentDepth: 0, maxDepth: maxDepth, ref peBudget, ref jarBudget, ref scriptBudget);
+        int disguisedBudget = 120;
+        ScanDirectoryRecursive(directory, items, findings, currentDepth: 0, maxDepth: maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
         return items;
     }
 
@@ -112,7 +137,8 @@ public class FileDiscoveryScanner
         int maxDepth,
         ref int peBudget,
         ref int jarBudget,
-        ref int scriptBudget)
+        ref int scriptBudget,
+        ref int disguisedBudget)
     {
         if (currentDepth > maxDepth || !Directory.Exists(currentDir)) return;
 
@@ -122,10 +148,16 @@ public class FileDiscoveryScanner
             foreach (var file in dirInfo.GetFiles("*.*", SearchOption.TopDirectoryOnly))
             {
                 string ext = file.Extension.ToLowerInvariant();
-                bool isScript = ext is ".ps1" or ".hta" or ".bat" or ".cmd" or ".vbs";
+                bool isScript = ext is ".ps1" or ".hta" or ".bat" or ".cmd" or ".vbs" or ".ahk" or ".lua";
                 bool isBinary = ext is ".jar" or ".exe" or ".dll";
+                bool isDisguiseCandidate = ext is ".png" or ".jpg" or ".jpeg" or ".dat" or ".bin" or ".tmp" or ".txt" or ".ogg" or ".cfg" or ".json";
                 if (!isBinary && !isScript)
                 {
+                    if (isDisguiseCandidate && disguisedBudget > 0 && file.Length > 64 && file.Length <= 25 * 1024 * 1024)
+                    {
+                        disguisedBudget--;
+                        InspectDisguisedBinaryFile(file, dirInfo.Name, items, findings);
+                    }
                     if (OperatingSystem.IsWindows())
                         InspectHiddenAlternateDataStreams(file, findings);
                     continue;
@@ -476,7 +508,7 @@ public class FileDiscoveryScanner
                 {
                     // Avoid infinite symlink recursion
                     if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget);
+                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
                 }
             }
         }
@@ -799,15 +831,30 @@ public class FileDiscoveryScanner
             using var fs = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
             string text = sr.ReadToEnd();
-            string lower = text.ToLowerInvariant();
+            string codeOnly = StripScriptComments(text, file.Extension);
+            string lower = codeOnly.ToLowerInvariant();
 
             var triggers = new List<string>();
 
             bool hasAutoClicker =
-                (lower.Contains("sendinput") || lower.Contains("mouse_event")) &&
-                (lower.Contains("getasynckeystate") || lower.Contains("cps") || lower.Contains("autoclick"));
-            if (hasAutoClicker || lower.Contains("shadowclicker") || lower.Contains("shadow clicker"))
-                triggers.Add("Synthetic clicker / ShadowClicker script patterns");
+                (lower.Contains("sendinput") || lower.Contains("mouse_event") ||
+                 lower.Contains("setmousedelay") || lower.Contains("send, {lbutton") ||
+                 lower.Contains("click, left") || lower.Contains("click down")) &&
+                (lower.Contains("getasynckeystate") || lower.Contains("getkeystate") ||
+                 lower.Contains("lbutton") || lower.Contains("rbutton") ||
+                 lower.Contains("cps") || lower.Contains("autoclick") ||
+                 lower.Contains("doubleclick") || lower.Contains("totem") ||
+                 lower.Contains("crystal") || lower.Contains("anchor"));
+
+            bool isAhkOrLuaClicker =
+                (file.Extension.Equals(".ahk", StringComparison.OrdinalIgnoreCase) ||
+                 file.Extension.Equals(".lua", StringComparison.OrdinalIgnoreCase)) &&
+                (hasAutoClicker ||
+                 (lower.Contains("sleep") && (lower.Contains("click") || lower.Contains("lbutton") || lower.Contains("rbutton")) &&
+                  (lower.Contains("minecraft") || lower.Contains("javaw") || lower.Contains("totem") || lower.Contains("crystal") || lower.Contains("anchor") || lower.Contains("cps"))));
+
+            if (hasAutoClicker || isAhkOrLuaClicker || lower.Contains("shadowclicker") || lower.Contains("shadow clicker"))
+                triggers.Add("Synthetic clicker / PvP macro script patterns");
 
             bool hasDownloadCradle =
                 (lower.Contains("invoke-expression") || lower.Contains("iex ") || lower.Contains("iex(") || lower.Contains("mshta")) &&
@@ -820,17 +867,21 @@ public class FileDiscoveryScanner
                 lower.Contains("wevtutil cl") ||
                 lower.Contains("clear-eventlog") ||
                 lower.Contains("fsutil usn deletejournal") ||
+                lower.Contains("vssadmin delete shadows") ||
+                lower.Contains("wmic shadowcopy delete") ||
+                lower.Contains("wbadmin delete") ||
                 lower.Contains("stop-service sysmain") ||
-                lower.Contains("set-mppreference") && lower.Contains("exclusion");
+                (lower.Contains("reg delete") && (lower.Contains("userassist") || lower.Contains("\\bam\\"))) ||
+                (lower.Contains("set-mppreference") && lower.Contains("exclusion"));
             if (hasAntiForensics)
-                triggers.Add("Anti-forensic log/USN/Prefetch/Defender manipulation commands");
+                triggers.Add("Anti-forensic log/VSS/USN/Prefetch/Defender manipulation commands");
 
             if (triggers.Count == 0) return;
 
             tryHashFile();
             findings.Add(new FindingRecord
             {
-                RuleId = "FILE-SCRIPT-STAGER-OR-CLICKER",
+                RuleId = isAhkOrLuaClicker ? "MACRO-SCRIPT-ARTIFACT" : "FILE-SCRIPT-STAGER-OR-CLICKER",
                 DetectionName = $"Suspicious Script / Stager Artifact: {file.Name}",
                 FindingTitle = $"Suspicious Script / Stager Artifact: {file.Name}",
                 Category = FindingCategory.CheatArtifact,
@@ -1011,6 +1062,178 @@ public class FileDiscoveryScanner
                     WhatIsNotProven = "Config remnants alone prove historical configuration presence, NOT active execution during the current session.",
                     RecommendedReview = "Inspect file timestamps against active match start times and process/memory findings."
                 });
+            }
+        }
+        catch { }
+    }
+
+    private static string StripScriptComments(string raw, string extension)
+    {
+        if (string.IsNullOrEmpty(raw)) return string.Empty;
+
+        string cleaned = raw;
+        if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
+        {
+            // Remove PowerShell block comments (<# ... #>)
+            while (true)
+            {
+                int start = cleaned.IndexOf("<#", StringComparison.Ordinal);
+                if (start < 0) break;
+                int end = cleaned.IndexOf("#>", start + 2, StringComparison.Ordinal);
+                if (end < 0) { cleaned = cleaned[..start]; break; }
+                cleaned = cleaned[..start] + "\n" + cleaned[(end + 2)..];
+            }
+        }
+
+        var sb = new StringBuilder(cleaned.Length);
+        using var reader = new StringReader(cleaned);
+        string? line;
+        while ((line = reader.ReadLine()) != null)
+        {
+            string trimmed = line.TrimStart();
+            if (trimmed.StartsWith("#", StringComparison.Ordinal) ||
+                trimmed.StartsWith(";", StringComparison.Ordinal) ||
+                trimmed.StartsWith("::", StringComparison.Ordinal) ||
+                trimmed.StartsWith("//", StringComparison.Ordinal) ||
+                trimmed.StartsWith("REM ", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("'", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            sb.AppendLine(line);
+        }
+        return sb.ToString();
+    }
+
+    private static void InspectDisguisedBinaryFile(
+        FileInfo file,
+        string dirName,
+        List<DiscoveredFileItem> items,
+        List<FindingRecord> findings)
+    {
+        bool isPe = BinaryMagicDetector.HasVerifiedPeHeader(file.FullName);
+        bool isZip = !isPe && BinaryMagicDetector.HasZipArchiveHeader(file.FullName);
+        if (!isPe && !isZip) return;
+
+        // Avoid flagging ordinary JSON/TXT config backups unless actually executable or ZIP
+        string sha256 = string.Empty;
+        try
+        {
+            using var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        }
+        catch { }
+
+        string kindLabel = isPe ? "PE Executable / DLL (MZ+PE header)" : "ZIP / JAR Archive (PK header)";
+        items.Add(new DiscoveredFileItem
+        {
+            FileName = file.Name,
+            FilePath = file.FullName,
+            FileSizeBytes = file.Length,
+            Sha256 = sha256,
+            LastModified = file.LastWriteTimeUtc,
+            SuspicionReason = $"Disguised binary header ({kindLabel}) under '{file.Extension}' extension"
+        });
+
+        findings.Add(new FindingRecord
+        {
+            RuleId = "FILE-DISGUISED-PAYLOAD",
+            DetectionName = $"Disguised {(isPe ? "Executable/DLL" : "ZIP/JAR Archive")} Saved as {file.Extension}: {file.Name}",
+            FindingTitle = $"Disguised {(isPe ? "Executable/DLL" : "ZIP/JAR")} Payload: {file.Name}",
+            Category = FindingCategory.CheatArtifact,
+            EvidenceCategory = EvidenceCategory.Disk,
+            Classification = isPe ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+            Severity = isPe ? Severity.High : Severity.Medium,
+            EvidenceStrength = EvidenceStrength.Strong,
+            Confidence = ConfidenceLevel.Certain,
+            DetectionMethod = DetectionMethod.BytecodeStructure,
+            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+            EvidenceSource = $"FileSystem:MagicHeader ({dirName})",
+            FilePath = file.FullName,
+            FileSha256 = sha256,
+            FileSizeBytes = file.Length,
+            ObservedTimestamp = file.LastWriteTimeUtc,
+            Interpretation = $"File '{file.Name}' uses extension '{file.Extension}', but its header bytes match a valid {kindLabel}.",
+            AlternativeLegitimateExplanations = isZip
+                ? "Custom resource pack or compressed data cache renamed without .zip."
+                : "Manual file renaming or obfuscated custom installer.",
+            WhatIsProven = $"Bytes at '{file.FullName}' parse as {kindLabel}.",
+            WhatIsNotProven = "Disguised extension proves format mismatch on disk, not execution or active injection into Minecraft.",
+            RecommendedReview = "Inspect binary contents or load signature before attributing intent."
+        });
+    }
+
+    public static void ScanPeripheralMacroConfigs(List<FindingRecord> findings, IEnumerable<string>? customMacroRoots = null)
+    {
+        try
+        {
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string commonAppData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
+            var roots = customMacroRoots?.ToList() ?? new List<string>
+            {
+                Path.Combine(localAppData, "LGHUB"),
+                Path.Combine(commonAppData, "Razer", "Synapse3"),
+                Path.Combine(localAppData, "Razer"),
+                Path.Combine(appData, "Wooting"),
+                Path.Combine(commonAppData, "Glorious Core"),
+                Path.Combine(commonAppData, "Bloody7")
+            };
+
+            string[] keywords =
+            {
+                "autoclick", "auto click", "doubleclick", "double click", "butterfly",
+                "dragclick", "drag click", "auto totem", "autototem", "anchor macro",
+                "crystal macro", "20cps", "25cps", "30cps"
+            };
+
+            int filesChecked = 0;
+            foreach (var root in roots.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root)) continue;
+                try
+                {
+                    foreach (var fp in Directory.EnumerateFiles(root, "*.*", SearchOption.AllDirectories))
+                    {
+                        if (++filesChecked > 40) break;
+                        string ext = Path.GetExtension(fp).ToLowerInvariant();
+                        if (ext is not (".lua" or ".xml" or ".json" or ".cfg" or ".amc" or ".mgn" or ".txt"))
+                            continue;
+
+                        var fi = new FileInfo(fp);
+                        if (fi.Length == 0 || fi.Length > 1024 * 1024) continue;
+
+                        string text = File.ReadAllText(fp);
+                        string? hit = keywords.FirstOrDefault(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
+                        if (hit == null) continue;
+
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "MACRO-PERIPHERAL-CONFIG",
+                            DetectionName = $"Mouse/Keyboard Macro Software Profile References '{hit}': {fi.Name}",
+                            FindingTitle = $"Peripheral Macro Profile Match ({hit}): {fi.Name}",
+                            Category = FindingCategory.CheatArtifact,
+                            EvidenceCategory = EvidenceCategory.Disk,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.MetadataRule,
+                            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                            EvidenceSource = "FileSystem:PeripheralMacroConfig",
+                            FilePath = fp,
+                            FileSizeBytes = fi.Length,
+                            ObservedTimestamp = fi.LastWriteTimeUtc,
+                            Interpretation = $"Peripheral driver configuration file '{fi.Name}' contains PvP/clicker macro keyword '{hit}'.",
+                            AlternativeLegitimateExplanations = "Mouse/keyboard hardware suites allow custom profiles; profile could be inactive, bound to non-Minecraft apps, or created earlier.",
+                            WhatIsProven = $"String '{hit}' exists inside hardware peripheral configuration file '{fp}'.",
+                            WhatIsNotProven = "Profile presence on disk does not establish that a macro was enabled or active during any Minecraft match.",
+                            RecommendedReview = "Ask the player to review active profile bindings in LGHUB / Synapse / Wooting / Bloody software."
+                        });
+                    }
+                }
+                catch { }
             }
         }
         catch { }

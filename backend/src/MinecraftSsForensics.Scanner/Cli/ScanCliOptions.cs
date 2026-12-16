@@ -35,6 +35,7 @@ public sealed class ScanCliOptions
     public bool SkipAntiForensics { get; init; }
     public bool IncludeScreenshots { get; init; }
     public bool ScanAllProfiles { get; init; } = true;
+    public bool OpenGui { get; init; }
     public bool Quiet { get; init; }
     public string? CaseId { get; init; }
     public IReadOnlyList<string> Formats { get; init; } = new[] { "json", "txt", "csv", "markdown" };
@@ -58,7 +59,7 @@ public sealed class ScanCliOptions
         bool skipMods = false, skipProc = false, skipExec = false, skipUsb = false, skipReg = false,
              skipBrowser = false, skipTemp = false, skipSvc = false, skipBin = false,
              skipJava = false, skipStr = false, skipAnti = false, screenshots = false,
-             allProfiles = true, quiet = false;
+             allProfiles = true, openGui = false, quiet = false;
         string? caseId = null;
 
         for (int i = 1; i < args.Length; i++)
@@ -94,6 +95,16 @@ public sealed class ScanCliOptions
                 case "--skip-anti-forensics": skipAnti = true; break;
                 case "--include-screenshots": screenshots = true; break;
                 case "--all-profiles": allProfiles = true; break;
+                case "--gui":
+                case "--open-gui":
+                    openGui = true;
+                    break;
+                case "--all-checks":
+                case "--full-audit":
+                    browser = true;
+                    online = true;
+                    policy ??= "all-modes-v1";
+                    break;
                 case "--quiet":
                 case "-q":
                     quiet = true;
@@ -193,9 +204,12 @@ public sealed class ScanCliOptions
             SkipAntiForensics = skipAnti,
             IncludeScreenshots = screenshots,
             ScanAllProfiles = allProfiles,
+            OpenGui = openGui,
             Quiet = quiet,
             CaseId = caseId,
-            Formats = formats
+            Formats = openGui && !formats.Contains("html", StringComparer.OrdinalIgnoreCase)
+                ? formats.Append("html").ToArray()
+                : formats
         }, string.Empty);
     }
 

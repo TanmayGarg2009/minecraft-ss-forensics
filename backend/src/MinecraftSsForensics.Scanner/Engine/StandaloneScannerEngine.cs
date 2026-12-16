@@ -133,6 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
+            ScannerVersion = "3.1.0",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -318,30 +319,22 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
                 try
                 {
-                    var files = Directory.GetFiles(inst.ModsPath, "*.jar", SearchOption.TopDirectoryOnly);
-                    modJars.AddRange(files.Select(path => (Path: path, Instance: inst)));
-
-                    // Also inspect versioned subfolders (e.g. mods\1.21.1\*.jar) supported by loaders
-                    foreach (var subDir in Directory.GetDirectories(inst.ModsPath))
+                    // Enumerate .jar files inside mods/ up to bounded depth 3 (catches mods/1.21/, mods/.hidden/cache/, etc.)
+                    foreach (var jar in EnumerateFilesBounded(inst.ModsPath, maxDepth: 3, p => p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase), maxFiles: 400))
                     {
-                        try
-                        {
-                            var subJars = Directory.GetFiles(subDir, "*.jar", SearchOption.TopDirectoryOnly);
-                            modJars.AddRange(subJars.Select(path => (Path: path, Instance: inst)));
-                        }
-                        catch { }
+                        modJars.Add((Path: jar, Instance: inst));
                     }
 
-                    // Inspect disabled or renamed ZIP/JAR files directly inside mods folder
-                    foreach (var otherFile in Directory.GetFiles(inst.ModsPath, "*", SearchOption.TopDirectoryOnly))
+                    // Inspect disabled, zipped, or disguised ZIP/PE files up to depth 2 inside mods/
+                    foreach (var otherFile in EnumerateFilesBounded(inst.ModsPath, maxDepth: 2, p => !p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase), maxFiles: 120))
                     {
-                        if (otherFile.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)) continue;
                         if (otherFile.EndsWith(".jar.disabled", StringComparison.OrdinalIgnoreCase) ||
                             otherFile.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                         {
                             concealedModCandidates.Add((otherFile, inst, false));
                         }
-                        else if (HasZipMagicHeader(otherFile))
+                        else if (BinaryMagicDetector.HasZipArchiveHeader(otherFile) ||
+                                 BinaryMagicDetector.HasVerifiedPeHeader(otherFile))
                         {
                             concealedModCandidates.Add((otherFile, inst, true));
                         }
@@ -482,6 +475,14 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     VerificationState = verState,
                     VerificationProvider = verResult.Provider ?? "None",
                     ProjectUrl = verResult.ProjectUrl,
+                    DownloadCount = verResult.DownloadCount,
+                    FlagsSummary = meta.SecurityBehaviorFlags
+                        .Concat(meta.ObfuscationFlags)
+                        .Concat(meta.EmbeddedExecutables.Select(e => $"Embedded:{e}"))
+                        .Concat(meta.MatchedCheatSignatures.Select(s => $"Signature:{s}"))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .Take(8)
+                        .ToList(),
                     GameplayPolicy = polEval.Policy.ToString(),
                     BehaviorCategory = polEval.Behavior.ToString(),
                     PolicyReason = polEval.Reason,
@@ -578,8 +579,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         FileSizeBytes = hashResult.FileSizeBytes,
                         IsInScanWindow = false,
                         EvidenceClusterId = clusterId,
-                        Interpretation = $"Mod archive '{fileName}' contains internal package/class bytecode matching known cheat: {string.Join(", ", meta.MatchedCheatSignatures)}.",
-                        TechnicalExplanation = $"Archive '{fileName}' contains internal class matching known cheat package: {string.Join(", ", meta.MatchedCheatSignatures)}",
+                        Interpretation = $"Mod archive '{fileName}' contains internal package/class bytecode matching known cheat ({meta.MatchedCheatSignatures.Count} match(es)): {string.Join(", ", meta.MatchedCheatSignatures.Take(10))}{(meta.MatchedCheatSignatures.Count > 10 ? $", +{meta.MatchedCheatSignatures.Count - 10} more" : "")}.",
+                        TechnicalExplanation = $"Archive '{fileName}' contains internal class matching known cheat package: {string.Join(", ", meta.MatchedCheatSignatures.Take(12))}{(meta.MatchedCheatSignatures.Count > 12 ? $" (+{meta.MatchedCheatSignatures.Count - 12} more)" : "")}",
                         WhyItMatters = "Bytecode class analysis indicates modified or disguised cheat jar.",
                         AlternativeLegitimateExplanations = "Custom mod developer testing local build.",
                         WhatIsProven = "The mod archive contains cheat class bytecode.",
@@ -691,36 +692,48 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
                 if (isRenamedMagic)
                 {
+                    bool isDisguisedPe = BinaryMagicDetector.HasVerifiedPeHeader(cPath);
+                    bool hasCheatSignals = !isDisguisedPe && cMeta.MatchedCheatSignatures.Count > 0;
                     report.Findings.Add(new FindingRecord
                     {
-                        RuleId = "MOD-CONCEALED-IN-MODS",
-                        DetectionName = $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
-                        FindingTitle = $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
+                        RuleId = isDisguisedPe ? "FILE-DISGUISED-PAYLOAD" : "MOD-CONCEALED-IN-MODS",
+                        DetectionName = isDisguisedPe
+                            ? $"Disguised PE Executable/DLL in Mods Folder: {cName}"
+                            : $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
+                        FindingTitle = isDisguisedPe
+                            ? $"Disguised PE Executable/DLL in Mods Folder: {cName}"
+                            : $"Disguised ZIP/JAR Archive in Mods Folder: {cName}",
                         Category = FindingCategory.ModIntegrity,
                         EvidenceCategory = EvidenceCategory.Disk,
-                        Classification = cMeta.MatchedCheatSignatures.Count > 0 ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
-                        Severity = cMeta.MatchedCheatSignatures.Count > 0 ? Severity.High : Severity.Medium,
+                        Classification = isDisguisedPe || hasCheatSignals ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
+                        Severity = isDisguisedPe || hasCheatSignals ? Severity.High : Severity.Medium,
                         EvidenceStrength = EvidenceStrength.Moderate,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.Heuristic,
                         EvidenceState = EvidenceState.STRONG_INDICATOR,
-                        SoftwareState = cMeta.MatchedCheatSignatures.Count > 0 ? SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities : SoftwareEvidenceState.SoftwareInstalled,
-                        EvidenceSource = "SafeArchiveInspector",
+                        SoftwareState = hasCheatSignals ? SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities : SoftwareEvidenceState.SoftwareInstalled,
+                        EvidenceSource = isDisguisedPe ? "BinaryMagicDetector" : "SafeArchiveInspector",
                         MinecraftInstanceId = cInst.InstanceId,
                         MinecraftInstanceName = cInstInfo.Name,
                         FilePath = cPath,
                         FileSha256 = cHash.Sha256,
                         FileSizeBytes = cHash.FileSizeBytes,
-                        Interpretation = $"File '{cName}' in mods directory lacks a .jar extension but starts with ZIP/JAR magic bytes (PK).",
-                        TechnicalExplanation = cMeta.MatchedCheatSignatures.Count > 0
-                            ? $"Disguised archive '{cName}' contains known cheat signatures: {string.Join(", ", cMeta.MatchedCheatSignatures)}."
-                            : $"File '{cName}' uses a disguised filename extension inside mods folder while structured as a valid ZIP archive.",
-                        WhyItMatters = "Renaming archive extensions can hide JARs from casual directory listings.",
-                        AlternativeLegitimateExplanations = "Temporary download file or custom backup archive created manually.",
-                        WhatIsProven = "A ZIP/JAR archive with a non-JAR extension exists inside the mods directory.",
-                        WhatIsNotProven = "Fabric/Forge only loads *.jar by default unless referenced via -Dfabric.addMods or external loader.",
-                        Limitations = "Requires JVM flag or rename correlation to establish active loading.",
-                        RecommendedReview = "Inspect archive contents and check JVM -Dfabric.addMods arguments."
+                        Interpretation = isDisguisedPe
+                            ? $"File '{cName}' in mods directory is not a valid JAR but carries a verified Windows PE executable/DLL (MZ+PE) header."
+                            : $"File '{cName}' in mods directory lacks a .jar extension but starts with ZIP/JAR magic bytes (PK).",
+                        TechnicalExplanation = isDisguisedPe
+                            ? $"A native Windows binary stored with a non-executable filename in '{cInst.ModsPath}' is anomalous."
+                            : hasCheatSignals
+                                ? $"Disguised archive '{cName}' contains known cheat signatures: {string.Join(", ", cMeta.MatchedCheatSignatures)}."
+                                : $"File '{cName}' uses a disguised filename extension inside mods folder while structured as a valid ZIP archive.",
+                        WhyItMatters = "Renaming archive or native binary extensions hides cheat mods or injectors from standard directory checks.",
+                        AlternativeLegitimateExplanations = "Temporary download file or custom backup created manually.",
+                        WhatIsProven = isDisguisedPe
+                            ? "A valid Windows PE executable/DLL masquerading under another extension exists in the mods directory."
+                            : "A ZIP/JAR archive with a non-JAR extension exists inside the mods directory.",
+                        WhatIsNotProven = "Fabric/Forge only loads *.jar by default unless referenced via -Dfabric.addMods or an external injector.",
+                        Limitations = "Requires JVM flag, loaded DLL, or process correlation to establish active loading.",
+                        RecommendedReview = "Inspect binary contents and check running loaded DLLs / JVM arguments."
                     });
                 }
                 else if (cMeta.MatchedCheatSignatures.Count > 0 || (cMeta.BytecodeAnalysis?.HasAutomationCapabilities ?? false) || cMeta.EmbeddedExecutables.Count > 0 || cMeta.SecurityBehaviorFlags.Count > 0)
@@ -928,6 +941,38 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     proc.StartTime.HasValue ? new DateTimeOffset(proc.StartTime.Value) : null,
                     proc.RedactedCommandLine,
                     proc.ProcessInstanceId));
+
+                if (proc.IsMacroScriptProcess)
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "PROC-MACRO-RUNTIME",
+                        DetectionName = $"Running Macro / Script Host Targeting Input or Minecraft: {proc.ProcessName} (PID {proc.ProcessId})",
+                        FindingTitle = $"Running Macro Script Host: {proc.ProcessName} (PID {proc.ProcessId})",
+                        Category = FindingCategory.CheatArtifact,
+                        EvidenceCategory = EvidenceCategory.RunningProcess,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.RuntimeObservation,
+                        SoftwareState = SoftwareEvidenceState.SoftwareActiveDuringSession,
+                        ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                        EvidenceSource = "ProcessScanner:WmiCommandLine",
+                        FilePath = proc.ExecutablePath,
+                        FileSha256 = proc.ImageSha256,
+                        ProcessId = proc.ProcessId,
+                        ProcessName = proc.ProcessName,
+                        ProcessCommandLine = proc.RedactedCommandLine,
+                        ObservedTimestamp = proc.StartTime.HasValue ? new DateTimeOffset(proc.StartTime.Value) : null,
+                        IsInScanWindow = true,
+                        Interpretation = $"{proc.MatchedMacroDetails}. Active scripting host was running at scan time with command line: {proc.RedactedCommandLine ?? proc.ProcessName}.",
+                        AlternativeLegitimateExplanations = "Productivity hotkeys, accessibility scripts, or custom key remapping unrelated to gameplay automation.",
+                        WhatIsProven = $"Process '{proc.ProcessName}' (PID {proc.ProcessId}) was executing with matching script/clicker command-line parameters.",
+                        WhatIsNotProven = "Script runtime presence alone does not establish automated clicking or crystal macros during combat without inspecting the referenced script file.",
+                        RecommendedReview = "Inspect the referenced .ahk / .lua / .vbs script file on disk."
+                    });
+                }
 
                 if (proc.IsGameProcess)
                 {
@@ -1711,12 +1756,17 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     // Audit external processes holding VM_READ / VM_WRITE / VM_OPERATION / CREATE_THREAD handles into this game PID
                     foreach (var extAcc in proc.ExternalHandleAccessors)
                     {
-                        bool elevatedRisk = !extAcc.SourceIsTrusted && extAcc.HasVmWriteOrThreadRights;
+                        bool spoofedSystemName = IsSpoofedWindowsSystemProcess(extAcc.SourceName, extAcc.SourcePath);
+                        bool elevatedRisk = spoofedSystemName || (!extAcc.SourceIsTrusted && extAcc.HasVmWriteOrThreadRights);
                         report.Findings.Add(new FindingRecord
                         {
-                            RuleId = "PROC-EXTERNAL-PROCESS-HANDLE",
-                            DetectionName = $"External Process Holding Handle to Minecraft PID {proc.ProcessId}: {extAcc.SourceName} (PID {extAcc.SourcePid})",
-                            FindingTitle = $"External Process Holding Handle to Minecraft: {extAcc.SourceName}",
+                            RuleId = spoofedSystemName ? "PROC-SPOOFED-SYSTEM-HANDLE" : "PROC-EXTERNAL-PROCESS-HANDLE",
+                            DetectionName = spoofedSystemName
+                                ? $"Possible Spoofed Windows Process Holding Handle to Minecraft PID {proc.ProcessId}: {extAcc.SourceName} (PID {extAcc.SourcePid})"
+                                : $"External Process Holding Handle to Minecraft PID {proc.ProcessId}: {extAcc.SourceName} (PID {extAcc.SourcePid})",
+                            FindingTitle = spoofedSystemName
+                                ? $"Possible Spoofed System Process Holding Handle: {extAcc.SourceName}"
+                                : $"External Process Holding Handle to Minecraft: {extAcc.SourceName}",
                             Category = FindingCategory.ProcessInjection,
                             EvidenceCategory = EvidenceCategory.RunningProcess,
                             Classification = elevatedRisk ? FindingClassification.Suspicious : FindingClassification.NeedsReview,
@@ -2597,6 +2647,13 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // Build chronological forensic timeline across processes, findings, and execution history
         PopulateTimelineEvents(report);
 
+        // Compute calibrated cheating likelihood score
+        var likelihood = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry);
+        report.Verdict.LikelihoodScorePercent = likelihood.ScorePercent;
+        report.Verdict.LikelihoodBand = likelihood.Band;
+        report.Verdict.LikelihoodSummary = likelihood.Summary;
+        report.Verdict.LikelihoodFactors = likelihood.Factors.ToList();
+
         // Cryptographic Seal
         report.ReportIntegrityHash = ReportIntegrityValidator.ComputeReportSeal(report);
 
@@ -3051,14 +3108,14 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 catch { }
             }
 
-            // Also inspect launcher-level logs & X-Ray resource packs inside game directory
+            // Also inspect launcher-level logs, resourcepacks, shaderpacks & disguised payloads inside game directory
             if (!string.IsNullOrEmpty(inst.GameDirectory))
             {
                 string launcherLog = Path.Combine(inst.GameDirectory, "launcher_log.txt");
                 if (File.Exists(launcherLog))
                     InspectLatestLogNonChatCheatTraces(launcherLog, inst, report);
 
-                InspectXrayResourcePacks(inst, report);
+                InspectInstancePacksAndExtraFolders(inst, report);
             }
 
             if (libBudget <= 0 || string.IsNullOrEmpty(inst.GameDirectory)) continue;
@@ -3215,27 +3272,187 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         }
     }
 
-    private static void InspectXrayResourcePacks(DiscoveredInstallation inst, StandaloneReport report)
+    private static IEnumerable<string> EnumerateFilesBounded(string rootDir, int maxDepth, Func<string, bool> predicate, int maxFiles)
     {
+        var results = new List<string>();
+        if (string.IsNullOrWhiteSpace(rootDir) || !Directory.Exists(rootDir))
+            return results;
+
+        var queue = new Queue<(string Dir, int Depth)>();
+        queue.Enqueue((rootDir, 0));
+
+        while (queue.Count > 0 && results.Count < maxFiles)
+        {
+            var (cur, depth) = queue.Dequeue();
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(cur, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (predicate(file))
+                    {
+                        results.Add(file);
+                        if (results.Count >= maxFiles) break;
+                    }
+                }
+
+                if (depth < maxDepth && results.Count < maxFiles)
+                {
+                    foreach (var sub in Directory.EnumerateDirectories(cur))
+                    {
+                        try
+                        {
+                            if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
+                            queue.Enqueue((sub, depth + 1));
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        return results;
+    }
+
+    private static bool IsSpoofedWindowsSystemProcess(string processName, string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(processName) || string.IsNullOrWhiteSpace(executablePath))
+            return false;
+
+        string clean = Path.GetFileNameWithoutExtension(processName).ToLowerInvariant();
+        if (clean is not ("svchost" or "csrss" or "lsass" or "runtimebroker" or "conhost" or "services" or "smss"))
+            return false;
+
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd(Path.DirectorySeparatorChar);
+        if (string.IsNullOrEmpty(winDir)) return false;
+
+        string sys32 = Path.Combine(winDir, "System32") + Path.DirectorySeparatorChar;
+        string sysWow = Path.Combine(winDir, "SysWOW64") + Path.DirectorySeparatorChar;
+        return !executablePath.StartsWith(sys32, StringComparison.OrdinalIgnoreCase) &&
+               !executablePath.StartsWith(sysWow, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void InspectInstancePacksAndExtraFolders(DiscoveredInstallation inst, StandaloneReport report)
+    {
+        InspectPackFolder(inst, Path.Combine(inst.GameDirectory, "resourcepacks"), isShaderPack: false, report);
+        InspectPackFolder(inst, Path.Combine(inst.GameDirectory, "shaderpacks"), isShaderPack: true, report);
+        InspectExtraGameSubfolders(inst, report);
+    }
+
+    private static void InspectPackFolder(DiscoveredInstallation inst, string packDir, bool isShaderPack, StandaloneReport report)
+    {
+        if (!Directory.Exists(packDir)) return;
+        string folderLabel = isShaderPack ? "shaderpacks" : "resourcepacks";
+        string[] cloakedExts = { ".jar", ".class", ".dll", ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".ahk", ".lua" };
+
         try
         {
-            string rpDir = Path.Combine(inst.GameDirectory, "resourcepacks");
-            if (!Directory.Exists(rpDir)) return;
-
-            foreach (var rp in Directory.EnumerateFiles(rpDir, "*.zip", SearchOption.TopDirectoryOnly).Take(30))
+            foreach (var file in Directory.EnumerateFiles(packDir, "*", SearchOption.TopDirectoryOnly).Take(35))
             {
-                string nameLower = Path.GetFileName(rp).ToLowerInvariant();
+                string fileName = Path.GetFileName(file);
+                string nameLower = fileName.ToLowerInvariant();
+
+                if (!file.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (BinaryMagicDetector.HasVerifiedPeHeader(file))
+                    {
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "FILE-DISGUISED-PAYLOAD",
+                            DetectionName = $"Disguised PE Executable in {folderLabel}: {fileName}",
+                            FindingTitle = $"Disguised Executable in {folderLabel}: {fileName}",
+                            Category = FindingCategory.CheatArtifact,
+                            EvidenceCategory = EvidenceCategory.Disk,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.BytecodeStructure,
+                            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                            EvidenceSource = $"FileSystem:{folderLabel}",
+                            MinecraftInstanceId = inst.InstanceId,
+                            MinecraftInstanceName = inst.Name,
+                            FilePath = file,
+                            ObservedTimestamp = File.GetLastWriteTimeUtc(file),
+                            Interpretation = $"File '{fileName}' in '{packDir}' contains a valid Windows PE (MZ+PE) executable header.",
+                            AlternativeLegitimateExplanations = "Misplaced executable stored inside pack folder.",
+                            WhatIsProven = $"PE executable header present in '{file}'.",
+                            WhatIsNotProven = "Does not establish execution or Minecraft injection by itself.",
+                            RecommendedReview = "Check Prefetch/BAM and delete or quarantine unrecognized executables."
+                        });
+                    }
+                    continue;
+                }
+
                 bool suspiciousName = nameLower.Contains("xray", StringComparison.Ordinal) ||
                                       nameLower.Contains("x-ray", StringComparison.Ordinal) ||
-                                      nameLower.Contains("fullbright", StringComparison.Ordinal) && nameLower.Contains("ore", StringComparison.Ordinal);
+                                      (nameLower.Contains("fullbright", StringComparison.Ordinal) && nameLower.Contains("ore", StringComparison.Ordinal));
 
-                if (suspiciousName)
+                var cloakedHits = new List<string>();
+                bool internalXrayHint = false;
+                try
+                {
+                    using var fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Read);
+                    int entryCount = 0;
+                    foreach (var entry in zip.Entries)
+                    {
+                        if (++entryCount > 4000) break;
+                        string eLower = entry.FullName.ToLowerInvariant();
+                        if (cloakedExts.Any(ext => eLower.EndsWith(ext, StringComparison.Ordinal)))
+                        {
+                            cloakedHits.Add(entry.FullName);
+                            if (cloakedHits.Count >= 8) break;
+                        }
+                        if (!internalXrayHint && (eLower.Contains("/xray/") || eLower.Contains("ore_finder") || eLower.Contains("block_esp")))
+                        {
+                            internalXrayHint = true;
+                        }
+                    }
+                }
+                catch { }
+
+                if (cloakedHits.Count > 0)
+                {
+                    bool hasNativeOrJava = cloakedHits.Any(h =>
+                        h.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                        h.EndsWith(".class", StringComparison.OrdinalIgnoreCase) ||
+                        h.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                        h.EndsWith(".exe", StringComparison.OrdinalIgnoreCase));
+
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "MOD-PACK-CLOAKED-PAYLOAD",
+                        DetectionName = $"Cloaked Executable/Code Inside {folderLabel} Archive: {fileName}",
+                        FindingTitle = $"Cloaked Code/Binary Inside {fileName} ({folderLabel})",
+                        Category = FindingCategory.ModIntegrity,
+                        EvidenceCategory = EvidenceCategory.Disk,
+                        Classification = hasNativeOrJava ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                        Severity = hasNativeOrJava ? Severity.High : Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.BytecodeStructure,
+                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                        EvidenceSource = $"SafeArchiveInspector:{folderLabel}",
+                        MinecraftInstanceId = inst.InstanceId,
+                        MinecraftInstanceName = inst.Name,
+                        FilePath = file,
+                        ObservedTimestamp = File.GetLastWriteTimeUtc(file),
+                        Interpretation = $"Pack archive '{fileName}' embeds unexpected executable/code entries: {string.Join(", ", cloakedHits)}.",
+                        AlternativeLegitimateExplanations = "Archival backup or bundled setup tool zipped together with assets.",
+                        WhatIsProven = $"Archive '{file}' contains listed executable/code files.",
+                        WhatIsNotProven = "Minecraft resource packs and shaders do not execute .jar/.dll/.exe directly; external launching or loading is required.",
+                        RecommendedReview = "Inspect extracted entries against known cheat archives or active Prefetch/BAM entries."
+                    });
+                }
+
+                if (suspiciousName || internalXrayHint)
                 {
                     report.Findings.Add(new FindingRecord
                     {
-                        RuleId = "MOD-RESOURCEPACK-XRAY",
-                        DetectionName = $"X-Ray / Ore-Finder Resource Pack Detected: {Path.GetFileName(rp)}",
-                        FindingTitle = $"X-Ray / Ore-Finder Resource Pack: {Path.GetFileName(rp)}",
+                        RuleId = isShaderPack ? "MOD-SHADERPACK-XRAY" : "MOD-RESOURCEPACK-XRAY",
+                        DetectionName = $"X-Ray / Ore-Finder {(isShaderPack ? "Shader Pack" : "Resource Pack")} Detected: {fileName}",
+                        FindingTitle = $"X-Ray {(isShaderPack ? "Shader" : "Resource")} Pack: {fileName}",
                         Category = FindingCategory.PolicyViolation,
                         EvidenceCategory = EvidenceCategory.Disk,
                         Classification = FindingClassification.NeedsReview,
@@ -3244,20 +3461,79 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.MetadataRule,
                         SoftwareState = SoftwareEvidenceState.SoftwarePresent,
-                        EvidenceSource = "FileSystem:ResourcePacks",
+                        EvidenceSource = $"FileSystem:{folderLabel}",
                         MinecraftInstanceId = inst.InstanceId,
                         MinecraftInstanceName = inst.Name,
-                        FilePath = rp,
-                        ObservedTimestamp = File.GetLastWriteTimeUtc(rp),
-                        Interpretation = $"Resource pack '{Path.GetFileName(rp)}' in '{rpDir}' matches X-Ray / ore-visibility keywords.",
+                        FilePath = file,
+                        ObservedTimestamp = File.GetLastWriteTimeUtc(file),
+                        Interpretation = $"{(isShaderPack ? "Shader pack" : "Resource pack")} '{fileName}' in '{packDir}' matches X-Ray / ore-visibility indicators.",
                         AlternativeLegitimateExplanations = "Used in singleplayer creative testing or servers allowing X-Ray packs.",
-                        WhatIsProven = $"Archive '{Path.GetFileName(rp)}' exists in instance resourcepacks/ folder.",
-                        WhatIsNotProven = "Resource pack presence on disk does not prove it was enabled during competition."
+                        WhatIsProven = $"Archive '{fileName}' exists in instance {folderLabel}/ folder.",
+                        WhatIsNotProven = "Pack presence on disk does not prove it was enabled in options.txt during competition.",
+                        RecommendedReview = "Check options.txt resourcePacks / shaderpack settings and match timeline."
                     });
                 }
             }
         }
         catch { }
+    }
+
+    private static void InspectExtraGameSubfolders(DiscoveredInstallation inst, StandaloneReport report)
+    {
+        string[] subFolders = { "config", "screenshots", "crash-reports", "saves" };
+        int checkedCount = 0;
+
+        foreach (var sub in subFolders)
+        {
+            string dir = Path.Combine(inst.GameDirectory, sub);
+            if (!Directory.Exists(dir)) continue;
+
+            foreach (var fp in EnumerateFilesBounded(dir, maxDepth: 1, _ => true, maxFiles: 40))
+            {
+                if (++checkedCount > 100) return;
+                try
+                {
+                    var fi = new FileInfo(fp);
+                    if (fi.Length < 64 || fi.Length > 25 * 1024 * 1024) continue;
+                    string ext = fi.Extension.ToLowerInvariant();
+
+                    if (ext is ".png" or ".jpg" or ".jpeg" or ".dat" or ".bin" or ".tmp" or ".ogg" or ".txt" or ".json" or ".cfg")
+                    {
+                        bool isPe = BinaryMagicDetector.HasVerifiedPeHeader(fp);
+                        bool isZip = !isPe && (ext is ".png" or ".jpg" or ".jpeg" or ".ogg" or ".dat") && BinaryMagicDetector.HasZipArchiveHeader(fp);
+                        if (!isPe && !isZip) continue;
+
+                        string kind = isPe ? "PE Executable/DLL (MZ+PE)" : "ZIP/JAR Archive (PK)";
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "FILE-DISGUISED-PAYLOAD",
+                            DetectionName = $"Disguised {kind} in instance/{sub}: {fi.Name}",
+                            FindingTitle = $"Disguised Binary in instance/{sub}: {fi.Name}",
+                            Category = FindingCategory.CheatArtifact,
+                            EvidenceCategory = EvidenceCategory.Disk,
+                            Classification = isPe ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                            Severity = isPe ? Severity.High : Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.BytecodeStructure,
+                            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                            EvidenceSource = $"FileSystem:Instance/{sub}",
+                            MinecraftInstanceId = inst.InstanceId,
+                            MinecraftInstanceName = inst.Name,
+                            FilePath = fp,
+                            FileSizeBytes = fi.Length,
+                            ObservedTimestamp = fi.LastWriteTimeUtc,
+                            Interpretation = $"File '{fi.Name}' stored under instance '{sub}/' uses benign extension '{ext}' while matching a valid {kind}.",
+                            AlternativeLegitimateExplanations = "Corrupt export or backup saved with non-standard extension.",
+                            WhatIsProven = $"Valid {kind} header confirmed at '{fp}'.",
+                            WhatIsNotProven = "Disk presence inside a game subfolder does not prove runtime execution or injection.",
+                            RecommendedReview = "Inspect binary/archive contents and check Prefetch/BAM timestamps."
+                        });
+                    }
+                }
+                catch { }
+            }
+        }
     }
 
     private static void PopulateTimelineEvents(StandaloneReport report)
@@ -3396,19 +3672,4 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         catch { }
     }
 
-    private static bool HasZipMagicHeader(string filePath)
-    {
-        try
-        {
-            using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            if (fs.Length < 22) return false;
-            Span<byte> magic = stackalloc byte[4];
-            if (fs.Read(magic) < 4) return false;
-            return magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
-        }
-        catch
-        {
-            return false;
-        }
-    }
 }

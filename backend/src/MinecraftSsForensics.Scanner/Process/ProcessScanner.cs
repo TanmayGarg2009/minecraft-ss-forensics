@@ -52,6 +52,18 @@ public class ProcessScanner : IProcessScanner
         @"^(?:jna\d+|jnidispatch|lwjgl[a-z0-9_]*|openal(?:32|64)?|glfw[0-9]*|jemalloc|tinyfd|jinput-[a-z0-9_\-]+|libopus4j|librnnoise4j|libspeex4j|liblame4j|zstd-jni(?:[0-9_\-\.]+)?|lz4-java(?:[0-9_\-\.]+)?|sqlite-[a-z0-9_\-\.]+)\.dll$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly HashSet<string> ScriptHostProcessNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "autohotkey", "autohotkey64", "autohotkey32", "autohotkeyu64",
+        "wscript", "cscript", "lua", "luajit"
+    };
+
+    private static readonly string[] MacroCommandKeywords =
+    {
+        "autoclick", "clicker", "lbutton", "rbutton", "sendinput", "mouse_event",
+        "totem", "crystal", "anchor", "minecraft", "javaw", ".ahk", ".lua", ".vbs"
+    };
+
     private static readonly HashSet<string> KnownAudioOrCompressionNativeNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "libopus4j.dll", "librnnoise4j.dll", "libspeex4j.dll", "liblame4j.dll"
@@ -143,7 +155,24 @@ public class ProcessScanner : IProcessScanner
                     MinecraftProcessClassifier.IsMinecraftProcess(proc.ProcessName, wmiRow.CommandLine);
                 var cheatSig = !isTarget ? (CheatDetectionDatabase.MatchFileName(procName + ".exe") ?? CheatDetectionDatabase.MatchFileName(procName)) : null;
 
-                if (!isTarget && !looksLikeMinecraftCmd && cheatSig == null)
+                bool isScriptHost = ScriptHostProcessNames.Contains(procName);
+                string? macroHit = null;
+                if (isScriptHost && !string.IsNullOrWhiteSpace(wmiRow.CommandLine))
+                {
+                    macroHit = MacroCommandKeywords.FirstOrDefault(k =>
+                        wmiRow.CommandLine.Contains(k, StringComparison.OrdinalIgnoreCase));
+                    // For wscript/cscript require explicit script/clicker token beyond just extension
+                    if ((procName is "wscript" or "cscript") && macroHit is ".ahk" or ".lua" or ".vbs")
+                    {
+                        bool hasPvpToken = wmiRow.CommandLine.Contains("click", StringComparison.OrdinalIgnoreCase) ||
+                                           wmiRow.CommandLine.Contains("minecraft", StringComparison.OrdinalIgnoreCase) ||
+                                           wmiRow.CommandLine.Contains("totem", StringComparison.OrdinalIgnoreCase) ||
+                                           wmiRow.CommandLine.Contains("shadow", StringComparison.OrdinalIgnoreCase);
+                        if (!hasPvpToken) macroHit = null;
+                    }
+                }
+
+                if (!isTarget && !looksLikeMinecraftCmd && cheatSig == null && macroHit == null)
                 {
                     continue;
                 }
@@ -156,7 +185,9 @@ public class ProcessScanner : IProcessScanner
                     IsGameProcess = false,
                     IsLauncherProcess = !procName.Equals("javaw") && !procName.Equals("java") && !looksLikeMinecraftCmd && isTarget,
                     IsCheatProcess = cheatSig != null,
-                    MatchedCheatName = cheatSig?.Name
+                    MatchedCheatName = cheatSig?.Name,
+                    IsMacroScriptProcess = macroHit != null,
+                    MatchedMacroDetails = macroHit != null ? $"Scripting host '{proc.ProcessName}' matched '{macroHit}'" : null
                 };
 
                 try

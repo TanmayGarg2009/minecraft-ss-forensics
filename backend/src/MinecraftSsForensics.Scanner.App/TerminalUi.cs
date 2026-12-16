@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.0.0";
+    private const string Version = "3.1.0";
 
     public static async Task<int> RunInteractiveAsync()
     {
@@ -22,11 +22,11 @@ public static class TerminalUi
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.WriteLine("========================================================================");
-        Console.WriteLine($"  {AppName.ToUpperInvariant()} - COMMAND-LINE FORENSIC SCANNER v{Version}");
+        Console.WriteLine($"  {AppName.ToUpperInvariant()} - FORENSIC SCANNER v{Version}");
         Console.WriteLine("========================================================================");
         Console.ResetColor();
-        Console.WriteLine("Mode      : 100% Pure CMD (Read-Only Local System Audit)");
-        Console.WriteLine("Privacy   : Scans locally; no background uploads or browser passwords accessed.");
+        Console.WriteLine("Mode      : Read-Only CMD Scanner + Optional Local GUI Report");
+        Console.WriteLine("Privacy   : Runs locally; browser history checks only cheat domains (no passwords/cookies).");
         Console.WriteLine();
 
         bool isAdmin = false;
@@ -43,20 +43,20 @@ public static class TerminalUi
 
         Console.ForegroundColor = isAdmin ? ConsoleColor.Green : ConsoleColor.Yellow;
         Console.WriteLine(isAdmin
-            ? "[+] Privileges: Administrator (full Prefetch, Event Log, and handle access enabled)."
-            : "[!] Privileges: Standard User (Prefetch/Event Logs/some handles may be restricted).");
+            ? "[+] Privileges: Administrator (full Prefetch, Event Log, and handle visibility enabled)."
+            : "[!] Privileges: Standard User (Prefetch/Security Event Logs/some handles may be restricted).");
         Console.ResetColor();
         Console.WriteLine();
 
-        Console.WriteLine("Discovered Collection Scope:");
-        Console.WriteLine("  1. Minecraft launcher installations, active mods, nested JARs & bytecode");
-        Console.WriteLine("  2. Active java/javaw processes, loaded DLLs, JVM args, handles & memory flags");
-        Console.WriteLine("  3. Windows Prefetch, BAM/DAM, UserAssist, PCA, PowerShell & DNS cache");
-        Console.WriteLine("  4. Staging downloads/Recycle Bin (PE imports/entropy, Zone.Identifier ADS)");
-        Console.WriteLine("  5. Anti-forensic checks (Event log clears, Prefetch config, IFEO, hosts)");
+        Console.WriteLine("Automatic Full Audit Scope (no extra configuration prompts):");
+        Console.WriteLine("  1. Auto-detect all Minecraft root folders, launchers, and active game sessions");
+        Console.WriteLine("  2. Audit mods, resourcepacks, shaderpacks, hidden/disguised files & Modrinth hashes");
+        Console.WriteLine("  3. Audit java/javaw processes, loaded DLLs, JVM args, unbacked threads & render hooks");
+        Console.WriteLine("  4. Audit Windows Prefetch, BAM/DAM, UserAssist, ShimCache, USN, JumpLists & PSReadLine");
+        Console.WriteLine("  5. Audit staging folders, $Recycle.Bin, macro tools, browser cheat domains & anti-forensics");
         Console.WriteLine();
 
-        Console.Write("Grant explicit consent to start read-only CMD scan? [Y/n]: ");
+        Console.Write("Grant explicit consent to start read-only scan? [Y/n]: ");
         string? consentAnswer = Console.ReadLine()?.Trim();
         if (!string.IsNullOrEmpty(consentAnswer) && !consentAnswer.StartsWith("y", StringComparison.OrdinalIgnoreCase))
         {
@@ -64,63 +64,26 @@ public static class TerminalUi
             return 0;
         }
 
-        Console.Write("Optional extra Minecraft folder path (press Enter to skip/auto-detect): ");
-        string? customDir = Console.ReadLine()?.Trim().Trim('"');
-        if (string.IsNullOrWhiteSpace(customDir) ||
-            customDir.Equals("y", StringComparison.OrdinalIgnoreCase) ||
-            customDir.Equals("n", StringComparison.OrdinalIgnoreCase))
-        {
-            customDir = null;
-        }
-        else if (!Directory.Exists(customDir))
-        {
-            Console.ForegroundColor = ConsoleColor.Yellow;
-            Console.WriteLine($"[!] Directory not found: {ConsoleReportRenderer.SanitizeForConsole(customDir)} (continuing with auto-discovery).");
-            Console.ResetColor();
-            customDir = null;
-        }
-
         var reg = new ModPolicyRegistry();
-        var policies = reg.GetAllPolicies()
-            .DistinctBy(p => p.PolicyId, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        Console.WriteLine();
-        Console.WriteLine("Available Gamemode Policies:");
-        for (int i = 0; i < policies.Count; i++)
-        {
-            Console.WriteLine($"  [{i + 1}] {policies[i].Gamemode,-14} ({policies[i].PolicyId})");
-        }
-        Console.Write("Select policy number [1 = Crystal PvP]: ");
-        string? polChoice = Console.ReadLine()?.Trim();
-        ServerGamemodePolicy selectedPolicy = policies[0];
-        if (int.TryParse(polChoice, out int polIdx) && polIdx >= 1 && polIdx <= policies.Count)
-        {
-            selectedPolicy = policies[polIdx - 1];
-        }
-
-        Console.Write("Include opt-in Chromium cheat-domain history check? [y/N]: ");
-        bool includeBrowser = (Console.ReadLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase);
-
-        Console.Write("Include opt-in Modrinth/CurseForge hash verification online lookup? [y/N]: ");
-        bool enableOnline = (Console.ReadLine()?.Trim() ?? "").StartsWith("y", StringComparison.OrdinalIgnoreCase);
+        ServerGamemodePolicy selectedPolicy = reg.GetPolicy("all-modes-v1");
 
         Console.WriteLine();
         var locator = new InstallationLocator();
-        var installations = locator.DiscoverInstallations(customDir);
-        Console.WriteLine($"Detected {installations.Count} Minecraft profile(s):");
+        var installations = locator.DiscoverInstallations();
+        Console.WriteLine($"Detected {installations.Count} Minecraft root profile(s) (+ any active runtime game directories):");
         foreach (var inst in installations)
         {
-            Console.WriteLine($"  - [{inst.LauncherType}] {ConsoleReportRenderer.SanitizeForConsole(inst.Name)} -> {ConsoleReportRenderer.SanitizeForConsole(inst.ModsPath)}");
+            Console.WriteLine($"  - [{inst.LauncherType}] {ConsoleReportRenderer.SanitizeForConsole(inst.Name)} -> {ConsoleReportRenderer.SanitizeForConsole(inst.RootPath)}");
         }
         Console.WriteLine();
-        Console.WriteLine("Starting forensic scan...");
+        Console.WriteLine($"Running FULL audit ({selectedPolicy.Gamemode} ruleset, browser cheat-domain check, Modrinth lookup)...");
 
         var consent = new ConsentScopeConfig
         {
             ConsentGiven = true,
             ConsentTimestamp = DateTimeOffset.UtcNow,
-            InspectBrowserHistory = includeBrowser,
-            PerformOnlineVerification = enableOnline
+            InspectBrowserHistory = true,
+            PerformOnlineVerification = true
         };
 
         var engine = new StandaloneScannerEngine();
@@ -136,7 +99,7 @@ public static class TerminalUi
             report = await engine.ExecuteScanAsync(
                 consent,
                 scanMode: "FULL",
-                customDirectory: customDir,
+                customDirectory: null,
                 onlyCustomDirectory: false,
                 progress: progress,
                 policy: selectedPolicy);
@@ -153,11 +116,15 @@ public static class TerminalUi
         while (true)
         {
             Console.WriteLine();
-            Console.WriteLine("CMD Actions: [S] Save Report (JSON/TXT/CSV/MD)  [M] List Mods  [F] Detailed Findings  [C] Collector Status  [V] Verify JSON Seal  [Q] Quit");
+            Console.WriteLine("Actions: [G] Show in GUI  [S] Save Report (JSON/TXT/CSV/MD/HTML)  [M] List Mods  [F] Findings  [C] Collectors  [V] Verify Seal  [Q] Quit");
             Console.Write("Select action: ");
             string? choice = Console.ReadLine()?.Trim().ToLowerInvariant();
             switch (choice)
             {
+                case "g":
+                case "gui":
+                    OpenInGuiInteractive(report);
+                    break;
                 case "s":
                     SaveReportInteractive(report);
                     break;
@@ -180,9 +147,33 @@ public static class TerminalUi
         }
     }
 
+    private static void OpenInGuiInteractive(StandaloneReport report)
+    {
+        try
+        {
+            string outDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "MinecraftSsForensics",
+                "reports");
+            Directory.CreateDirectory(outDir);
+            string htmlPath = Path.GetFullPath(Path.Combine(outDir, $"MinecraftSsForensics_{report.ReportId}.html"));
+            StandaloneHtmlExporter.SaveToFile(report, htmlPath);
+            Console.WriteLine($"  [+] Generated interactive GUI report: {htmlPath}");
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(htmlPath)
+            {
+                UseShellExecute = true
+            });
+            Console.WriteLine("  [+] Opened report in your default browser.");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  [!] Could not launch browser GUI: {ex.Message}");
+        }
+    }
+
     private static void SaveReportInteractive(StandaloneReport report)
     {
-        Console.Write("Format (json/txt/csv/md/all) [all]: ");
+        Console.Write("Format (json/txt/csv/md/html/all) [all]: ");
         string fmt = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(fmt)) fmt = "all";
 
@@ -192,7 +183,7 @@ public static class TerminalUi
             dir = Path.Combine(Directory.GetCurrentDirectory(), "reports");
 
         var formats = fmt == "all"
-            ? new[] { "json", "txt", "csv", "markdown" }
+            ? new[] { "json", "txt", "csv", "markdown", "html" }
             : new[] { fmt == "md" ? "markdown" : fmt };
 
         var opts = new Cli.ScanCliOptions { OutputDirectory = dir, Formats = formats };

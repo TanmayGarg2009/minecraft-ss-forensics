@@ -354,18 +354,22 @@ public class HistoricalEvidenceScanner
                 {
                     string lower = line.ToLowerInvariant();
                     if (lower.Contains("fsutil") || lower.Contains("deletejournal") || lower.Contains("wevtutil") ||
+                        lower.Contains("vssadmin") || lower.Contains("shadowcopy") || lower.Contains("wbadmin") ||
                         lower.Contains("vape") || lower.Contains("slinky") || lower.Contains("doomsday") ||
                         lower.Contains("shadowclicker") || lower.Contains("set-mppreference") ||
                         lower.Contains("add-mppreference") || lower.Contains("exclusionpath") ||
                         lower.Contains("stop-service sysmain") || lower.Contains("clear-eventlog") ||
                         lower.Contains("attrib +h") || lower.Contains("attrib +s") ||
+                        lower.Contains("reg delete") || lower.Contains("schtasks /delete") ||
+                        (lower.Contains("remove-item") && (lower.Contains("prefetch") || lower.Contains(".minecraft") || lower.Contains("consolehost"))) ||
                         lower.Contains("mshta") || lower.Contains("downloadstring") ||
                         lower.Contains("invoke-expression") || lower.Contains("iex ") || lower.Contains("irm ") ||
                         lower.Contains("-encodedcommand") || lower.Contains(" -enc "))
                     {
                         bool isAntiForensic = lower.Contains("delete") || lower.Contains("wevtutil") ||
                             lower.Contains("clear-eventlog") || lower.Contains("attrib +h") || lower.Contains("sysmain") ||
-                            lower.Contains("exclusionpath");
+                            lower.Contains("exclusionpath") || lower.Contains("vssadmin") || lower.Contains("shadowcopy") ||
+                            lower.Contains("wbadmin") || lower.Contains("remove-item");
 
                         records.Add(new HistoricalArtifactRecord
                         {

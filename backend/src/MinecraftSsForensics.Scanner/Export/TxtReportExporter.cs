@@ -35,6 +35,9 @@ public static class TxtReportExporter
         sb.AppendLine(" 1. INVESTIGATION VERDICT");
         sb.AppendLine("------------------------------------------------------------------------");
         sb.AppendLine($"Assessment       : {report.Verdict.OverallAssessment}");
+        sb.AppendLine($"Cheat Likelihood : {report.Verdict.LikelihoodScorePercent}% ({report.Verdict.LikelihoodBand})");
+        if (!string.IsNullOrWhiteSpace(report.Verdict.LikelihoodSummary))
+            sb.AppendLine($"Likelihood Basis : {report.Verdict.LikelihoodSummary}");
         sb.AppendLine($"Recommendation   : {report.Verdict.Recommendation}");
         foreach (var tk in report.Verdict.KeyTakeaways)
             sb.AppendLine($"  * {tk}");

@@ -61,6 +61,20 @@ public static class ConsoleReportRenderer
 
         output.Write(" VERDICT       : ");
         WriteLineColored(output, report.Verdict.OverallAssessment, verdictColor, color);
+
+        var likelihoodColor = report.Verdict.LikelihoodScorePercent switch
+        {
+            >= 80 => ConsoleColor.Red,
+            >= 60 => ConsoleColor.DarkRed,
+            >= 35 => ConsoleColor.Yellow,
+            >= 15 => ConsoleColor.Cyan,
+            _ => ConsoleColor.Green
+        };
+        output.Write(" CHEAT RISK    : ");
+        WriteLineColored(output, $"{report.Verdict.LikelihoodScorePercent}% ({report.Verdict.LikelihoodBand})", likelihoodColor, color);
+        if (!string.IsNullOrWhiteSpace(report.Verdict.LikelihoodSummary))
+            output.WriteLine($" Likelihood    : {SanitizeForConsole(report.Verdict.LikelihoodSummary)}");
+
         output.WriteLine($" Summary       : {SanitizeForConsole(report.Verdict.Recommendation)}");
         foreach (var t in report.Verdict.KeyTakeaways)
             output.WriteLine($"   * {SanitizeForConsole(t)}");

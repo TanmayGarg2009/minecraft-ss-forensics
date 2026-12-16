@@ -256,6 +256,17 @@ public static class CheatDetectionDatabase
             KnownDomains = new() { "github.com/walksy" },
             Description = "Open-source combat optimization modification that removes client-side crystal placement tick delays. Prohibited in competitive Crystal PvP under strict gameplay policy.",
             DefaultClassification = FindingClassification.NeedsReview
+        },
+        new CheatSignature
+        {
+            Name = "Boze / Mio / Catlean / ThunderHack / Plutonium Client",
+            Category = "HackedClient",
+            Aliases = new() { "BozeClient", "MioClient", "Catlean", "ThunderHack", "PlutoniumClient", "PhantomClient", "DreamClient", "EntropyClient", "Whiteout" },
+            KnownFileNames = new() { "boze*.jar", "mioclient*.jar", "catlean*.jar", "thunderhack*.jar", "plutonium*.jar", "phantomclient*.jar", "dreamclient*.exe", "entropy*.exe", "whiteout*.exe" },
+            KnownPackagePrefixes = new() { "dev.boze", "me.mio", "catlean", "thunder.hack", "me.dec.phantom", "net.entropy" },
+            MemoryStrings = new() { "boze.dev", "mioclient", "catlean", "thunder.hack", "entropy.club", "whiteout.exe" },
+            KnownDomains = new() { "boze.dev", "mioclient.me", "entropy.club", "dreamclient.xyz", "whiteout.lol" },
+            Description = "Known commercial or community Minecraft hacked/ghost client family."
         }
     };
 
@@ -306,11 +317,12 @@ public static class CheatDetectionDatabase
     /// </summary>
     public static readonly HashSet<string> KnownCheatDomains = new(StringComparer.OrdinalIgnoreCase)
     {
-        "vape.gg", "forums.vape.gg", "d1.vape.gg", "online.vape.gg", "doomsdayclient.com",
+        "vape.gg", "forums.vape.gg", "d1.vape.gg", "online.vape.gg", "doomsdayclient.com", "doomsday.gg",
         "prestigeclient.vip", "api.prestigeclient.vip", "pikainjection.xyz",
         "drip.gg", "slinky.gg", "meteorclient.com", "wurstclient.net",
         "liquidbounce.net", "rusherhack.org", "futureclient.net", "aristois.net",
         "skilledclient.com", "cryptclient.com", "spezz.exchange", "intent.store",
+        "boze.dev", "mioclient.me", "entropy.club", "dreamclient.xyz", "whiteout.lol",
         "198macros.com", "api.198macros.com", "dqrkis.xyz", "novaclient.lol", "riseclient.com", "rise.today"
     };
 

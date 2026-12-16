@@ -1,0 +1,404 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.Data.Sqlite;
+using MinecraftSsForensics.Scanner.Archive;
+using MinecraftSsForensics.Scanner.Cli;
+using MinecraftSsForensics.Scanner.Collectors;
+using MinecraftSsForensics.Scanner.Correlation;
+using MinecraftSsForensics.Scanner.Engine;
+using MinecraftSsForensics.Scanner.Export;
+using MinecraftSsForensics.Scanner.LogsAndHistory;
+using MinecraftSsForensics.Scanner.Models;
+using MinecraftSsForensics.Scanner.Policy;
+using MinecraftSsForensics.Scanner.Verification;
+using Xunit;
+
+namespace MinecraftSsForensics.Scanner.Tests;
+
+public class V31ForensicEnhancementsTests : IDisposable
+{
+    private readonly string _workspace;
+
+    public V31ForensicEnhancementsTests()
+    {
+        _workspace = Path.Combine(Path.GetTempPath(), $"SsForensicsV31Tests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_workspace);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_workspace))
+                Directory.Delete(_workspace, recursive: true);
+        }
+        catch { }
+    }
+
+    [Fact]
+    public void CheatingLikelihood_UnknownModsAndBenignRenamedMod_StaysZeroPercent()
+    {
+        var report = new StandaloneReport();
+        for (int i = 0; i < 15; i++)
+        {
+            report.ModInventory.Add(new DiscoveredModItem
+            {
+                Name = $"CommunityMod{i}",
+                FileName = $"community-{i}.jar",
+                VerificationState = "UNKNOWN_OR_UNLISTED",
+                GameplayPolicy = "NEEDS_REVIEW"
+            });
+        }
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "INFO-RENAMED-MOD",
+            FindingTitle = "Renamed Verified Mod",
+            Severity = Severity.Informational,
+            Classification = FindingClassification.Informational
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "FILE-STAGED-ANTICHEAT-PLUGIN",
+            FindingTitle = "GrimAC Server Plugin",
+            Severity = Severity.Informational,
+            Classification = FindingClassification.Informational
+        });
+
+        var result = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry: false);
+
+        Assert.Equal(0, result.ScorePercent);
+        Assert.Equal("Very Low", result.Band);
+    }
+
+    [Fact]
+    public void CheatingLikelihood_AntiForensicsOnly_CappedAtModerateCeiling()
+    {
+        var report = new StandaloneReport();
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "ANTIFORENSIC-EVENTLOG-CLEARED",
+            FindingTitle = "System Event Log Cleared",
+            Severity = Severity.High,
+            Classification = FindingClassification.StrongIndicator,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
+            FindingTitle = "SysMain Stopped",
+            Severity = Severity.Medium,
+            Classification = FindingClassification.NeedsReview,
+            EvidenceCategory = EvidenceCategory.Historical
+        });
+
+        var result = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry: true);
+
+        Assert.InRange(result.ScorePercent, 15, 42);
+        Assert.Contains("restricted", result.Summary, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(result.Factors, f => f.Contains("Caveat:", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void CheatingLikelihood_DiskCheatVsActiveMinecraftRuntime_StrictlyDifferentiated()
+    {
+        var diskOnly = new StandaloneReport
+        {
+            Verdict = new InvestigationVerdict { OverallAssessment = InvestigationVerdict.ProhibitedArtifactNotActive }
+        };
+        diskOnly.Findings.Add(new FindingRecord
+        {
+            RuleId = "FILE-STAGED-CHEAT-JAR",
+            FindingTitle = "Staged Cheat JAR in Downloads",
+            FilePath = @"C:\Users\Player\Downloads\doomsday.jar",
+            Severity = Severity.High,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.Disk
+        });
+
+        var diskScore = CheatingLikelihoodCalculator.Evaluate(diskOnly, false);
+        Assert.InRange(diskScore.ScorePercent, 20, 68);
+
+        var activeRuntime = new StandaloneReport
+        {
+            Verdict = new InvestigationVerdict { OverallAssessment = InvestigationVerdict.StrongEvidenceMinecraft }
+        };
+        activeRuntime.Findings.Add(new FindingRecord
+        {
+            RuleId = "PROC-CHEAT-CORROBORATED-ACTIVE",
+            FindingTitle = "Confirmed Cheat Active in Running Minecraft Instance",
+            TargetProcessName = "javaw.exe",
+            TargetProcessId = 4420,
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact,
+            EvidenceCategory = EvidenceCategory.ActiveInScanWindow
+        });
+        activeRuntime.Findings.Add(new FindingRecord
+        {
+            RuleId = "PROC-INJECTED-JNI-DLL",
+            FindingTitle = "Cheat-Linked Unsigned DLL Loaded",
+            TargetProcessName = "javaw.exe",
+            TargetProcessId = 4420,
+            Severity = Severity.Critical,
+            Classification = FindingClassification.StrongIndicator,
+            EvidenceCategory = EvidenceCategory.Injected
+        });
+
+        var activeScore = CheatingLikelihoodCalculator.Evaluate(activeRuntime, false);
+        Assert.InRange(activeScore.ScorePercent, 78, 99);
+        Assert.True(activeScore.ScorePercent > diskScore.ScorePercent + 30);
+    }
+
+    [Fact]
+    public void ModPolicyRegistry_HasNoDuplicatesAndSupportsUnifiedAllModes()
+    {
+        var reg = new ModPolicyRegistry();
+        var allPolicies = reg.GetAllPolicies();
+
+        Assert.Equal(allPolicies.Count, allPolicies.Select(p => p.PolicyId).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+
+        var unified = reg.GetPolicy("all");
+        Assert.Equal("all-modes-v1", unified.PolicyId);
+
+        var engine = new ModPolicyEngine(reg);
+        var verifiedModResult = new ModVerificationResult { State = ModVerificationState.VERIFIED_EXACT_RELEASE };
+
+        var sodium = engine.EvaluateMod(new DiscoveredMod { FileName = "sodium.jar", Metadata = new ModMetadata { ModId = "sodium", ModName = "Sodium", ParseSuccess = true } }, verifiedModResult, unified);
+        var walksy = engine.EvaluateMod(new DiscoveredMod { FileName = "walksy.jar", Metadata = new ModMetadata { ModId = "walksyoptimizer", ModName = "Walksy Crystal Optimizer", ParseSuccess = true } }, verifiedModResult, unified);
+        var freecam = engine.EvaluateMod(new DiscoveredMod { FileName = "freecam.jar", Metadata = new ModMetadata { ModId = "freecam", ModName = "Freecam", ParseSuccess = true } }, verifiedModResult, unified);
+
+        Assert.Equal(GameplayPolicy.ALLOWED, sodium.Policy);
+        Assert.Equal(GameplayPolicy.PROHIBITED, walksy.Policy);
+        Assert.Equal(GameplayPolicy.PROHIBITED, freecam.Policy);
+    }
+
+    [Fact]
+    public void BinaryMagicDetector_ValidatesPeHeadersStrictlyWithoutRandomMzFalsePositives()
+    {
+        string pePath = Path.Combine(_workspace, "cache.tmp");
+        byte[] validPe = new byte[128];
+        validPe[0] = 0x4D; validPe[1] = 0x5A; // MZ
+        BitConverter.GetBytes(0x50).CopyTo(validPe, 0x3C); // e_lfanew = 0x50
+        validPe[0x50] = 0x50; validPe[0x51] = 0x45; // PE\0\0
+        File.WriteAllBytes(pePath, validPe);
+
+        string fakeMzPath = Path.Combine(_workspace, "texture.png");
+        byte[] randomMz = new byte[128];
+        randomMz[0] = 0x4D; randomMz[1] = 0x5A; // Coincidental MZ bytes, invalid PE offset
+        File.WriteAllBytes(fakeMzPath, randomMz);
+
+        Assert.True(BinaryMagicDetector.HasVerifiedPeHeader(pePath));
+        Assert.False(BinaryMagicDetector.HasVerifiedPeHeader(fakeMzPath));
+    }
+
+    [Fact]
+    public async Task Engine_DetectsNestedModsCloakedShaderPayloadsAndDisguisedPeFiles()
+    {
+        string instDir = Path.Combine(_workspace, "TestProfile");
+        string nestedMods = Path.Combine(instDir, "mods", "hidden", "sub");
+        string shaderDir = Path.Combine(instDir, "shaderpacks");
+        string configDir = Path.Combine(instDir, "config");
+        Directory.CreateDirectory(nestedMods);
+        Directory.CreateDirectory(shaderDir);
+        Directory.CreateDirectory(configDir);
+
+        // 1. Nested cheat jar 2+ folders deep inside mods/
+        string nestedJar = Path.Combine(nestedMods, "doomsday-helper.jar");
+        using (var zip = ZipFile.Open(nestedJar, ZipArchiveMode.Create))
+        {
+            var modJson = zip.CreateEntry("fabric.mod.json");
+            using (var w = new StreamWriter(modJson.Open()))
+                await w.WriteAsync("{\"schemaVersion\":1,\"id\":\"doomsdayclient\",\"name\":\"DoomsdayClient\",\"version\":\"1.0\"}");
+            var cls = zip.CreateEntry("bot/DoomsdayClient.class");
+            using var cw = cls.Open();
+            await cw.WriteAsync(new byte[] { 0xCA, 0xFE, 0xBA, 0xBE });
+        }
+
+        // 2. Shaderpack zip smuggling a .dll and .class inside shaders/
+        string cloakedShader = Path.Combine(shaderDir, "ComplementaryClean.zip");
+        using (var zip = ZipFile.Open(cloakedShader, ZipArchiveMode.Create))
+        {
+            var shaderFile = zip.CreateEntry("shaders/gbuffers_terrain.fsh");
+            using (var w = new StreamWriter(shaderFile.Open()))
+                await w.WriteAsync("void main() {}");
+            var smuggled = zip.CreateEntry("shaders/payload/slinkyhook.dll");
+            using var sw = smuggled.Open();
+            await sw.WriteAsync(new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+        }
+
+        // 3. Disguised PE executable masquerading as .png in config/
+        string disguisedCfg = Path.Combine(configDir, "badge.png");
+        byte[] validPe = new byte[128];
+        validPe[0] = 0x4D; validPe[1] = 0x5A;
+        BitConverter.GetBytes(0x50).CopyTo(validPe, 0x3C);
+        validPe[0x50] = 0x50; validPe[0x51] = 0x45;
+        File.WriteAllBytes(disguisedCfg, validPe);
+
+        var engine = new StandaloneScannerEngine(installationDiscoveryOverride: () => new List<DiscoveredInstallation>
+        {
+            new DiscoveredInstallation
+            {
+                InstanceId = "test-inst",
+                Name = "Test Profile",
+                LauncherType = "Custom",
+                GameDirectory = instDir,
+                ModsPath = Path.Combine(instDir, "mods"),
+                ConfigPath = configDir,
+                LogsPath = Path.Combine(instDir, "logs"),
+                DirectoryExists = true,
+                IsAccessible = true
+            }
+        });
+
+        var consent = new ConsentScopeConfig
+        {
+            ConsentGiven = true,
+            InspectProcessesAndModules = false,
+            InspectExecutionArtifacts = false,
+            InspectRegistryArtifacts = false,
+            InspectUsbHistory = false,
+            InspectFileDiscovery = false,
+            InspectServicesAndDrivers = false,
+            InspectAntiForensics = false,
+            InspectDnsCache = false
+        };
+
+        var report = await engine.ExecuteScanAsync(consent, policy: new ModPolicyRegistry().GetPolicy("all"));
+
+        Assert.Contains(report.ModInventory, m => m.FileName == "doomsday-helper.jar");
+        Assert.Contains(report.Findings, f => f.RuleId == "MOD-PACK-CLOAKED-PAYLOAD" && (f.FilePath?.Contains("ComplementaryClean.zip") ?? false));
+        Assert.Contains(report.Findings, f => f.RuleId == "FILE-DISGUISED-PAYLOAD" && (f.FilePath?.Contains("badge.png") ?? false));
+        Assert.True(report.Verdict.LikelihoodScorePercent >= 30);
+    }
+
+    [Fact]
+    public void FileDiscoveryScanner_DetectsAhkMacroVssDeletionAndPeripheralMacroConfigs()
+    {
+        string staging = Path.Combine(_workspace, "staging");
+        Directory.CreateDirectory(staging);
+
+        string ahk = Path.Combine(staging, "combat.ahk");
+        File.WriteAllText(ahk, "LButton::\nLoop {\n  if !GetKeyState(\"LButton\", \"P\")\n    break\n  Send, {LButton}\n  Sleep, 25 ; minecraft crystal cps\n}");
+
+        string vssBat = Path.Combine(staging, "clean.bat");
+        File.WriteAllText(vssBat, "@echo off\nvssadmin delete shadows /all /quiet\nwevtutil cl System\n");
+
+        var scanner = new FileDiscoveryScanner();
+        scanner.ScanDirectoryForArtifacts(staging, out var findings);
+
+        Assert.Contains(findings, f => f.RuleId == "MACRO-SCRIPT-ARTIFACT" && f.FilePath == ahk);
+        Assert.Contains(findings, f => f.RuleId == "FILE-SCRIPT-STAGER-OR-CLICKER" && f.FilePath == vssBat);
+
+        string macroDir = Path.Combine(_workspace, "LGHUB");
+        Directory.CreateDirectory(macroDir);
+        File.WriteAllText(Path.Combine(macroDir, "benign.json"), "{\"dpi\": 800, \"profile\": \"Desktop\"}");
+        File.WriteAllText(Path.Combine(macroDir, "pvp.lua"), "-- butterfly autoclick 20cps for pvp");
+
+        var macroFindings = new List<FindingRecord>();
+        FileDiscoveryScanner.ScanPeripheralMacroConfigs(macroFindings, new[] { macroDir });
+
+        Assert.Single(macroFindings);
+        Assert.Equal("MACRO-PERIPHERAL-CONFIG", macroFindings[0].RuleId);
+        Assert.Contains("autoclick", macroFindings[0].FindingTitle, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BrowserHistoryScanner_ParsesFirefoxPlacesSqliteForCheatDomains()
+    {
+        string placesDb = Path.Combine(_workspace, "places.sqlite");
+        using (var conn = new SqliteConnection($"Data Source={placesDb}"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);";
+            cmd.ExecuteNonQuery();
+
+            long unixUs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1000L;
+            cmd.CommandText = $"INSERT INTO moz_places (url, title, visit_count, last_visit_date) VALUES ('https://vape.gg/features?token=secret', 'Vape Client', 4, {unixUs});";
+            cmd.ExecuteNonQuery();
+        }
+
+        var items = new List<BrowserHistoryItem>();
+        var findings = new List<FindingRecord>();
+        var browserScanner = new BrowserHistoryScanner();
+
+        bool ok = browserScanner.QueryFirefoxSqlite("Mozilla Firefox (default)", placesDb, items, findings, out string err);
+
+        Assert.True(ok, err);
+        Assert.Single(items);
+        Assert.Equal("vape.gg", items[0].Domain);
+        Assert.Contains(findings, f => f.RuleId == "BROWSER-CHEAT-SITE-VISIT");
+    }
+
+    [Fact]
+    public void CliOptions_FullAuditAndGuiFlags_WireUnifiedDefaultsAndHtmlDashboard()
+    {
+        var parsed = ScanCliOptions.Parse(new[] { "scan", "--consent", "--full-audit", "--gui" });
+
+        Assert.True(parsed.Success);
+        Assert.NotNull(parsed.Options);
+        Assert.True(parsed.Options.IncludeBrowserHistory);
+        Assert.True(parsed.Options.EnableOnlineVerification);
+        Assert.True(parsed.Options.OpenGui);
+        Assert.Equal("all-modes-v1", parsed.Options.Policy);
+        Assert.Contains("html", parsed.Options.Formats);
+
+        var report = new StandaloneReport
+        {
+            PolicyEvaluation = new PolicyEvaluationSummary { AppliedGamemode = "All Gamemodes" },
+            Verdict = new InvestigationVerdict
+            {
+                OverallAssessment = InvestigationVerdict.SuspiciousRuntimeReview,
+                LikelihoodScorePercent = 64,
+                LikelihoodBand = "High",
+                LikelihoodSummary = "64% (High): Test likelihood summary",
+                LikelihoodFactors = new() { "+Test factor for C:\\Users\\VictimUser\\Desktop" }
+            }
+        };
+        report.MinecraftInstallations.Add(new MinecraftInstallationInfo
+        {
+            InstanceId = "inst-1",
+            Name = "<script>alert('xss')</script>Profile",
+            LauncherType = "SKlauncher",
+            RootPath = @"C:\Users\VictimUser\AppData\Roaming\.minecraft",
+            ModsPath = @"C:\Users\VictimUser\AppData\Roaming\.minecraft\mods",
+            InspectionStatus = "Inspected"
+        });
+        report.ModInventory.Add(new DiscoveredModItem
+        {
+            MinecraftInstanceId = "inst-1",
+            Name = "Sodium",
+            FileName = "sodium.jar",
+            Sha256 = "abcdef1234567890",
+            Verified = true,
+            VerificationState = "VERIFIED_EXACT_RELEASE",
+            VerificationProvider = "Modrinth",
+            DownloadCount = 1234567,
+            GameplayPolicy = "ALLOWED"
+        });
+
+        report.RegistryEvidence.Add(new RegistryEvidenceItem
+        {
+            KeyPath = @"C:\Users\VictimUser\AppData\Roaming\Microsoft\Windows\Recent",
+            ValueName = @"C:\Users\VictimUser\Desktop\tool.exe",
+            ValueData = @"""C:\Users\VictimUser\AppData\Local\App\app.exe"" --launch"
+        });
+        report.CollectionOutcomes.Add(MinecraftSsForensics.Scanner.Observations.CollectionOutcome.PartiallySucceeded(
+            "Instance:test", 0, TimeSpan.Zero, @"No mod folder at C:\Users\VictimUser\AppData\Roaming\.minecraft\mods"));
+
+        string html = StandaloneHtmlExporter.ExportToHtml(report);
+        string json = PortableJsonExporter.ExportToJson(report);
+
+        Assert.DoesNotContain("<script>alert('xss')</script>", html);
+        Assert.DoesNotContain("VictimUser", html);
+        Assert.DoesNotContain("VictimUser", json);
+        Assert.Contains("[REDACTED_USER]", html);
+        Assert.Contains("[REDACTED_USER]", json);
+        Assert.Contains("64%", html);
+        Assert.Contains("Instances &amp; Mods", html);
+        Assert.Contains("1,234,567 downloads", html);
+    }
+}

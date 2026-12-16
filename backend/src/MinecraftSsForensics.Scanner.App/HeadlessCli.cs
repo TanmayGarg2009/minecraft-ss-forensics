@@ -33,7 +33,7 @@ public static class HeadlessCli
 
             if (verb is "--version" or "-v")
             {
-                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 3.0.0");
+                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 3.1.0");
                 return 0;
             }
 
@@ -94,6 +94,22 @@ public static class HeadlessCli
                 policy: policy);
 
             var exports = ExportReports(report, options);
+
+            if (options.OpenGui)
+            {
+                var htmlPath = exports.FirstOrDefault(p => p.EndsWith(".html", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrWhiteSpace(htmlPath) && File.Exists(htmlPath))
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(htmlPath)
+                        {
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { /* Headless sessions may lack interactive shell desktop */ }
+                }
+            }
 
             if (!options.Quiet)
             {
@@ -242,7 +258,7 @@ public static class HeadlessCli
 
     private static void PrintHelp(TextWriter output)
     {
-        output.WriteLine("Minecraft SS Forensics - Pure CMD Forensic Scanner v3.0.0");
+        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v3.1.0");
         output.WriteLine();
         output.WriteLine("Usage:");
         output.WriteLine("  MinecraftSsForensics.exe                             Launch interactive CMD prompt");
@@ -260,8 +276,10 @@ public static class HeadlessCli
         output.WriteLine("  -g, --gamemode <name>        Gamemode policy (default: 'Crystal PvP')");
         output.WriteLine("  -p, --policy <id>            Explicit policy id override");
         output.WriteLine("  -d, --dir <path>             Include custom Minecraft folder in discovery");
-        output.WriteLine("  --browser                    Opt-in Chromium cheat-domain history check");
+        output.WriteLine("  --browser                    Opt-in Chromium/Firefox cheat-domain history check");
         output.WriteLine("  --online                     Opt-in Modrinth/CurseForge hash verification lookup");
+        output.WriteLine("  --full-audit                 Shortcut: enable --browser, --online & unified all-modes policy");
+        output.WriteLine("  --gui                        Export HTML dashboard and open it in the default browser");
         output.WriteLine("  --skip-mods                  Skip mods folder & archive inspection");
         output.WriteLine("  --skip-process-scan          Skip process, module & handle inspection");
         output.WriteLine("  --skip-string-scan           Skip read-only JVM memory cheat-string check");

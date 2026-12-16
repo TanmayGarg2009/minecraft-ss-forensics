@@ -26,7 +26,11 @@ public class ModPolicyRegistry
     /// <summary>
     /// Gets all registered policies.
     /// </summary>
-    public IReadOnlyCollection<ServerGamemodePolicy> GetAllPolicies() => _policies.Values.ToList().AsReadOnly();
+    public IReadOnlyCollection<ServerGamemodePolicy> GetAllPolicies() =>
+        _policies.Values
+            .DistinctBy(p => p.PolicyId, StringComparer.OrdinalIgnoreCase)
+            .ToList()
+            .AsReadOnly();
 
     /// <summary>
     /// Retrieves a policy by its ID or Gamemode name, falling back to Default policy if not found.
@@ -189,6 +193,7 @@ public class ModPolicyRegistry
 
     private void RegisterBuiltInPolicies()
     {
+        var allModes = CreateAllModesPolicy();
         var crystal = CreateCrystalPvpPolicy();
         var sword = CreateSwordPvpPolicy();
         var axe = CreateAxePvpPolicy();
@@ -197,6 +202,7 @@ public class ModPolicyRegistry
         var smp = CreateSmpPolicy();
         var def = CreateDefaultPolicy();
 
+        RegisterInternal(allModes);
         RegisterInternal(crystal);
         RegisterInternal(sword);
         RegisterInternal(axe);
@@ -204,6 +210,10 @@ public class ModPolicyRegistry
         RegisterInternal(pot);
         RegisterInternal(smp);
         RegisterInternal(def);
+
+        _policies["all"] = allModes;
+        _policies["all-modes"] = allModes;
+        _policies["unified"] = allModes;
     }
 
     private void RegisterInternal(ServerGamemodePolicy policy)
@@ -797,6 +807,104 @@ public class ModPolicyRegistry
             PolicyReason = "Hunger HUD indicator is allowed.",
             ProjectIds = new() { "appleskin" },
             ModIds = new() { "appleskin" }
+        });
+
+        return policy;
+    }
+
+    /// <summary>
+    /// Comprehensive unified audit policy combining prohibited rules across Crystal PvP,
+    /// Sword PvP, Axe PvP, UHC, and Pot PvP so scans check everything without manual gamemode selection.
+    /// </summary>
+    public static ServerGamemodePolicy CreateAllModesPolicy()
+    {
+        var policy = new ServerGamemodePolicy
+        {
+            SchemaVersion = "1.0.0",
+            PolicyId = "all-modes-v1",
+            PolicyName = "Unified All-Modes Competitive Audit Policy",
+            Gamemode = "All Gamemodes",
+            PolicyVersion = "1.0.0",
+            EffectiveDate = "2026-01-01",
+            ServerRulesUrl = "https://rules.example-pvp.net/all-modes",
+            Description = "Evaluates mods against all competitive rulesets (Crystal PvP, Sword PvP, Axe PvP, UHC, Pot PvP) automatically so optimization mods remain allowed while prohibited utilities and cheats are surfaced.",
+            DefaultUnknownModPolicy = GameplayPolicy.NEEDS_REVIEW,
+            UnknownModPolicyReason = "Unregistered mod requires verification when auditing across all competitive rulesets."
+        };
+
+        policy.Rules.AddRange(CreateCoreOptimizationRules());
+        policy.Rules.AddRange(CreateCoreProhibitedCheatRules());
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-APPLESKIN",
+            ModName = "AppleSkin",
+            Policy = GameplayPolicy.ALLOWED,
+            Behavior = BehaviorCategory.CosmeticOrHud,
+            PolicyReason = "Hunger HUD indicator is allowed in most PvP modes (note: saturation overlay restricted in UHC).",
+            ProjectIds = new() { "appleskin" },
+            ModIds = new() { "appleskin" },
+            Aliases = new() { "appleskin" }
+        });
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-FREECAM",
+            ModName = "Freecam",
+            Policy = GameplayPolicy.PROHIBITED,
+            Behavior = BehaviorCategory.HiddenInformationAdvantages,
+            PolicyReason = "Out-of-body camera perspective is prohibited across Crystal, Sword, Axe, UHC, and Pot PvP.",
+            ProjectIds = new() { "freecam", "mod-freecam" },
+            ModIds = new() { "freecam" },
+            Aliases = new() { "freecam", "free-cam" }
+        });
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-TWEAKEROO",
+            ModName = "Tweakeroo",
+            Policy = GameplayPolicy.PROHIBITED,
+            Behavior = BehaviorCategory.AutomatedCombatActions,
+            PolicyReason = "Fast placement, flexible placement, and rotation lock utilities are prohibited in competitive PvP.",
+            ProjectIds = new() { "tweakeroo" },
+            ModIds = new() { "tweakeroo" },
+            Aliases = new() { "tweakeroo" }
+        });
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-MINIHUD",
+            ModName = "MiniHUD",
+            Policy = GameplayPolicy.PROHIBITED,
+            Behavior = BehaviorCategory.HiddenInformationAdvantages,
+            PolicyReason = "Structure bounding boxes, light levels, and raycast overlays are prohibited in Crystal PvP and UHC.",
+            ProjectIds = new() { "minihud" },
+            ModIds = new() { "minihud" },
+            Aliases = new() { "minihud" }
+        });
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-MINIMAP",
+            ModName = "Xaero's Minimap / JourneyMap",
+            Policy = GameplayPolicy.PROHIBITED,
+            Behavior = BehaviorCategory.PlayerOrEntityTracking,
+            PolicyReason = "Minimaps providing entity radar or cave mapping are prohibited in competitive PvP and UHC.",
+            ProjectIds = new() { "xaeros-minimap", "journeymap" },
+            ModIds = new() { "xaerominimap", "journeymap" },
+            Aliases = new() { "xaerominimap", "journeymap" }
+        });
+
+        policy.Rules.Add(new ModPolicyRule
+        {
+            RuleId = "RULE-ALL-WALKSY",
+            ModName = "Walksy Crystal Optimizer",
+            Policy = GameplayPolicy.PROHIBITED,
+            Behavior = BehaviorCategory.AutomatedCombatActions,
+            PolicyReason = "Crystal placement tick-throttling removal is prohibited in Crystal PvP rulesets.",
+            ProjectIds = new() { "walksy-crystal-optimizer", "walksycrystaloptimizer" },
+            ModIds = new() { "walksyoptimizer", "walksycrystaloptimizer", "marlowcrystal", "kindscrystal" },
+            Aliases = new() { "walksyoptimizer", "walksycrystaloptimizer", "walksy-crystal-optimizer", "walksy crystal optimizer", "crystaloptimizer" }
         });
 
         return policy;
