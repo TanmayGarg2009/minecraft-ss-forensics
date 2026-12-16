@@ -3,8 +3,11 @@
 [![.NET Version](https://img.shields.io/badge/.NET-8.0%20LTS-purple)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-blue)](https://microsoft.com/windows)
 [![Interface](https://img.shields.io/badge/Interface-CMD%20Only%20(Zero%20GUI)-green)](README.md)
+[![Latest Release](https://img.shields.io/badge/Download-MinecraftSsForensics.exe%20(Releases)-brightgreen)](https://github.com/TanmayGarg2009/minecraft-ss-forensics/releases/latest)
 [![Architecture](https://img.shields.io/badge/Architecture-100%25%20Standalone%20%2F%20Serverless-orange)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **Looking for the `.exe`?** Compiled executables are excluded from source commits (`.gitignore`) and published directly as release assets on **[GitHub Releases](https://github.com/TanmayGarg2009/minecraft-ss-forensics/releases/latest)** (`MinecraftSsForensics.exe` + `MinecraftSsForensics.exe.sha256`), or built locally into `release\win-x64\MinecraftSsForensics.exe` via `.\build.ps1`.
 
 An open-source, consent-based, **100% CMD-only** Minecraft screenshare (SS) forensic investigation utility for Windows 10 and Windows 11. Built for server staff, tournament referees, and competitive PvP communities.
 

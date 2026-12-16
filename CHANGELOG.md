@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ---
 
+## [3.0.3] - 2026-12-16
+
+### Public Release Packaging, Schema Alignment & Fail-Closed Launcher Distribution
+- Attached fail-closed verified installer/launcher scripts (`Install-MinecraftForensics.ps1`, `launch.ps1`) alongside `MinecraftSsForensics.exe`, `MinecraftSsForensics.exe.sha256`, and `checksums.sha256` on GitHub Releases.
+- Aligned `REPORT_SCHEMA.md` and `ARCHITECTURE.md` with `StandaloneReport` v2.0.0 (`TimelineEvents`, `CollectionOutcomes`, `Findings`, `SummaryCounts`, `ReportIntegrityHash`) and expanded `README.md` / `TROUBLESHOOTING.md` release and permissions guidance.
+
+---
+
 ## [3.0.2] - 2026-12-16
 
 ### Injectable Runtime Forensics, Self-Destruct Trail Coverage & Verification Hardening

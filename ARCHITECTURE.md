@@ -103,10 +103,8 @@ Inspects Java `.jar` and `.class` archives in memory without JVM execution:
 
 To prevent offline report tampering (e.g., players editing JSON to delete detected cheats), every report is sealed with a cryptographic digest:
 
-1. **Envelope Architecture**:
-   - `ReportMetadata`: Contains scan ID, timestamps, target OS, and `IntegritySeal`.
-   - `ReportIntegritySeal`: Stores `Algorithm` (`"SHA256-CANONICAL-V2"`), `CanonicalDigest`, and `Signature`.
-   - `ReportPayload`: The entire body of forensic data (Findings, Summary, DiscoveredMods, ProcessTelemetry, HistoricalEvidence, Diagnostics).
+1. **Canonical Report Structure (`StandaloneReport`)**:
+   - Top-level fields include `ReportId`, `SchemaVersion` (`2.0.0`), `ScannerVersion`, `TargetSystem`, `ReportIntegrityHash`, `Consent`, `MinecraftInstallations`, `ModInventory`, `RunningProcesses`, `LoadedModules`, `ExecutionHistory`, `TimelineEvents`, `CollectionOutcomes`, `Findings`, `SummaryCounts`, `Verdict`, and `EvidenceGraph`.
 2. **Canonical Normalization**:
    - Serialized via `ReportIntegrityValidator` using a deterministic recursive property sort (case-sensitive ordinal ordering).
    - Floats/doubles formatted with invariant decimal representation.

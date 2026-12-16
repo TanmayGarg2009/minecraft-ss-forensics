@@ -13,9 +13,10 @@ This guide addresses common issues encountered by players running scans and staf
 2. Click **Run anyway**.
 3. You can verify the executable's SHA-256 hash against the release checksums published on GitHub before running.
 
-### Q: Prefetch, Security Log (1102/4616), or Defender Exclusions are marked Unavailable / Limited
-**Reason**: Windows restricts access to `C:\Windows\Prefetch`, the `Security` event log, and Defender exclusion keys to elevated Administrators.
+### Q: Prefetch, NTFS USN Journal, Defender DetectionHistory, or Security Log (1102/4616) are marked Unavailable / Limited
+**Reason**: Windows restricts `C:\Windows\Prefetch`, raw NTFS volume handles (`$UsnJrnl`), Defender `DetectionHistory`, the `Security` event log, and Defender exclusion keys to elevated Administrators.
 **Resolution**:
+- Do **not** disable Windows Defender (the scanner never requires Defender to be turned off).
 - Open **Windows CMD** or **PowerShell** via **Run as Administrator**.
 - Re-run `MinecraftSsForensics.exe`.
 
