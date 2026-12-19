@@ -10,6 +10,14 @@ using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.LogsAndHistory;
 
+public sealed class UsnDeletedFileEvent
+{
+    public string FullPath { get; set; } = string.Empty;
+    public string FileName { get; set; } = string.Empty;
+    public string ActionTag { get; set; } = string.Empty;
+    public DateTime TimestampUtc { get; set; }
+}
+
 public class HistoricalArtifactRecord
 {
     public string Source { get; set; } = string.Empty;
@@ -23,6 +31,8 @@ public class HistoricalArtifactRecord
     public string? LimitationNote { get; set; }
     public bool IsCorruptOrMalformed { get; set; }
     public string? ParseFailureReason { get; set; }
+    public List<string> ReferencedPaths { get; set; } = new();
+    public List<UsnDeletedFileEvent> UsnEvents { get; set; } = new();
 }
 
 /// <summary>
@@ -293,7 +303,8 @@ public class HistoricalEvidenceScanner
                                     Description = $"Prefetch missing-on-disk Minecraft artifact(s) ({pf.Name}, Run Count: {parsed.RunCount}): {string.Join("; ", deletedGameArtifacts)}",
                                     Timestamp = timestamp,
                                     RunCount = parsed.RunCount,
-                                    IsDeletedIndicator = true
+                                    IsDeletedIndicator = true,
+                                    ReferencedPaths = new List<string>(deletedGameArtifacts)
                                 });
                             }
 
@@ -1211,8 +1222,11 @@ public class HistoricalEvidenceScanner
             int relevantDeleteBurst = 0;
             var matchedDeletedCheats = new List<string>();
             var matchedRawFileNames = new List<string>();
+            var matchedCheatUsnEvents = new List<UsnDeletedFileEvent>();
             var scopedFolderEvents = new List<string>(); // Ring buffer keeping NEWEST 20 events
             var priorityModsEvents = new List<string>(); // Ring buffer keeping NEWEST 15 mods/.minecraft/.sklauncher deletions
+            var structuredScopedEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 40 structured events
+            var structuredPriorityEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 30 structured mods/mc events
             var parentPathCache = new Dictionary<(ulong Low, ulong High), string>();
             DateTime? latestScopedEventUtc = null;
             DateTime? latestRecordSeenUtc = null;
@@ -1330,6 +1344,13 @@ public class HistoricalEvidenceScanner
                                         {
                                             matchedDeletedCheats.Add(entry);
                                             matchedRawFileNames.Add(name);
+                                            matchedCheatUsnEvents.Add(new UsnDeletedFileEvent
+                                            {
+                                                FullPath = name,
+                                                FileName = name,
+                                                ActionTag = tag,
+                                                TimestampUtc = tsUtc
+                                            });
                                         }
                                     }
                                     else if (tsUtc >= DateTime.UtcNow.AddDays(-2) &&
@@ -1361,6 +1382,14 @@ public class HistoricalEvidenceScanner
                                                 {
                                                     if (priorityModsEvents.Count >= 15) priorityModsEvents.RemoveAt(0);
                                                     priorityModsEvents.Add(scopedEntry);
+                                                    if (structuredPriorityEvents.Count >= 30) structuredPriorityEvents.RemoveAt(0);
+                                                    structuredPriorityEvents.Add(new UsnDeletedFileEvent
+                                                    {
+                                                        FullPath = $"{parentPath}\\{name}",
+                                                        FileName = name,
+                                                        ActionTag = tag,
+                                                        TimestampUtc = tsUtc
+                                                    });
                                                     if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
                                                         latestScopedEventUtc = tsUtc;
                                                 }
@@ -1370,6 +1399,14 @@ public class HistoricalEvidenceScanner
                                                 // Sliding ring buffer keeps NEWEST 20 events instead of oldest 15!
                                                 if (scopedFolderEvents.Count >= 20) scopedFolderEvents.RemoveAt(0);
                                                 scopedFolderEvents.Add(scopedEntry);
+                                                if (structuredScopedEvents.Count >= 40) structuredScopedEvents.RemoveAt(0);
+                                                structuredScopedEvents.Add(new UsnDeletedFileEvent
+                                                {
+                                                    FullPath = $"{parentPath}\\{name}",
+                                                    FileName = name,
+                                                    ActionTag = tag,
+                                                    TimestampUtc = tsUtc
+                                                });
                                                 if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
                                                     latestScopedEventUtc = tsUtc;
                                             }
@@ -1422,7 +1459,8 @@ public class HistoricalEvidenceScanner
                     Path = sysDrive,
                     Timestamp = eventTime,
                     Description = $"USN Journal on {sysDrive} ({covNote}) recorded recent (<=48h) file deletion/rename/truncation inside Minecraft/Temp/Downloads folders: {string.Join("; ", combined)}.",
-                    IsDeletedIndicator = true
+                    IsDeletedIndicator = true,
+                    UsnEvents = structuredPriorityEvents.Concat(structuredScopedEvents).ToList()
                 });
             }
 
@@ -1435,7 +1473,8 @@ public class HistoricalEvidenceScanner
                     Path = $"{sysDrive}\\ ({string.Join(", ", matchedRawFileNames.Take(4))})",
                     Timestamp = eventTime,
                     Description = $"USN Journal on {sysDrive} recorded deletion/rename/overwrite events within last 10 days (latest {ForensicTimeFormatter.FormatIstDateTime(eventTime)}) matching known cheats: {string.Join(", ", matchedDeletedCheats)}.",
-                    IsDeletedIndicator = true
+                    IsDeletedIndicator = true,
+                    UsnEvents = matchedCheatUsnEvents
                 });
             }
             else if (relevantDeleteBurst >= 20)

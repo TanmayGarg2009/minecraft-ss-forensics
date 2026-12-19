@@ -318,10 +318,335 @@ public class V33ForensicHardeningTests
         Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Roaming\.minecraft\.fabric\processedMods\foo.jar"));
         Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Windows\System32\kernel32.dll"));
 
-        // Verify EXEC-PREFETCH-DELETED-TARGET maps to Anti-Forensic Tampering
+        // Verify EXEC-PREFETCH-DELETED-TARGET maps cleanly by severity (High -> Tampering, Medium/Low -> Needs Review)
         Assert.Equal(
             FindingCategoryMapper.AntiForensicTampering,
             FindingCategoryMapper.Classify(new FindingRecord { RuleId = "EXEC-PREFETCH-DELETED-TARGET", Severity = Severity.High }));
+        Assert.Equal(
+            FindingCategoryMapper.SuspiciousNeedsReview,
+            FindingCategoryMapper.Classify(new FindingRecord { RuleId = "EXEC-PREFETCH-DELETED-TARGET", Severity = Severity.Medium }));
+        Assert.Equal(
+            FindingCategoryMapper.SuspiciousNeedsReview,
+            FindingCategoryMapper.Classify(new FindingRecord { RuleId = "EXEC-PREFETCH-DELETED-TARGET", Severity = Severity.Low }));
+    }
+
+    [Fact]
+    public void EvaluateAndEmitPrefetchDeletedTargets_SmartEscalationCoversIsolatedSiblingAndCorroboration()
+    {
+        var scanTime = DateTimeOffset.UtcNow;
+        var javawStart = scanTime.AddMinutes(-30);
+        string modsDir = @"C:\Users\Player\AppData\Roaming\.minecraft\mods";
+        var jarsOverride = new Dictionary<string, IReadOnlyCollection<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            [modsDir] = new[] { "sodium-fabric-0.6.0+mc1.21.1.jar", "2.jar" }
+        };
+
+        // 1. Isolated deleted mods\*.jar -> Medium / Suspicious / Needs Review
+        var isolatedReport = new StandaloneReport { ScanStartedAt = scanTime };
+        var isolatedPf = new[]
+        {
+            new HistoricalArtifactRecord
+            {
+                Source = "Prefetch",
+                Path = @"C:\Windows\Prefetch\JAVAW.EXE-11111111.pf",
+                Timestamp = scanTime.AddHours(-5).UtcDateTime,
+                ReferencedPaths = new List<string> { Path.Combine(modsDir, "mysterymod.jar") }
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(isolatedReport, isolatedPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
+        var isoFinding = Assert.Single(isolatedReport.Findings, f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET");
+        Assert.Equal(Severity.Medium, isoFinding.Severity);
+        Assert.Equal(FindingCategoryMapper.SuspiciousNeedsReview, FindingCategoryMapper.Classify(isoFinding));
+
+        // 2. Mod update sibling (sodium 0.5.11 -> sodium 0.6.0) + unrelated Defender exclusion -> Low / Informational
+        var siblingReport = new StandaloneReport
+        {
+            ScanStartedAt = scanTime,
+            Findings = new List<FindingRecord>
+            {
+                new()
+                {
+                    RuleId = "ANTIFORENSIC-DEFENDER-EXCLUSION",
+                    FilePath = @"C:\Users\Player\OneDrive\Documents\MinimizeToTray",
+                    Interpretation = "Windows Defender path exclusions include: C:\\Users\\Player\\OneDrive\\Documents\\MinimizeToTray"
+                }
+            }
+        };
+        var siblingPf = new[]
+        {
+            new HistoricalArtifactRecord
+            {
+                Source = "Prefetch",
+                Path = @"C:\Windows\Prefetch\JAVAW.EXE-22222222.pf",
+                Timestamp = scanTime.AddDays(-2).UtcDateTime,
+                ReferencedPaths = new List<string> { Path.Combine(modsDir, "sodium-fabric-0.5.11+mc1.21.jar") }
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(siblingReport, siblingPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
+        var sibFinding = Assert.Single(siblingReport.Findings, f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET");
+        Assert.Equal(Severity.Low, sibFinding.Severity);
+        Assert.Equal(FindingClassification.Informational, sibFinding.Classification);
+        Assert.Equal(FindingCategoryMapper.SuspiciousNeedsReview, FindingCategoryMapper.Classify(sibFinding));
+
+        // 3. Numeric jar "1.jar" must NOT be treated as an update of "2.jar"
+        var numericReport = new StandaloneReport { ScanStartedAt = scanTime };
+        var numericPf = new[]
+        {
+            new HistoricalArtifactRecord
+            {
+                Source = "Prefetch",
+                Path = @"C:\Windows\Prefetch\JAVAW.EXE-33333333.pf",
+                Timestamp = scanTime.AddHours(-6).UtcDateTime,
+                ReferencedPaths = new List<string> { Path.Combine(modsDir, "1.jar") }
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(numericReport, numericPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
+        var numFinding = Assert.Single(numericReport.Findings, f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET");
+        Assert.Equal(Severity.Medium, numFinding.Severity);
+
+        // 4. Corroboration (a): USN delete within 60 min of scan -> High / Anti-Forensic Tampering
+        var usnReport = new StandaloneReport { ScanStartedAt = scanTime };
+        var usnEvents = new[]
+        {
+            new UsnDeletedFileEvent
+            {
+                FullPath = Path.Combine(modsDir, "1.jar"),
+                FileName = "1.jar",
+                ActionTag = "Deleted",
+                TimestampUtc = scanTime.AddMinutes(-12).UtcDateTime
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(usnReport, numericPf, usnEvents, javawStart, jarsOverride);
+        var usnFinding = Assert.Single(usnReport.Findings, f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET");
+        Assert.Equal(Severity.High, usnFinding.Severity);
+        Assert.Equal(FindingCategoryMapper.AntiForensicTampering, FindingCategoryMapper.Classify(usnFinding));
+
+        // 5. Corroboration (b): paired unknown deleted Temp DLL in same Prefetch -> High / Anti-Forensic Tampering
+        var pairedReport = new StandaloneReport { ScanStartedAt = scanTime };
+        var pairedPf = new[]
+        {
+            new HistoricalArtifactRecord
+            {
+                Source = "Prefetch",
+                Path = @"C:\Windows\Prefetch\JAVAW.EXE-44444444.pf",
+                Timestamp = scanTime.AddHours(-3).UtcDateTime,
+                ReferencedPaths = new List<string>
+                {
+                    Path.Combine(modsDir, "1.jar"),
+                    @"C:\Users\Player\AppData\Local\Temp\custom_native.dll"
+                }
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(pairedReport, pairedPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
+        Assert.Equal(2, pairedReport.Findings.Count(f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET"));
+        Assert.All(pairedReport.Findings, f =>
+        {
+            Assert.Equal(Severity.High, f.Severity);
+            Assert.Equal(FindingCategoryMapper.AntiForensicTampering, FindingCategoryMapper.Classify(f));
+        });
+
+        // 6. Corroboration (c): core service restart -> High / Anti-Forensic Tampering
+        var tamperReport = new StandaloneReport
+        {
+            ScanStartedAt = scanTime,
+            Findings = new List<FindingRecord>
+            {
+                new() { RuleId = "ANTIFORENSIC-SERVICE-RESTARTED", Severity = Severity.High }
+            }
+        };
+        StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(tamperReport, isolatedPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
+        var tamperFinding = Assert.Single(tamperReport.Findings, f => f.RuleId == "EXEC-PREFETCH-DELETED-TARGET");
+        Assert.Equal(Severity.High, tamperFinding.Severity);
+        Assert.Equal(FindingCategoryMapper.AntiForensicTampering, FindingCategoryMapper.Classify(tamperFinding));
+    }
+
+    [Fact]
+    public void ExtractModNamePrefix_And_CrossCheckDeletedJarAgainstSessionLogs()
+    {
+        Assert.Equal("sodium", StandaloneScannerEngine.ExtractModNamePrefix("sodium-fabric-0.5.11+mc1.21.jar"));
+        Assert.Equal("fabric-api", StandaloneScannerEngine.ExtractModNamePrefix("fabric-api-0.102.0+1.21.jar"));
+        Assert.Equal("creativecore", StandaloneScannerEngine.ExtractModNamePrefix("CreativeCore_FABRIC_v2.12.9_mc1.21.jar"));
+        Assert.Equal(string.Empty, StandaloneScannerEngine.ExtractModNamePrefix("1.jar"));
+        Assert.Equal(string.Empty, StandaloneScannerEngine.ExtractModNamePrefix("mod-1.0.jar"));
+
+        string tempRoot = Path.Combine(Path.GetTempPath(), $"log_xchk_{Guid.NewGuid():N}");
+        try
+        {
+            string modsDir = Path.Combine(tempRoot, "mods");
+            string logsDir = Path.Combine(tempRoot, "logs");
+            Directory.CreateDirectory(modsDir);
+            Directory.CreateDirectory(logsDir);
+            File.WriteAllText(Path.Combine(logsDir, "latest.log"),
+                "[14:00:01] [main/INFO]: Loading Minecraft 1.21 with Fabric Loader 0.16.0\n" +
+                "[14:00:02] [main/INFO]: Loading 3 mods:\n" +
+                "\t- appleskin 3.0.5+mc1.21\n" +
+                "\t- sodium 0.6.0+mc1.21.1\n" +
+                "\t   \\-- fabric-api-base 0.4.42+6573ed8c90\n" +
+                "[14:00:05] [main/INFO]: SpongePowered MIXIN Subsystem Version=0.8.7\n");
+
+            var report = new StandaloneReport
+            {
+                MinecraftInstallations = new List<MinecraftInstallationInfo>
+                {
+                    new() { InstanceId = "i1", RootPath = tempRoot, ModsPath = modsDir, LogsPath = logsDir }
+                }
+            };
+            var cache = new Dictionary<string, StandaloneScannerEngine.SessionLoadedModList?>(StringComparer.OrdinalIgnoreCase);
+
+            string hitNote = StandaloneScannerEngine.CrossCheckDeletedJarAgainstSessionLogs(
+                Path.Combine(modsDir, "sodium-fabric-0.5.11+mc1.21.jar"), report, cache);
+            Assert.Contains("WAS listed", hitNote, StringComparison.OrdinalIgnoreCase);
+
+            string missNote = StandaloneScannerEngine.CrossCheckDeletedJarAgainstSessionLogs(
+                Path.Combine(modsDir, "1.jar"), report, cache);
+            Assert.Contains("ABSENT/hidden", missNote, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ParseDefenderOperationalEventXml_Parses5007And1116And1117Properly()
+    {
+        var scanTime = DateTimeOffset.UtcNow;
+        var javawStart = scanTime.AddMinutes(-25);
+
+        // Event 5007: Exclusion added during session -> High / Anti-Forensic Tampering
+        string xml5007Excl =
+            "<Event><EventData>" +
+            "<Data Name='Old Value'></Data>" +
+            "<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\Users\\P\\.minecraft\\mods = 0x0</Data>" +
+            "</EventData></Event>";
+        var fExcl = AntiForensicScanner.ParseDefenderOperationalEventXml(5007, scanTime.AddMinutes(-10), xml5007Excl, javawStart, scanTime);
+        Assert.NotNull(fExcl);
+        Assert.Equal("ANTIFORENSIC-DEFENDER-EVENT-5007", fExcl!.RuleId);
+        Assert.Equal(Severity.High, fExcl.Severity);
+        Assert.Equal(FindingCategoryMapper.AntiForensicTampering, FindingCategoryMapper.Classify(fExcl));
+        Assert.Equal(@"C:\Users\P\.minecraft\mods", fExcl.FilePath);
+
+        // Event 5007: Real-Time Protection disabled 2 days ago -> Medium (outside session window)
+        string xml5007Rtp =
+            "<Event><EventData>" +
+            "<Data Name='Old Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection\\DisableRealtimeMonitoring = 0x0</Data>" +
+            "<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection\\DisableRealtimeMonitoring = 0x1</Data>" +
+            "</EventData></Event>";
+        var fRtp = AntiForensicScanner.ParseDefenderOperationalEventXml(5007, scanTime.AddDays(-2), xml5007Rtp, javawStart, scanTime);
+        Assert.NotNull(fRtp);
+        Assert.Equal(Severity.Medium, fRtp!.Severity);
+
+        // Event 5007: Benign signature version update -> ignored (null)
+        string xml5007Benign =
+            "<Event><EventData>" +
+            "<Data Name='Old Value'>1.400.1.0</Data>" +
+            "<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Signature Updates\\AVSignatureVersion = 1.400.2.0</Data>" +
+            "</EventData></Event>";
+        Assert.Null(AntiForensicScanner.ParseDefenderOperationalEventXml(5007, scanTime.AddMinutes(-5), xml5007Benign, javawStart, scanTime));
+
+        // Event 1116: Malware detection inside .minecraft\mods\1.jar -> High, strips containerfile:_ and ->inner
+        string xml1116 =
+            "<Event><EventData>" +
+            "<Data Name='Threat Name'>Trojan:Win32/Wacatac.B!ml</Data>" +
+            "<Data Name='Path'>containerfile:_C:\\Users\\P\\.minecraft\\mods\\1.jar-&gt;payload.dll</Data>" +
+            "<Data Name='Process Name'>C:\\Program Files\\Java\\javaw.exe</Data>" +
+            "</EventData></Event>";
+        var f1116 = AntiForensicScanner.ParseDefenderOperationalEventXml(1116, scanTime.AddHours(-1), xml1116, javawStart, scanTime);
+        Assert.NotNull(f1116);
+        Assert.Equal("HIST-DEFENDER-EVENT-DETECTION", f1116!.RuleId);
+        Assert.Equal(Severity.High, f1116.Severity);
+        Assert.Equal(@"C:\Users\P\.minecraft\mods\1.jar", f1116.FilePath);
+
+        // Event 1117: Allowed threat in Downloads -> High
+        string xml1117 =
+            "<Event><EventData>" +
+            "<Data Name='Threat Name'>PUA:Win32/Presenoker</Data>" +
+            "<Data Name='Path'>file:_C:\\Users\\P\\Downloads\\loader.exe</Data>" +
+            "<Data Name='Action Name'>Allow</Data>" +
+            "</EventData></Event>";
+        var f1117 = AntiForensicScanner.ParseDefenderOperationalEventXml(1117, scanTime.AddHours(-2), xml1117, javawStart, scanTime);
+        Assert.NotNull(f1117);
+        Assert.Equal(Severity.High, f1117!.Severity);
+
+        // Event 1116: Unrelated document -> ignored (null)
+        string xml1116Doc =
+            "<Event><EventData>" +
+            "<Data Name='Threat Name'>Test</Data>" +
+            "<Data Name='Path'>file:_C:\\Users\\P\\Documents\\notes.txt</Data>" +
+            "</EventData></Event>";
+        Assert.Null(AntiForensicScanner.ParseDefenderOperationalEventXml(1116, scanTime.AddMinutes(-5), xml1116Doc, javawStart, scanTime));
+    }
+
+    [Fact]
+    public void BrowserHistoryScanner_DownloadsFilter_MatchesDeletedKeywordsAndMcTargetsOnly()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"dl_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string dbPath = Path.Combine(tempDir, "History");
+        string mcMods = Path.Combine(tempDir, ".minecraft", "mods");
+        Directory.CreateDirectory(mcMods);
+        string legitSodiumPath = Path.Combine(mcMods, "sodium-fabric-0.6.0.jar");
+        File.WriteAllBytes(legitSodiumPath, new byte[] { 1, 2, 3, 4 });
+
+        try
+        {
+            long nowWebKit = DateTimeOffset.UtcNow.AddHours(-2).ToFileTime() / 10;
+            using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath};Pooling=false"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);
+                    CREATE TABLE downloads (target_path TEXT, current_path TEXT, tab_url TEXT, start_time INTEGER);";
+                cmd.ExecuteNonQuery();
+
+                void InsertDl(string target, string tabUrl)
+                {
+                    using var ins = conn.CreateCommand();
+                    ins.CommandText = "INSERT INTO downloads (target_path, current_path, tab_url, start_time) VALUES (@t, @t, @u, @ts)";
+                    ins.Parameters.AddWithValue("@t", target);
+                    ins.Parameters.AddWithValue("@u", tabUrl);
+                    ins.Parameters.AddWithValue("@ts", nowWebKit);
+                    ins.ExecuteNonQuery();
+                }
+
+                // Must IGNORE: unrelated personal PDF
+                InsertDl(@"C:\Users\P\Downloads\resume.pdf", "https://docs.google.com/document?token=private");
+                // Must IGNORE: on-disk Modrinth download into mods/
+                InsertDl(legitSodiumPath, "https://cdn.modrinth.com/data/abc/sodium-fabric-0.6.0.jar");
+                // Must FLAG (High): matches deleted USN/Prefetch filename
+                InsertDl(Path.Combine(tempDir, "Downloads", "1.jar"), "https://cdn.discordapp.com/attachments/1/2/1.jar?ex=secret123");
+                // Must FLAG (Medium): cheat keyword in .zip
+                InsertDl(Path.Combine(tempDir, "Downloads", "my_ghostclient_v2.zip"), "https://example.org/file?key=secret456");
+                // Must FLAG (Medium): non-Modrinth direct download into .minecraft\mods\
+                InsertDl(Path.Combine(mcMods, "custom_mod.jar"), "https://randomhost.example/custom_mod.jar?tok=abc");
+            }
+
+            var scanner = new BrowserHistoryScanner();
+            var items = new List<BrowserHistoryItem>();
+            var findings = new List<FindingRecord>();
+            bool ok = scanner.QueryChromiumSqlite(
+                "Google Chrome",
+                dbPath,
+                items,
+                findings,
+                out string err,
+                new[] { "1.jar" },
+                new[] { Path.Combine(tempDir, ".minecraft") });
+
+            Assert.True(ok, err);
+            Assert.Equal(3, findings.Count);
+            Assert.DoesNotContain(findings, f => (f.FilePath ?? "").Contains("resume.pdf", StringComparison.OrdinalIgnoreCase));
+            Assert.DoesNotContain(findings, f => (f.FilePath ?? "").Contains("sodium-fabric-0.6.0.jar", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(findings, f => f.RuleId == "BROWSER-DELETED-OR-MC-DOWNLOAD" && f.Severity == Severity.High && (f.FilePath ?? "").EndsWith("1.jar"));
+            Assert.Contains(findings, f => f.RuleId == "BROWSER-DELETED-OR-MC-DOWNLOAD" && f.Severity == Severity.Medium && (f.FilePath ?? "").EndsWith("my_ghostclient_v2.zip"));
+            Assert.Contains(findings, f => f.RuleId == "BROWSER-DELETED-OR-MC-DOWNLOAD" && f.Severity == Severity.Medium && (f.FilePath ?? "").EndsWith("custom_mod.jar"));
+            Assert.All(findings, f => Assert.DoesNotContain("secret", f.Interpretation, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
     }
 
     [Fact]

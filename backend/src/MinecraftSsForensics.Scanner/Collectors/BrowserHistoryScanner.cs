@@ -19,7 +19,27 @@ public class BrowserHistoryScanner
     // Epoch for Chromium WebKit timestamps: January 1, 1601 UTC (Windows FILETIME epoch)
     private static readonly DateTimeOffset WebKitEpoch = new(1601, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    public List<BrowserHistoryItem> ScanBrowserArtifacts(bool isExplicitlyConsented, out List<FindingRecord> findings, out DiagnosticCheckItem diagnostic)
+    private static readonly string[] DownloadCheatKeywords =
+    {
+        "ghostclient", "autoclick", "killaura", "triggerbot", "hitboxes", "aimassist",
+        "xray", "x-ray", "baritone", "injector", "selfdestruct", "self-destruct",
+        "hackedclient", "cheatclient", "spoofer"
+    };
+
+    private static readonly string[] TrustedModDownloadHosts =
+    {
+        "modrinth.com", "cdn.modrinth.com", "curseforge.com", "edge.forgecdn.net", "mediafilez.forgecdn.net"
+    };
+
+    public List<BrowserHistoryItem> ScanBrowserArtifacts(bool isExplicitlyConsented, out List<FindingRecord> findings, out DiagnosticCheckItem diagnostic) =>
+        ScanBrowserArtifacts(isExplicitlyConsented, out findings, out diagnostic, null, null);
+
+    public List<BrowserHistoryItem> ScanBrowserArtifacts(
+        bool isExplicitlyConsented,
+        out List<FindingRecord> findings,
+        out DiagnosticCheckItem diagnostic,
+        IReadOnlyCollection<string>? deletedTargetFilenames,
+        IReadOnlyCollection<string>? minecraftRoots)
     {
         var items = new List<BrowserHistoryItem>();
         findings = new List<FindingRecord>();
@@ -82,7 +102,7 @@ public class BrowserHistoryScanner
                 auditedCount++;
                 bool success = isFirefox
                     ? QueryFirefoxSqlite(browser, path, items, findings, out _)
-                    : QueryChromiumSqlite(browser, path, items, findings, out _);
+                    : QueryChromiumSqlite(browser, path, items, findings, out _, deletedTargetFilenames, minecraftRoots);
                 if (!success)
                 {
                     failedCount++;
@@ -157,7 +177,8 @@ public class BrowserHistoryScanner
             string connString = new SqliteConnectionStringBuilder
             {
                 DataSource = tempDb,
-                Mode = SqliteOpenMode.ReadOnly
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
             }.ToString();
 
             using var conn = new SqliteConnection(connString);
@@ -252,7 +273,22 @@ public class BrowserHistoryScanner
     /// <summary>
     /// Safely copies the SQLite database and WAL files, then queries the urls table using parameterized SQL.
     /// </summary>
-    public bool QueryChromiumSqlite(string browserName, string historyFilePath, List<BrowserHistoryItem> items, List<FindingRecord> findings, out string errorNote)
+    public bool QueryChromiumSqlite(string browserName, string historyFilePath, List<BrowserHistoryItem> items, List<FindingRecord> findings, out string errorNote) =>
+        QueryChromiumSqlite(browserName, historyFilePath, items, findings, out errorNote, null, null);
+
+    /// <summary>
+    /// Privacy-scoped Chromium history &amp; downloads auditor. Never dumps unrelated URLs or downloads;
+    /// checks the downloads table ONLY for known cheat signatures/domains, cheat keywords,
+    /// deleted USN/Prefetch filenames, or .jar/.dll/.exe/.zip files targeted into Minecraft/mods folders.
+    /// </summary>
+    public bool QueryChromiumSqlite(
+        string browserName,
+        string historyFilePath,
+        List<BrowserHistoryItem> items,
+        List<FindingRecord> findings,
+        out string errorNote,
+        IReadOnlyCollection<string>? deletedTargetFilenames,
+        IReadOnlyCollection<string>? minecraftRoots)
     {
         errorNote = string.Empty;
         if (!File.Exists(historyFilePath)) return true;
@@ -303,7 +339,8 @@ public class BrowserHistoryScanner
             string connString = new SqliteConnectionStringBuilder
             {
                 DataSource = tempDb,
-                Mode = SqliteOpenMode.ReadOnly
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false
             }.ToString();
 
             using var conn = new SqliteConnection(connString);
@@ -392,6 +429,20 @@ public class BrowserHistoryScanner
             }
 
             // Also inspect Chromium downloads table (survives when browsing urls history is partially cleared)
+            // Strictly scoped: ONLY emits cheat signatures/domains, cheat keywords, deleted USN/Prefetch filenames,
+            // or recent .jar/.dll/.exe/.zip downloads into Minecraft/mods folders. Never dumps unrelated downloads.
+            var deletedNameSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (deletedTargetFilenames != null)
+            {
+                foreach (string fn in deletedTargetFilenames)
+                {
+                    string baseName = Path.GetFileName(fn);
+                    if (!string.IsNullOrWhiteSpace(baseName) && baseName.Length >= 4)
+                        deletedNameSet.Add(baseName);
+                }
+            }
+
+            DateTimeOffset recentDlCutoff = DateTimeOffset.UtcNow.AddDays(-30);
             try
             {
                 using var dlCmd = conn.CreateCommand();
@@ -405,50 +456,115 @@ public class BrowserHistoryScanner
                     long startTimeUs = dlReader.IsDBNull(3) ? 0 : dlReader.GetInt64(3);
 
                     DateTimeOffset? dlTime = ParseWebKitTimestamp(startTimeUs);
-                    string fileCandidate = !string.IsNullOrWhiteSpace(targetPath) ? Path.GetFileName(targetPath) : Path.GetFileName(currentPath);
+                    string resolvedTarget = !string.IsNullOrWhiteSpace(targetPath) ? targetPath : currentPath;
+                    string fileCandidate = Path.GetFileName(resolvedTarget);
+                    if (string.IsNullOrWhiteSpace(fileCandidate)) continue;
+
                     var fileSig = CheatDetectionDatabase.MatchFileName(fileCandidate);
                     string? matchedDom = domainList.FirstOrDefault(d => tabUrl.Contains(d, StringComparison.OrdinalIgnoreCase));
 
-                    if (fileSig == null && matchedDom == null) continue;
+                    bool isRelevantExt = IsDownloadableArtifactExtension(fileCandidate);
+                    bool isRecent = !dlTime.HasValue || dlTime.Value >= recentDlCutoff;
+                    string? matchedKeyword = (isRelevantExt && isRecent)
+                        ? DownloadCheatKeywords.FirstOrDefault(kw => fileCandidate.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                        : null;
+                    bool matchesDeletedArtifact = isRelevantExt && isRecent && deletedNameSet.Contains(fileCandidate);
+                    bool intoMinecraftFolder = isRelevantExt && isRecent && IsPathInsideMinecraftOrMods(resolvedTarget, minecraftRoots);
+                    string sourceHost = ExtractHostOnly(tabUrl);
+                    bool isTrustedModHost = !string.IsNullOrEmpty(sourceHost) &&
+                        TrustedModDownloadHosts.Any(h => sourceHost.Equals(h, StringComparison.OrdinalIgnoreCase) || sourceHost.EndsWith("." + h, StringComparison.OrdinalIgnoreCase));
+                    bool fileMissingOnDisk = !string.IsNullOrWhiteSpace(resolvedTarget) &&
+                        resolvedTarget.Length >= 3 && resolvedTarget[1] == ':' && !File.Exists(resolvedTarget);
 
-                    string displayLabel = fileSig?.Name ?? matchedDom!;
-                    bool highRisk = fileSig != null && fileSig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
-                        fileSig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
-
-                    items.Add(new BrowserHistoryItem
+                    if (fileSig != null || matchedDom != null)
                     {
-                        BrowserName = browserName,
-                        Domain = matchedDom ?? fileCandidate,
-                        MatchedCheatCategory = "Browser Download Record",
-                        VisitTime = dlTime ?? DateTimeOffset.MinValue,
-                        VisitCount = 1
-                    });
+                        string displayLabel = fileSig?.Name ?? matchedDom!;
+                        bool highRisk = fileSig != null && fileSig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
+                            fileSig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
 
-                    findings.Add(new FindingRecord
+                        items.Add(new BrowserHistoryItem
+                        {
+                            BrowserName = browserName,
+                            Domain = matchedDom ?? (string.IsNullOrEmpty(sourceHost) ? fileCandidate : sourceHost),
+                            MatchedCheatCategory = "Browser Download Record",
+                            VisitTime = dlTime ?? DateTimeOffset.MinValue,
+                            VisitCount = 1
+                        });
+
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "BROWSER-CHEAT-DOWNLOAD",
+                            DetectionName = $"Browser Download History Match: {displayLabel} ({fileCandidate})",
+                            FindingTitle = $"Browser Download History Match: {displayLabel}",
+                            Category = FindingCategory.BrowserHistory,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = highRisk ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                            Severity = highRisk ? Severity.Critical : Severity.Medium,
+                            EvidenceStrength = fileSig != null ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = $"Browser Downloads ({browserName})",
+                            FilePath = resolvedTarget,
+                            ObservedTimestamp = dlTime,
+                            IsInScanWindow = false,
+                            EvidenceClusterId = "CLUSTER-WEBDL-" + displayLabel.ToLowerInvariant().Replace(" ", "-"),
+                            Interpretation = $"Browser download history in {browserName} records download of '{fileCandidate}'" +
+                                (!string.IsNullOrWhiteSpace(matchedDom) ? $" from '{matchedDom}'" : (!string.IsNullOrWhiteSpace(sourceHost) ? $" (host: '{sourceHost}')" : string.Empty)) +
+                                (dlTime.HasValue ? $" on {ForensicTimeFormatter.FormatIstDateTime(dlTime.Value)}." : "."),
+                            AlternativeLegitimateExplanations = "File was downloaded earlier and later removed without executing in Minecraft.",
+                            WhatIsProven = $"Browser download database recorded file '{fileCandidate}' at the listed timestamp.",
+                            WhatIsNotProven = "Browser download records do not prove execution or injection into Minecraft.",
+                            RecommendedReview = "Check Downloads, $Recycle.Bin, Prefetch, and USN deletion traces."
+                        });
+                    }
+                    else if (matchesDeletedArtifact || matchedKeyword != null || (intoMinecraftFolder && (!isTrustedModHost || fileMissingOnDisk)))
                     {
-                        RuleId = "BROWSER-CHEAT-DOWNLOAD",
-                        DetectionName = $"Browser Download History Match: {displayLabel} ({fileCandidate})",
-                        FindingTitle = $"Browser Download History Match: {displayLabel}",
-                        Category = FindingCategory.BrowserHistory,
-                        EvidenceCategory = EvidenceCategory.Historical,
-                        Classification = highRisk ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                        Severity = highRisk ? Severity.Critical : Severity.Medium,
-                        EvidenceStrength = fileSig != null ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
-                        Confidence = ConfidenceLevel.High,
-                        DetectionMethod = DetectionMethod.HistoricalArtifact,
-                        EvidenceSource = $"Browser Downloads ({browserName})",
-                        FilePath = string.IsNullOrWhiteSpace(targetPath) ? currentPath : targetPath,
-                        ObservedTimestamp = dlTime,
-                        IsInScanWindow = false,
-                        EvidenceClusterId = "CLUSTER-WEBDL-" + displayLabel.ToLowerInvariant().Replace(" ", "-"),
-                        Interpretation = $"Browser download history in {browserName} records download of '{fileCandidate}'" +
-                            (!string.IsNullOrWhiteSpace(matchedDom) ? $" from '{matchedDom}'" : string.Empty) +
-                            (dlTime.HasValue ? $" on {ForensicTimeFormatter.FormatIstDateTime(dlTime.Value)}." : "."),
-                        AlternativeLegitimateExplanations = "File was downloaded earlier and later removed without executing in Minecraft.",
-                        WhatIsProven = $"Browser download database recorded file '{fileCandidate}' at the listed timestamp.",
-                        WhatIsNotProven = "Browser download records do not prove execution or injection into Minecraft.",
-                        RecommendedReview = "Check Downloads, $Recycle.Bin, Prefetch, and USN deletion traces."
-                    });
+                        string reasonLabel = matchesDeletedArtifact
+                            ? "Matches Deleted Prefetch/USN File"
+                            : matchedKeyword != null
+                                ? $"Cheat Keyword '{matchedKeyword}'"
+                                : fileMissingOnDisk
+                                    ? "Deleted Download into Minecraft/mods"
+                                    : "Direct Download into Minecraft/mods";
+
+                        items.Add(new BrowserHistoryItem
+                        {
+                            BrowserName = browserName,
+                            Domain = string.IsNullOrEmpty(sourceHost) ? fileCandidate : sourceHost,
+                            MatchedCheatCategory = $"Browser Download ({reasonLabel})",
+                            VisitTime = dlTime ?? DateTimeOffset.MinValue,
+                            VisitCount = 1
+                        });
+
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "BROWSER-DELETED-OR-MC-DOWNLOAD",
+                            DetectionName = $"Scoped Browser Download ({reasonLabel}): {fileCandidate}",
+                            FindingTitle = $"Browser Download ({reasonLabel}): {fileCandidate}",
+                            Category = FindingCategory.BrowserHistory,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = matchesDeletedArtifact ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                            Severity = matchesDeletedArtifact ? Severity.High : Severity.Medium,
+                            EvidenceStrength = matchesDeletedArtifact ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = $"Browser Downloads ({browserName})",
+                            FilePath = resolvedTarget,
+                            ObservedTimestamp = dlTime,
+                            IsInScanWindow = false,
+                            EvidenceClusterId = "CLUSTER-WEBDL-SCOPED-" + fileCandidate.ToLowerInvariant(),
+                            Interpretation = $"Read-only {browserName} downloads metadata recorded '{fileCandidate}'" +
+                                (!string.IsNullOrEmpty(sourceHost) ? $" from host '{sourceHost}'" : string.Empty) +
+                                $" ({reasonLabel})" +
+                                (fileMissingOnDisk ? " — file is no longer on disk." : ".") +
+                                (dlTime.HasValue ? $" Downloaded: {ForensicTimeFormatter.FormatIstDateTime(dlTime.Value)}." : string.Empty),
+                            WhyItMatters = "Chromium retains download target paths and timestamps even after a mod JAR, DLL, or loader is deleted from disk (only matching cheat keywords, deleted Prefetch/USN filenames, or Minecraft/mods targets are read).",
+                            AlternativeLegitimateExplanations = "Legitimate mod or utility downloaded directly from a developer release or moved/updated later.",
+                            WhatIsProven = $"Chromium recorded downloading '{fileCandidate}' to '{resolvedTarget}' at the listed timestamp.",
+                            WhatIsNotProven = "Download metadata does not prove the file was malicious or executed in a match.",
+                            RecommendedReview = "Verify the source host and cross-check against session logs and Prefetch/USN timestamps."
+                        });
+                    }
                 }
             }
             catch { /* Table schema may differ or be absent */ }
@@ -491,6 +607,41 @@ public class BrowserHistoryScanner
         {
             return null;
         }
+    }
+
+    private static bool IsDownloadableArtifactExtension(string fileName) =>
+        fileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+        fileName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPathInsideMinecraftOrMods(string path, IReadOnlyCollection<string>? minecraftRoots)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string lower = path.ToLowerInvariant();
+        if (lower.Contains(@"\.minecraft\", StringComparison.Ordinal) ||
+            lower.Contains(@"\.sklauncher\", StringComparison.Ordinal) ||
+            lower.Contains(@"\mods\", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (minecraftRoots != null)
+        {
+            foreach (string root in minecraftRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(root) && path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ExtractHostOnly(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+        if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && !string.IsNullOrWhiteSpace(uri.Host))
+            return uri.Host;
+        return string.Empty;
     }
 
     /// <summary>

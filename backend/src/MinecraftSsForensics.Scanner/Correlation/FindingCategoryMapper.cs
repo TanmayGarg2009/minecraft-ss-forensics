@@ -30,12 +30,14 @@ public static class FindingCategoryMapper
             return ActiveInjection;
         }
 
-        // 2. Anti-Forensic Tampering (keep DiagTrack/DusmSvc Low/Info in Needs Review unless High)
+        // 2. Anti-Forensic Tampering (keep DiagTrack/DusmSvc Low/Info and uncorroborated deleted Prefetch JARs in Needs Review unless High)
+        if (rule == "EXEC-PREFETCH-DELETED-TARGET")
+            return finding.Severity >= Severity.High ? AntiForensicTampering : SuspiciousNeedsReview;
+
         if (rule.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase) ||
             rule.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
             rule is "EXEC-POWERSHELL-TAMPER" or "EXEC-PS-SCRIPTBLOCK-EVASION" or
                 "EXEC-ANTIFORENSIC-TOOL-RUN" or "EXEC-SESSION-SELF-DESTRUCT" or
-                "EXEC-PREFETCH-DELETED-TARGET" or
                 "HIST-USN-SCOPED-DELETION" or "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED")
         {
             if (rule is "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" or "ANTIFORENSIC-TEMP-CLEARED")

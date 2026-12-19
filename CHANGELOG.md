@@ -4,6 +4,19 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.3.2] - 2026-12-19
+
+### Smart Deleted-File Escalation, Defender Operational Event Log, Session-Log Cross-Check & Scoped Download Audit
+- **Smart Escalation for `EXEC-PREFETCH-DELETED-TARGET` (`StandaloneScannerEngine`, `FindingCategoryMapper`, `CheatingLikelihoodCalculator`)**:
+  - Defaults isolated missing `mods\*.jar` / `Temp\*.dll` references to `Medium` (`Suspicious / Needs Review`) instead of `High` / `Anti-Forensic Tampering`.
+  - Downgrades missing `mods\*.jar` files to `Low` / `Informational` when another JAR sharing the same normalized mod prefix exists in the same `mods\` folder (consistent with a normal mod update/version bump; numeric/tiny/generic names like `1.jar` never match as updates).
+  - Escalates to `High` (`Anti-Forensic Tampering`) only when corroborated by: (a) USN Journal delete/overwrite/truncate/rename within 60 min of scan or after `javaw.exe` started, (b) a paired unknown deleted `AppData\Local\Temp\*.dll` from the same Prefetch/USN timeframe, or (c) a matching cheat artifact, overlapping Defender exclusion / Event 5007, core service restart, or log clear.
+- **Windows Defender Operational Event Log Parser (`AntiForensicScanner`)**: Read-only queries `Microsoft-Windows-Windows Defender/Operational` for Event ID `5007` (exclusion additions and Real-Time/Behavior/Tamper Protection disabling, escalated to `High` tampering when near/during the Minecraft session) and Event IDs `1116`/`1117` (recent detections/actions on `.jar`/`.dll`/`.exe`/scripts in Minecraft, `Temp`, `Downloads`, or `Desktop`, preserving evidence even after deletion).
+- **Deleted-JAR Session Log Cross-Check (`StandaloneScannerEngine`)**: Cross-checks deleted `mods\*.jar` files from Prefetch and USN against the corresponding profile's `latest.log` or newest `.log.gz` and records whether the mod ID appeared in Fabric/Quilt/Forge/NeoForge's loaded mod list or was absent/hidden.
+- **Privacy-Scoped Chromium Download Metadata (`BrowserHistoryScanner`)**: Extends the safe read-only SQLite `downloads` check (Chrome/Edge/Brave/etc.) to catch recent `.jar`/`.dll`/`.exe`/`.zip` downloads matching cheat keywords, deleted Prefetch/USN filenames, or Minecraft/`mods` target folders (skipping benign on-disk Modrinth/CurseForge downloads and never dumping unrelated URLs or downloads).
+
+---
+
 ## [3.3.1] - 2026-12-19
 
 ### Post-Reboot Prefetch Deleted-Target Recovery, USN Tail Coverage & False-Positive Fixes

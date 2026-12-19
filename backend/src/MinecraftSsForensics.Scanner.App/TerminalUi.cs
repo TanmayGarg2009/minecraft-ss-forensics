@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.3.1";
+    private const string Version = "3.3.2";
 
     public static async Task<int> RunInteractiveAsync()
     {

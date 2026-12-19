@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.3.1",
+            ScannerVersion = "3.3.2",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -2197,6 +2197,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
+        var pendingPrefetchDeletedRecords = new List<HistoricalArtifactRecord>();
+        var usnDeletedEvents = new List<UsnDeletedFileEvent>();
+
         // 4. Execution Artifacts (Prefetch, BAM, PCA, PowerShell)
         if (consent.InspectExecutionArtifacts)
         {
@@ -2226,6 +2229,11 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 {
                     if (!report.TechnicalLimitations.Contains(hr.LimitationNote))
                         report.TechnicalLimitations.Add(hr.LimitationNote);
+                }
+
+                if (string.Equals(hr.Source, "UsnJournal", StringComparison.OrdinalIgnoreCase) && hr.UsnEvents.Count > 0)
+                {
+                    usnDeletedEvents.AddRange(hr.UsnEvents);
                 }
 
                 if (string.Equals(hr.Source, "HotSpotPerfData", StringComparison.OrdinalIgnoreCase))
@@ -2264,33 +2272,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     bool matchedDeletedArtifact = hr.Description.Contains("missing-on-disk Minecraft artifact", StringComparison.OrdinalIgnoreCase);
                     if (matchedDeletedArtifact)
                     {
-                        DateTimeOffset? obsTs = hr.Timestamp.HasValue
-                            ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
-                            : null;
-                        report.Findings.Add(new FindingRecord
-                        {
-                            RuleId = "EXEC-PREFETCH-DELETED-TARGET",
-                            DetectionName = $"Prefetch References Deleted Mod JAR / Temp DLL: {Path.GetFileName(hr.Path)}",
-                            FindingTitle = $"Deleted Mod JAR / Temp DLL in Prefetch: {Path.GetFileName(hr.Path)}",
-                            Category = FindingCategory.FileDeletion,
-                            EvidenceCategory = EvidenceCategory.FileDeletion,
-                            Classification = FindingClassification.StrongIndicator,
-                            Severity = Severity.High,
-                            EvidenceStrength = EvidenceStrength.Strong,
-                            Confidence = ConfidenceLevel.Certain,
-                            DetectionMethod = DetectionMethod.HistoricalArtifact,
-                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
-                            EvidenceSource = "WindowsPrefetch",
-                            FilePath = hr.Path,
-                            ObservedTimestamp = obsTs,
-                            IsInScanWindow = false,
-                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
-                            WhyItMatters = "Even after deleting a hack mod JAR or self-destructing injected Temp DLLs and rebooting, Windows Prefetch retains the exact paths loaded by javaw.exe.",
-                            AlternativeLegitimateExplanations = "User removed/updated an older mod JAR or cleaned temporary native DLLs extracted by a legitimate mod.",
-                            WhatIsProven = "Windows Prefetch recorded javaw.exe/java.exe referencing the listed mods\\*.jar or Temp\\*.dll path(s), which no longer exist on disk.",
-                            WhatIsNotProven = "Absence on disk alone does not prove the deleted JAR/DLL was malicious without corroborating USN, log, or registry evidence.",
-                            RecommendedReview = "Correlate the missing filenames with rotated .log.gz files, RecentDocs, OpenSavePidlMRU, and USN deletions."
-                        });
+                        // Deferred until after parallel collectors (USN, Anti-Forensics, Defender 5007/1116/1117, logs)
+                        // so smart escalation and session-log cross-checks see full corroborating context.
+                        pendingPrefetchDeletedRecords.Add(hr);
                     }
                     else if (matchedCheatTool || matchedAntiForensicTool)
                     {
@@ -2687,10 +2671,30 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             return (Skipped: false, Devices: devs, Findings: f, Elapsed: sw.Elapsed);
         });
 
+        var deletedFilenamesForBrowser = pendingPrefetchDeletedRecords
+            .SelectMany(p => p.ReferencedPaths.Count > 0 ? p.ReferencedPaths : ExtractDeletedPathsFromDescription(p.Description))
+            .Concat(usnDeletedEvents.Select(e => e.FileName))
+            .Select(p => Path.GetFileName(p))
+            .Where(n => !string.IsNullOrWhiteSpace(n))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(80)
+            .ToList();
+
+        var minecraftRootsForBrowser = report.MinecraftInstallations
+            .SelectMany(i => new[] { i.RootPath, i.ModsPath })
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         var browserTask = Task.Run(() =>
         {
             var sw = Stopwatch.StartNew();
-            var items = _browserScanner.ScanBrowserArtifacts(consent.InspectBrowserHistory, out var f, out var diag);
+            var items = _browserScanner.ScanBrowserArtifacts(
+                consent.InspectBrowserHistory,
+                out var f,
+                out var diag,
+                deletedFilenamesForBrowser,
+                minecraftRootsForBrowser);
             sw.Stop();
             return (Items: items, Findings: f, Diag: diag, Elapsed: sw.Elapsed);
         });
@@ -3120,6 +3124,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // Guardrail #1: Behaviorally correlate unverified MOD-EMBEDDED-EXECUTABLE JARs to unsigned
         // temp DLLs actively loaded inside javaw.exe (zero hardcoded DLL names).
         CorrelateEmbeddedModToLoadedTempDlls(report);
+
+        // v3.3.2: Smart escalation & session-log cross-check for deleted Prefetch/USN mod JARs and Temp DLLs.
+        EvaluateAndEmitPrefetchDeletedTargets(report, pendingPrefetchDeletedRecords, usnDeletedEvents, latestJavawStartUtc);
 
         // Conclude and seal report
         stopwatch.Stop();
@@ -4340,6 +4347,601 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             .OrderByDescending(e => e.Timestamp)
             .Take(35)
             .ToList();
+    }
+
+    public sealed record SessionLoadedModList(
+        string LogFileName,
+        DateTimeOffset? LogTimestampUtc,
+        string LoaderLabel,
+        HashSet<string> ModIds,
+        HashSet<string> RawJarMentions,
+        string RawLowerText);
+
+    private static readonly HashSet<string> GenericModPrefixStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "mod", "mods", "lib", "api", "core", "client", "hack", "cheat", "loader",
+        "test", "main", "patch", "fix", "mc", "fabric", "forge", "neoforge", "quilt", "jar"
+    };
+
+    private static readonly HashSet<string> LoaderSuffixMarkers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "fabric", "forge", "neoforge", "quilt", "universal", "all", "snapshot", "beta", "alpha", "release"
+    };
+
+    /// <summary>
+    /// Extracts a normalized mod name prefix from a JAR filename for version-bump sibling matching
+    /// and Fabric/Forge session-log mod ID cross-checks. Returns empty string for numeric/tiny/generic names
+    /// (e.g., "1.jar", "a.jar", "mod-1.0.jar") so unrelated files never match as updates.
+    /// </summary>
+    public static string ExtractModNamePrefix(string jarFileName)
+    {
+        if (string.IsNullOrWhiteSpace(jarFileName)) return string.Empty;
+        string stem = Path.GetFileNameWithoutExtension(jarFileName).Trim();
+        if (stem.Length < 3) return string.Empty;
+
+        string[] parts = stem.Split(new[] { '-', '_', '+' }, StringSplitOptions.RemoveEmptyEntries);
+        var kept = new List<string>();
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string seg = parts[i].Trim();
+            if (seg.Length == 0) continue;
+
+            bool startsWithDigit = char.IsDigit(seg[0]);
+            bool isVersionToken = startsWithDigit ||
+                (seg.Length >= 2 && (seg[0] is 'v' or 'V') && char.IsDigit(seg[1])) ||
+                (seg.Length >= 3 && seg.StartsWith("mc", StringComparison.OrdinalIgnoreCase) && char.IsDigit(seg[2]));
+
+            if (isVersionToken)
+                break;
+
+            if (i >= 1 && LoaderSuffixMarkers.Contains(seg))
+                break;
+
+            kept.Add(seg.ToLowerInvariant());
+            if (kept.Count >= 3) break;
+        }
+
+        if (kept.Count == 0) return string.Empty;
+        string prefix = string.Join("-", kept);
+        int letterCount = prefix.Count(c => (c >= 'a' && c <= 'z'));
+        if (letterCount < 3 || GenericModPrefixStopWords.Contains(prefix))
+            return string.Empty;
+
+        return prefix;
+    }
+
+    public static bool HasUpdatedModSibling(string deletedJarPath, IReadOnlyCollection<string>? existingJarFileNamesInModsDir)
+    {
+        if (string.IsNullOrWhiteSpace(deletedJarPath) || existingJarFileNamesInModsDir == null || existingJarFileNamesInModsDir.Count == 0)
+            return false;
+
+        string deletedName = Path.GetFileName(deletedJarPath);
+        string deletedPrefix = ExtractModNamePrefix(deletedName);
+        if (string.IsNullOrEmpty(deletedPrefix)) return false;
+
+        string deletedCompact = deletedPrefix.Replace("-", string.Empty);
+        foreach (string candidate in existingJarFileNamesInModsDir)
+        {
+            string candName = Path.GetFileName(candidate);
+            if (string.IsNullOrWhiteSpace(candName) || candName.Equals(deletedName, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!candName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string candPrefix = ExtractModNamePrefix(candName);
+            if (string.IsNullOrEmpty(candPrefix)) continue;
+
+            string candCompact = candPrefix.Replace("-", string.Empty);
+            if (deletedPrefix.Equals(candPrefix, StringComparison.OrdinalIgnoreCase) ||
+                deletedCompact.Equals(candCompact, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static SessionLoadedModList? ParseSessionLoadedModList(string logText, string logFileName, DateTimeOffset? logTimestampUtc)
+    {
+        if (string.IsNullOrWhiteSpace(logText)) return null;
+
+        var modIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var jarMentions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string loaderLabel = "Minecraft loader";
+        bool foundLoaderBlock = false;
+
+        using (var reader = new StringReader(logText))
+        {
+            bool inFabricModBlock = false;
+            string? line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (line.Contains("with Fabric Loader", StringComparison.OrdinalIgnoreCase))
+                    loaderLabel = "Fabric Loader";
+                else if (line.Contains("with Quilt Loader", StringComparison.OrdinalIgnoreCase))
+                    loaderLabel = "Quilt Loader";
+                else if (line.Contains("NeoForge", StringComparison.OrdinalIgnoreCase) && line.Contains("initialized", StringComparison.OrdinalIgnoreCase))
+                    loaderLabel = "NeoForge";
+                else if (line.Contains("MinecraftForge", StringComparison.OrdinalIgnoreCase))
+                    loaderLabel = "Forge";
+
+                // Fabric/Quilt "Loading N mods:" section
+                if (System.Text.RegularExpressions.Regex.IsMatch(line, @"Loading\s+\d+\s+mods?\s*:", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    inFabricModBlock = true;
+                    foundLoaderBlock = true;
+                    continue;
+                }
+
+                if (inFabricModBlock)
+                {
+                    var fm = System.Text.RegularExpressions.Regex.Match(line, @"^\s*(?:\\?--|\|--|-)\s*([a-zA-Z0-9_.\-]{2,64})(?:[@\s]|$)");
+                    if (fm.Success)
+                    {
+                        modIds.Add(fm.Groups[1].Value.ToLowerInvariant());
+                        continue;
+                    }
+                    if (!string.IsNullOrWhiteSpace(line) && !line.StartsWith(" ") && !line.StartsWith("\t"))
+                    {
+                        inFabricModBlock = false;
+                    }
+                    else if (line.Contains("]:", StringComparison.Ordinal))
+                    {
+                        inFabricModBlock = false;
+                    }
+                }
+
+                // Forge/NeoForge "Found mod file foo.jar of type MOD"
+                var fgMatch = System.Text.RegularExpressions.Regex.Match(line, @"Found mod file\s+([^\s]+\.jar)\s+of type MOD", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (fgMatch.Success)
+                {
+                    foundLoaderBlock = true;
+                    string jar = Path.GetFileName(fgMatch.Groups[1].Value);
+                    jarMentions.Add(jar);
+                    string pfx = ExtractModNamePrefix(jar);
+                    if (!string.IsNullOrEmpty(pfx)) modIds.Add(pfx);
+                    continue;
+                }
+
+                // Forge/NeoForge Mod List table "|modid|" or "Loading mod: modid"
+                var tableMatch = System.Text.RegularExpressions.Regex.Match(line, @"^\s*\|\s*([a-zA-Z0-9_\-]{2,48})\s*\|");
+                if (tableMatch.Success && !tableMatch.Groups[1].Value.Equals("Mod", StringComparison.OrdinalIgnoreCase))
+                {
+                    string id = tableMatch.Groups[1].Value.ToLowerInvariant();
+                    if (id is not "id" and not "name" and not "version" and not "file")
+                    {
+                        foundLoaderBlock = true;
+                        modIds.Add(id);
+                    }
+                }
+            }
+        }
+
+        if (!foundLoaderBlock && modIds.Count == 0 && jarMentions.Count == 0)
+            return null;
+
+        return new SessionLoadedModList(logFileName, logTimestampUtc, loaderLabel, modIds, jarMentions, logText.ToLowerInvariant());
+    }
+
+    public static string CrossCheckDeletedJarAgainstSessionLogs(
+        string deletedJarPath,
+        StandaloneReport report,
+        Dictionary<string, SessionLoadedModList?> cache)
+    {
+        if (string.IsNullOrWhiteSpace(deletedJarPath) || !deletedJarPath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+            return string.Empty;
+
+        string? logsDir = ResolveLogsDirectoryForModPath(deletedJarPath, report.MinecraftInstallations);
+        if (string.IsNullOrWhiteSpace(logsDir))
+            return string.Empty;
+
+        if (!cache.TryGetValue(logsDir, out SessionLoadedModList? parsedLog))
+        {
+            parsedLog = LoadMostRecentSessionModList(logsDir);
+            cache[logsDir] = parsedLog;
+        }
+
+        if (parsedLog == null)
+            return $"Session log cross-check: no loader mod list found in '{logsDir}'.";
+
+        string fileName = Path.GetFileName(deletedJarPath);
+        string prefix = ExtractModNamePrefix(fileName);
+        string compactPrefix = prefix.Replace("-", string.Empty);
+        string? matchedId = null;
+
+        if (parsedLog.RawJarMentions.Contains(fileName) || parsedLog.RawLowerText.Contains(fileName.ToLowerInvariant(), StringComparison.Ordinal))
+        {
+            matchedId = fileName;
+        }
+        else if (!string.IsNullOrEmpty(prefix))
+        {
+            matchedId = parsedLog.ModIds.FirstOrDefault(id =>
+                id.Equals(prefix, StringComparison.OrdinalIgnoreCase) ||
+                id.Replace("-", string.Empty).Replace("_", string.Empty).Equals(compactPrefix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        string logStamp = parsedLog.LogTimestampUtc.HasValue
+            ? $" ({ForensicTimeFormatter.FormatIstDateTime(parsedLog.LogTimestampUtc.Value)})"
+            : string.Empty;
+
+        if (matchedId != null)
+        {
+            return $"Session log cross-check ({parsedLog.LogFileName}{logStamp}): '{matchedId}' WAS listed in {parsedLog.LoaderLabel}'s loaded mod list ({parsedLog.ModIds.Count} mods logged) — consistent with a normal mod entry, though verify it is not a spoofed mod ID.";
+        }
+
+        return $"Session log cross-check ({parsedLog.LogFileName}{logStamp}): '{(string.IsNullOrEmpty(prefix) ? fileName : prefix)}' was ABSENT/hidden from {parsedLog.LoaderLabel}'s loaded mod list ({parsedLog.ModIds.Count} mods logged) — notable for self-destructing/injected JARs or if this log belongs to a different session.";
+    }
+
+    private static string? ResolveLogsDirectoryForModPath(string modJarPath, IReadOnlyList<MinecraftInstallationInfo> installations)
+    {
+        string? modsDir = Path.GetDirectoryName(modJarPath);
+        if (string.IsNullOrWhiteSpace(modsDir)) return null;
+
+        foreach (var inst in installations)
+        {
+            if (!string.IsNullOrWhiteSpace(inst.ModsPath) &&
+                string.Equals(inst.ModsPath.TrimEnd('\\'), modsDir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(inst.LogsPath))
+                    return inst.LogsPath;
+                if (!string.IsNullOrWhiteSpace(inst.RootPath))
+                    return Path.Combine(inst.RootPath, "logs");
+            }
+        }
+
+        string? parentRoot = Path.GetDirectoryName(modsDir);
+        if (!string.IsNullOrWhiteSpace(parentRoot))
+            return Path.Combine(parentRoot, "logs");
+
+        return null;
+    }
+
+    private static SessionLoadedModList? LoadMostRecentSessionModList(string logsDir)
+    {
+        if (!Directory.Exists(logsDir)) return null;
+
+        var candidates = new List<(string Path, bool IsGzip, DateTimeOffset LastWriteUtc)>();
+        try
+        {
+            string latestLog = Path.Combine(logsDir, "latest.log");
+            if (File.Exists(latestLog))
+                candidates.Add((latestLog, false, File.GetLastWriteTimeUtc(latestLog)));
+
+            var newestGz = Directory.EnumerateFiles(logsDir, "*.log.gz", SearchOption.TopDirectoryOnly)
+                .Select(p => new FileInfo(p))
+                .OrderByDescending(fi => fi.LastWriteTimeUtc)
+                .FirstOrDefault();
+            if (newestGz != null)
+                candidates.Add((newestGz.FullName, true, newestGz.LastWriteTimeUtc));
+        }
+        catch { return null; }
+
+        foreach (var (logPath, isGz, mtime) in candidates.OrderByDescending(c => c.LastWriteUtc))
+        {
+            try
+            {
+                using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                string text;
+                if (isGz)
+                {
+                    using var gz = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionMode.Decompress);
+                    text = ReadBoundedUtf8(gz, 8 * 1024 * 1024);
+                }
+                else
+                {
+                    text = ReadBoundedUtf8(fs, 4 * 1024 * 1024);
+                }
+
+                var parsed = ParseSessionLoadedModList(text, Path.GetFileName(logPath), mtime);
+                if (parsed != null) return parsed;
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    private static string ReadBoundedUtf8(Stream stream, int maxBytes)
+    {
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[16 * 1024];
+        int total = 0;
+        while (total < maxBytes)
+        {
+            int toRead = Math.Min(buf.Length, maxBytes - total);
+            int n = stream.Read(buf, 0, toRead);
+            if (n <= 0) break;
+            ms.Write(buf, 0, n);
+            total += n;
+        }
+        return System.Text.Encoding.UTF8.GetString(ms.ToArray());
+    }
+
+    private static List<string> ExtractDeletedPathsFromDescription(string description)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(description)) return result;
+        int colonIdx = description.IndexOf("): ", StringComparison.Ordinal);
+        if (colonIdx < 0) return result;
+        string tail = description[(colonIdx + 3)..];
+        foreach (string part in tail.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = part.Trim();
+            if (!string.IsNullOrWhiteSpace(trimmed))
+                result.Add(trimmed);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// v3.3.2 Smart Escalation for EXEC-PREFETCH-DELETED-TARGET:
+    /// - Default isolated deleted mods\*.jar / Temp\*.dll -> Medium ("Suspicious / Needs Review").
+    /// - Deleted mods\*.jar with a newer/sibling JAR matching the same mod prefix in the same mods\ folder -> Low / Informational.
+    /// - Escalate to High ("Anti-Forensic Tampering") ONLY when corroborated by:
+    ///   (a) USN Journal delete/overwrite/truncate/rename within 60 min of scan or after javaw.exe started, OR
+    ///   (b) Paired unknown deleted AppData\Local\Temp\*.dll from the same Prefetch/USN timeframe, OR
+    ///   (c) Matching cheat artifact, overlapping Defender exclusion / Event 5007, core service restart, or log clear.
+    /// Also cross-checks deleted mods\*.jar (from Prefetch or USN) against the corresponding profile's latest.log / newest .log.gz.
+    /// </summary>
+    public static void EvaluateAndEmitPrefetchDeletedTargets(
+        StandaloneReport report,
+        IReadOnlyList<HistoricalArtifactRecord> prefetchDeletedRecords,
+        IReadOnlyList<UsnDeletedFileEvent> usnEvents,
+        DateTimeOffset? latestJavawStartUtc,
+        Dictionary<string, IReadOnlyCollection<string>>? modsDirJarsOverride = null)
+    {
+        if (report == null) return;
+
+        DateTimeOffset scanTimeUtc = report.ScanStartedAt != default ? report.ScanStartedAt : DateTimeOffset.UtcNow;
+        var sessionLogCache = new Dictionary<string, SessionLoadedModList?>(StringComparer.OrdinalIgnoreCase);
+        var dirJarCache = new Dictionary<string, IReadOnlyCollection<string>>(StringComparer.OrdinalIgnoreCase);
+
+        IReadOnlyCollection<string> GetExistingJars(string modsDir)
+        {
+            if (modsDirJarsOverride != null && modsDirJarsOverride.TryGetValue(modsDir, out var overridden))
+                return overridden;
+            if (dirJarCache.TryGetValue(modsDir, out var cached))
+                return cached;
+
+            IReadOnlyCollection<string> list = Array.Empty<string>();
+            try
+            {
+                if (Directory.Exists(modsDir))
+                {
+                    list = Directory.GetFiles(modsDir, "*.jar", SearchOption.TopDirectoryOnly)
+                        .Select(p => Path.GetFileName(p))
+                        .ToList();
+                }
+            }
+            catch { }
+
+            dirJarCache[modsDir] = list;
+            return list;
+        }
+
+        // Gather global tampering signals for trigger (c)
+        bool hasCoreServiceRestart = report.Findings.Any(f =>
+            f.RuleId.Equals("ANTIFORENSIC-SERVICE-RESTARTED", StringComparison.OrdinalIgnoreCase));
+        bool hasLogClear = report.Findings.Any(f =>
+            f.RuleId is "ANTIFORENSIC-EVENTLOG-CLEARED" or "ANTIFORENSIC-AUDITLOG-CLEARED" or
+                "ANTIFORENSIC-USN-TAMPERED" or "ANTIFORENSIC-LOG-WIPED" or "ANTIFORENSIC-USN-DELETED");
+        bool hasRecentDefender5007 = report.Findings.Any(f =>
+            f.RuleId.Equals("ANTIFORENSIC-DEFENDER-EVENT-5007", StringComparison.OrdinalIgnoreCase) && f.Severity >= Severity.High);
+        var defenderExclusions = report.Findings
+            .Where(f => f.RuleId.Equals("ANTIFORENSIC-DEFENDER-EXCLUSION", StringComparison.OrdinalIgnoreCase))
+            .Select(f => $"{f.FilePath} {f.Interpretation}".ToLowerInvariant())
+            .ToList();
+
+        // Track temp DLLs found in USN within the active window
+        var usnDeletedTempDlls = usnEvents
+            .Where(e => e.FullPath.Contains(@"\appdata\local\temp\", StringComparison.OrdinalIgnoreCase) &&
+                        e.FileName.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                        HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(e.FullPath))
+            .ToList();
+
+        var checkedPrefetchJars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var hr in prefetchDeletedRecords)
+        {
+            var missingPaths = hr.ReferencedPaths.Count > 0
+                ? hr.ReferencedPaths
+                : ExtractDeletedPathsFromDescription(hr.Description);
+            if (missingPaths.Count == 0) continue;
+
+            DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                : null;
+
+            bool prefetchHasModJar = missingPaths.Any(p => p.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) && p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase));
+            bool prefetchHasTempDll = missingPaths.Any(p => p.Contains(@"\appdata\local\temp\", StringComparison.OrdinalIgnoreCase) && p.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
+
+            foreach (string missingPath in missingPaths)
+            {
+                string fileName = Path.GetFileName(missingPath);
+                bool isModJar = missingPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) &&
+                                missingPath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase);
+                bool isTempDll = missingPath.Contains(@"\appdata\local\temp\", StringComparison.OrdinalIgnoreCase) &&
+                                 missingPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase);
+                if (isModJar) checkedPrefetchJars.Add(missingPath);
+
+                var reasons = new List<string>();
+
+                // (a) USN Journal delete/overwrite/truncate/rename within 60 min of scan or after javaw.exe started
+                var matchingUsn = usnEvents.FirstOrDefault(e =>
+                {
+                    bool sameTarget = e.FileName.Equals(fileName, StringComparison.OrdinalIgnoreCase) ||
+                                      (!string.IsNullOrEmpty(e.FullPath) && e.FullPath.Equals(missingPath, StringComparison.OrdinalIgnoreCase));
+                    if (!sameTarget) return false;
+
+                    var tsUtc = new DateTimeOffset(DateTime.SpecifyKind(e.TimestampUtc, DateTimeKind.Utc), TimeSpan.Zero);
+                    double minsBeforeScan = (scanTimeUtc - tsUtc).TotalMinutes;
+                    bool within60m = minsBeforeScan <= 60.0 && minsBeforeScan >= -1.0;
+                    bool afterJavaw = latestJavawStartUtc.HasValue && tsUtc >= latestJavawStartUtc.Value.AddSeconds(-15);
+                    bool relevantOp = e.ActionTag is "Deleted" or "RenamedFrom" or "RenamedTo" or "Truncated" or "Overwritten" or "DataOverwrite";
+                    return relevantOp && (within60m || afterJavaw);
+                });
+                if (matchingUsn != null)
+                {
+                    reasons.Add($"USN Journal recorded '{matchingUsn.ActionTag}' for '{fileName}' at {ForensicTimeFormatter.FormatIstDateTime(matchingUsn.TimestampUtc)}");
+                }
+
+                // (b) Paired unknown deleted AppData\Local\Temp\*.dll from same Prefetch or USN timeframe (<=60m)
+                bool pairedTempDll = false;
+                if (isModJar && prefetchHasTempDll)
+                {
+                    pairedTempDll = true;
+                    reasons.Add("paired with unknown deleted AppData\\Local\\Temp DLL in the same Prefetch record");
+                }
+                else if (isTempDll && prefetchHasModJar)
+                {
+                    pairedTempDll = true;
+                    reasons.Add("paired with deleted mods\\*.jar in the same Prefetch record");
+                }
+                else if (isModJar && usnDeletedTempDlls.Any(d =>
+                {
+                    var dTs = new DateTimeOffset(DateTime.SpecifyKind(d.TimestampUtc, DateTimeKind.Utc), TimeSpan.Zero);
+                    if (obsTs.HasValue && Math.Abs((dTs - obsTs.Value).TotalMinutes) <= 60.0) return true;
+                    return (scanTimeUtc - dTs).TotalMinutes <= 60.0;
+                }))
+                {
+                    pairedTempDll = true;
+                    reasons.Add("paired with unknown deleted AppData\\Local\\Temp DLL in the same USN timeframe");
+                }
+
+                // (c) Matching cheat artifact, overlapping Defender exclusion / Event 5007, core service restart, or log clear
+                bool hasCheatMatch = Cheats.CheatDetectionDatabase.MatchFileName(fileName) != null ||
+                    report.Findings.Any(f =>
+                        f.RuleId is "CHEAT-LOGGZ-HISTORY" or "REG-DIALOG-MRU-CHEAT" or "FILE-RECENT-LNK-CHEAT" or
+                            "HIST-USN-DELETION-TRACE" or "EXEC-PREFETCH-CHEAT" or "BROWSER-CHEAT-DOWNLOAD" or
+                            "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "HIST-DEFENDER-EVENT-DETECTION" &&
+                        ((!string.IsNullOrEmpty(f.FilePath) &&
+                          (string.Equals(Path.GetFileName(f.FilePath), fileName, StringComparison.OrdinalIgnoreCase) ||
+                           string.Equals(f.FilePath, missingPath, StringComparison.OrdinalIgnoreCase))) ||
+                         (!string.IsNullOrEmpty(f.FindingTitle) &&
+                          System.Text.RegularExpressions.Regex.IsMatch(
+                              f.FindingTitle,
+                              $@"(?<![A-Za-z0-9_]){System.Text.RegularExpressions.Regex.Escape(fileName)}(?![A-Za-z0-9_])",
+                              System.Text.RegularExpressions.RegexOptions.IgnoreCase))));
+                if (hasCheatMatch)
+                    reasons.Add($"matches a known cheat indicator/artifact for '{fileName}'");
+
+                string? modsDir = Path.GetDirectoryName(missingPath);
+                string parentLower = (modsDir ?? string.Empty).ToLowerInvariant();
+                bool hasRelevantDefenderExclusion = hasRecentDefender5007 ||
+                    defenderExclusions.Any(ex =>
+                        (!string.IsNullOrEmpty(parentLower) && ex.Contains(parentLower, StringComparison.Ordinal)) ||
+                        ex.Contains(@"\.minecraft", StringComparison.Ordinal) ||
+                        ex.Contains(@"\.sklauncher", StringComparison.Ordinal) ||
+                        ex.Contains(@"\mods", StringComparison.Ordinal) ||
+                        (isTempDll && ex.Contains(@"\temp", StringComparison.Ordinal)));
+                if (hasRelevantDefenderExclusion)
+                    reasons.Add(hasRecentDefender5007 ? "corroborated by recent Defender Event 5007 tampering" : "corroborated by overlapping Defender exclusion");
+
+                if (hasCoreServiceRestart)
+                    reasons.Add("corroborated by core forensic service restart");
+                if (hasLogClear)
+                    reasons.Add("corroborated by Event/USN/game log clear");
+
+                bool hasCorroboration = reasons.Count > 0;
+                bool isUpdatedModSibling = isModJar && !string.IsNullOrWhiteSpace(modsDir) &&
+                    HasUpdatedModSibling(missingPath, GetExistingJars(modsDir));
+
+                // Cross-check deleted mods\*.jar against profile's latest.log / newest .log.gz
+                string logCrossCheckNote = isModJar
+                    ? CrossCheckDeletedJarAgainstSessionLogs(missingPath, report, sessionLogCache)
+                    : string.Empty;
+
+                Severity severity;
+                FindingClassification classification;
+                EvidenceStrength strength;
+                string escalationSummary;
+
+                if (hasCorroboration)
+                {
+                    severity = Severity.High;
+                    classification = FindingClassification.StrongIndicator;
+                    strength = EvidenceStrength.Strong;
+                    escalationSummary = $"Escalated to High (Anti-Forensic Tampering): {string.Join("; ", reasons)}.";
+                }
+                else if (isUpdatedModSibling)
+                {
+                    severity = Severity.Low;
+                    classification = FindingClassification.Informational;
+                    strength = EvidenceStrength.Weak;
+                    escalationSummary = $"Downgraded to Low/Informational: another JAR with matching mod prefix '{ExtractModNamePrefix(fileName)}' exists in the same mods\\ folder (consistent with a normal mod update/version bump).";
+                }
+                else
+                {
+                    severity = Severity.Medium;
+                    classification = FindingClassification.NeedsReview;
+                    strength = EvidenceStrength.Moderate;
+                    escalationSummary = "Isolated deleted reference without USN session-window deletion, paired Temp DLL, cheat match, or tampering — categorized as Suspicious / Needs Review.";
+                }
+
+                string pfName = Path.GetFileName(hr.Path);
+                string desc = $"Prefetch ({pfName}, Run Count: {hr.RunCount ?? 0}) referenced '{missingPath}', which is no longer on disk. {escalationSummary}" +
+                    (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty) +
+                    (!string.IsNullOrEmpty(logCrossCheckNote) ? $" • {logCrossCheckNote}" : string.Empty);
+
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "EXEC-PREFETCH-DELETED-TARGET",
+                    DetectionName = hasCorroboration
+                        ? $"Corroborated Deleted Mod/Temp DLL in Prefetch: {fileName}"
+                        : isUpdatedModSibling
+                            ? $"Likely Updated/Replaced Mod JAR in Prefetch: {fileName}"
+                            : $"Deleted Mod JAR / Temp DLL in Prefetch: {fileName}",
+                    FindingTitle = isUpdatedModSibling && !hasCorroboration
+                        ? $"Replaced/Updated Mod JAR: {fileName}"
+                        : $"Deleted Mod JAR / Temp DLL: {fileName}",
+                    Category = FindingCategory.FileDeletion,
+                    EvidenceCategory = EvidenceCategory.FileDeletion,
+                    Classification = classification,
+                    Severity = severity,
+                    EvidenceStrength = strength,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                    EvidenceSource = "WindowsPrefetch",
+                    FilePath = missingPath,
+                    ObservedTimestamp = obsTs,
+                    IsInScanWindow = false,
+                    Interpretation = desc,
+                    WhyItMatters = hasCorroboration
+                        ? "A missing mods\\*.jar or Temp\\*.dll corroborated by timing, paired Temp DLL, cheat indicator, or tampering is consistent with post-session self-destruct or manual cleanup."
+                        : "Prefetch records removed mods/DLLs without being able to inspect their deleted bytecode. Isolated entries are common after normal mod updates or cleanup.",
+                    AlternativeLegitimateExplanations = pairedTempDll
+                        ? "Unusual legitimate mod loader that removes extracted native DLLs on exit alongside a mod update."
+                        : "User removed or updated an older mod JAR or cleaned temporary native DLLs.",
+                    WhatIsProven = $"Windows Prefetch recorded '{pfName}' referencing '{missingPath}', which does not currently exist on disk.",
+                    WhatIsNotProven = "Absence on disk alone does not prove the deleted JAR/DLL contained cheat code.",
+                    RecommendedReview = "Review the session-log cross-check, USN deletion timestamp, Defender 5007/1116/1117 events, and Chromium download metadata."
+                });
+            }
+        }
+
+        // Also cross-check deleted mods\*.jar events discovered via USN Journal (not already checked via Prefetch)
+        var usnOnlyModNotes = new List<string>();
+        foreach (var evt in usnEvents.Where(e =>
+                     e.FullPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) &&
+                     e.FileName.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) &&
+                     e.ActionTag is "Deleted" or "RenamedFrom" &&
+                     !checkedPrefetchJars.Contains(e.FullPath)).Take(6))
+        {
+            string note = CrossCheckDeletedJarAgainstSessionLogs(evt.FullPath, report, sessionLogCache);
+            if (!string.IsNullOrEmpty(note))
+                usnOnlyModNotes.Add($"{evt.FileName}: {note}");
+        }
+
+        if (usnOnlyModNotes.Count > 0)
+        {
+            var scopedFinding = report.Findings.FirstOrDefault(f => f.RuleId.Equals("HIST-USN-SCOPED-DELETION", StringComparison.OrdinalIgnoreCase));
+            if (scopedFinding != null)
+            {
+                scopedFinding.Interpretation += " • " + string.Join(" | ", usnOnlyModNotes);
+            }
+        }
     }
 
     /// <summary>

@@ -50,7 +50,7 @@ public class AntiForensicScanner
         CheckReadOnlyPrefetchFiles(findings, limitations);
         CheckTempFolderCleared(findings);
         CheckCriticalTelemetryServices(findings, limitations, latestJavawStartUtc);
-        CheckEventLogs(findings, outcomes, limitations);
+        CheckEventLogs(findings, outcomes, limitations, latestJavawStartUtc);
         CheckIfeoHooks(findings, limitations);
         CheckRegistryRestrictions(findings);
         CheckUrlZonesAndBrowserPolicies(findings);
@@ -233,13 +233,299 @@ public class AntiForensicScanner
         catch { }
     }
 
-    private static void CheckEventLogs(List<FindingRecord> findings, List<CollectionOutcome> outcomes, List<string> limitations)
+    private static void CheckEventLogs(List<FindingRecord> findings, List<CollectionOutcome> outcomes, List<string> limitations, DateTimeOffset? latestJavawStartUtc)
     {
         // System Log Event 104 (Log Cleared) & Microsoft-Windows-Ntfs/Operational Event 3079 (USN Journal Deleted)
         QueryRecentEventLog("System", "*[System[(EventID=104)]]", "ANTIFORENSIC-EVENTLOG-CLEARED", "System Event Log Cleared (Event ID 104)", findings, limitations);
         QueryRecentEventLog("Security", "*[System[(EventID=1102)]]", "ANTIFORENSIC-AUDITLOG-CLEARED", "Security Audit Log Cleared (Event ID 1102)", findings, limitations);
         QuerySystemTimeChangeEvents(findings, limitations);
         QueryRecentEventLog("Microsoft-Windows-Ntfs/Operational", "*[System[(EventID=3079)]]", "ANTIFORENSIC-USN-DELETED", "NTFS USN Journal Deletion Event (Event ID 3079)", findings, limitations);
+        QueryDefenderOperationalEvents(findings, limitations, latestJavawStartUtc);
+    }
+
+    private static void QueryDefenderOperationalEvents(
+        List<FindingRecord> findings,
+        List<string> limitations,
+        DateTimeOffset? latestJavawStartUtc)
+    {
+        const string logName = "Microsoft-Windows-Windows Defender/Operational";
+        try
+        {
+            var query = new EventLogQuery(logName, PathType.LogName, "*[System[(EventID=5007 or EventID=1116 or EventID=1117)]]")
+            {
+                ReverseDirection = true
+            };
+            using var reader = new EventLogReader(query);
+            DateTimeOffset scanTimeUtc = DateTimeOffset.UtcNow;
+            DateTimeOffset cutoffUtc = scanTimeUtc.AddDays(-14);
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int inspected = 0;
+            int emitted = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 120 && emitted < 25)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    DateTimeOffset? eventTimeUtc = rec.TimeCreated.HasValue
+                        ? new DateTimeOffset(rec.TimeCreated.Value.ToUniversalTime(), TimeSpan.Zero)
+                        : null;
+                    if (eventTimeUtc.HasValue && eventTimeUtc.Value < cutoffUtc)
+                        break;
+
+                    string xml = rec.ToXml();
+                    var finding = ParseDefenderOperationalEventXml(rec.Id, eventTimeUtc, xml, latestJavawStartUtc, scanTimeUtc);
+                    if (finding != null)
+                    {
+                        string dedup = $"{finding.RuleId}|{finding.FilePath}|{finding.FindingTitle}";
+                        if (seenKeys.Add(dedup))
+                        {
+                            findings.Add(finding);
+                            emitted++;
+                        }
+                    }
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add($"Event Log '{logName}' access denied without elevation.");
+        }
+        catch (EventLogNotFoundException)
+        {
+            // Defender Operational channel absent on custom/non-Defender SKUs
+        }
+        catch (EventLogException ex) when (ex.Message.Contains("unauthorized", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("denied", StringComparison.OrdinalIgnoreCase))
+        {
+            limitations.Add($"Event Log '{logName}' access denied without elevation.");
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Pure read-only parser for Microsoft-Windows-Windows Defender/Operational XML events
+    /// covering configuration tampering (Event ID 5007) and threat detections/actions (Event IDs 1116/1117).
+    /// </summary>
+    public static FindingRecord? ParseDefenderOperationalEventXml(
+        int eventId,
+        DateTimeOffset? eventTimeUtc,
+        string xml,
+        DateTimeOffset? latestJavawStartUtc,
+        DateTimeOffset scanTimeUtc)
+    {
+        if (string.IsNullOrWhiteSpace(xml)) return null;
+
+        if (eventId == 5007)
+        {
+            string oldVal = ExtractXmlDataValue(xml, "Old Value");
+            string newVal = ExtractXmlDataValue(xml, "New Value");
+            if (string.IsNullOrWhiteSpace(newVal)) return null;
+
+            string lowerNew = newVal.ToLowerInvariant();
+            bool isExclusionAdded =
+                (lowerNew.Contains(@"\exclusions\paths\", StringComparison.Ordinal) ||
+                 lowerNew.Contains(@"\exclusions\processes\", StringComparison.Ordinal) ||
+                 lowerNew.Contains(@"\exclusions\extensions\", StringComparison.Ordinal)) &&
+                !string.Equals(oldVal.Trim(), newVal.Trim(), StringComparison.OrdinalIgnoreCase);
+
+            bool isProtectionDisabled =
+                (lowerNew.Contains("disablerealtimemonitoring", StringComparison.Ordinal) ||
+                 lowerNew.Contains("disablebehaviormonitoring", StringComparison.Ordinal) ||
+                 lowerNew.Contains("disableioavprotection", StringComparison.Ordinal) ||
+                 lowerNew.Contains("disablescriptscanning", StringComparison.Ordinal) ||
+                 lowerNew.Contains("disableantispyware", StringComparison.Ordinal) ||
+                 lowerNew.Contains("disableonaccessprotection", StringComparison.Ordinal)) &&
+                (lowerNew.EndsWith("= 0x1", StringComparison.Ordinal) || lowerNew.EndsWith("=0x1", StringComparison.Ordinal) || lowerNew.EndsWith("= 1", StringComparison.Ordinal));
+
+            bool isTamperProtectionOff =
+                lowerNew.Contains("tamperprotection", StringComparison.Ordinal) &&
+                (lowerNew.EndsWith("= 0x4", StringComparison.Ordinal) || lowerNew.EndsWith("= 0x0", StringComparison.Ordinal));
+
+            if (!isExclusionAdded && !isProtectionDisabled && !isTamperProtectionOff)
+                return null;
+
+            // Ignore removals (old non-empty, new value looks like a deletion/blank is already filtered)
+            if (isExclusionAdded && !string.IsNullOrWhiteSpace(oldVal) && lowerNew.Contains("= 0x0", StringComparison.Ordinal) == false)
+                return null;
+
+            string targetPath = string.Empty;
+            if (isExclusionAdded)
+            {
+                int exclIdx = newVal.IndexOf(@"\Exclusions\", StringComparison.OrdinalIgnoreCase);
+                if (exclIdx >= 0)
+                {
+                    string afterExcl = newVal[(exclIdx + @"\Exclusions\".Length)..];
+                    int slashIdx = afterExcl.IndexOf('\\');
+                    if (slashIdx >= 0)
+                    {
+                        string valPart = afterExcl[(slashIdx + 1)..];
+                        int eqIdx = valPart.IndexOf(" = ", StringComparison.Ordinal);
+                        targetPath = (eqIdx >= 0 ? valPart[..eqIdx] : valPart).Trim();
+                    }
+                }
+            }
+
+            bool duringOrNearSession = false;
+            if (eventTimeUtc.HasValue)
+            {
+                double minsBeforeScan = (scanTimeUtc - eventTimeUtc.Value).TotalMinutes;
+                if (minsBeforeScan <= 60.0 && minsBeforeScan >= -1.0)
+                    duringOrNearSession = true;
+                else if (latestJavawStartUtc.HasValue && eventTimeUtc.Value >= latestJavawStartUtc.Value.AddMinutes(-60))
+                    duringOrNearSession = true;
+            }
+
+            string changeLabel = isExclusionAdded
+                ? $"Exclusion Added ({(string.IsNullOrWhiteSpace(targetPath) ? "Defender" : Path.GetFileName(targetPath.TrimEnd('\\')) == string.Empty ? targetPath : targetPath)})"
+                : isTamperProtectionOff
+                    ? "Tamper Protection Disabled"
+                    : "Real-Time / Protection Disabled";
+
+            return new FindingRecord
+            {
+                RuleId = "ANTIFORENSIC-DEFENDER-EVENT-5007",
+                DetectionName = $"Defender Event 5007: {changeLabel}",
+                FindingTitle = isExclusionAdded
+                    ? $"Defender Exclusion Added (Event 5007): {targetPath}"
+                    : $"Defender Protection Disabled (Event 5007): {changeLabel}",
+                Category = FindingCategory.RegistryArtifact,
+                EvidenceCategory = EvidenceCategory.Historical,
+                Classification = duringOrNearSession ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                Severity = duringOrNearSession ? Severity.High : Severity.Medium,
+                EvidenceStrength = duringOrNearSession ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.Certain,
+                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                EvidenceSource = "EventLog:WindowsDefender",
+                FilePath = string.IsNullOrWhiteSpace(targetPath) ? null : targetPath,
+                ObservedTimestamp = eventTimeUtc,
+                IsInScanWindow = duringOrNearSession,
+                Interpretation = $"Windows Defender Operational Event 5007 recorded '{newVal}'" +
+                    (eventTimeUtc.HasValue ? $" at {ForensicTimeFormatter.FormatIstDateTime(eventTimeUtc.Value)}." : ".") +
+                    (duringOrNearSession ? " Change occurred shortly before/during the Minecraft session or scan." : string.Empty),
+                WhyItMatters = "Adding exclusions or turning off Real-Time Protection immediately before launching Minecraft allows injectors and unsigned cheat DLLs to run unflagged.",
+                AlternativeLegitimateExplanations = "Manual troubleshooting, temporary gaming exclusion, or enterprise endpoint policy update.",
+                WhatIsProven = $"Defender recorded configuration change '{newVal}' at the exact Event Log timestamp.",
+                WhatIsNotProven = "A Defender configuration change alone does not prove cheat execution without a matching binary/injection trace.",
+                RecommendedReview = "Correlate the Event 5007 timestamp with javaw.exe start time, Prefetch, USN deletions, and downloaded files."
+            };
+        }
+
+        if (eventId is 1116 or 1117)
+        {
+            string threatName = ExtractXmlDataValue(xml, "Threat Name");
+            string rawPath = ExtractXmlDataValue(xml, "Path");
+            string actionName = ExtractXmlDataValue(xml, "Action Name");
+            string processName = ExtractXmlDataValue(xml, "Process Name");
+            if (string.IsNullOrWhiteSpace(rawPath)) return null;
+
+            string normalizedPath = NormalizeDefenderPath(rawPath, out string? innerEntryName);
+            string fileName = Path.GetFileName(normalizedPath);
+            string lowerPath = normalizedPath.ToLowerInvariant();
+            string lowerThreat = threatName.ToLowerInvariant();
+
+            bool relevantExt =
+                lowerPath.EndsWith(".jar", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".dll", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".exe", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".ps1", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".bat", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".hta", StringComparison.Ordinal) ||
+                lowerPath.EndsWith(".zip", StringComparison.Ordinal);
+
+            bool inRelevantFolder =
+                lowerPath.Contains(@"\.minecraft\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\.sklauncher\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\mods\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\appdata\local\temp\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\downloads\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\desktop\", StringComparison.Ordinal);
+
+            var cheatSig = Cheats.CheatDetectionDatabase.MatchFileName(fileName) ??
+                           (!string.IsNullOrWhiteSpace(innerEntryName) ? Cheats.CheatDetectionDatabase.MatchFileName(Path.GetFileName(innerEntryName)) : null);
+            string? memSig = cheatSig == null ? Cheats.CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(rawPath) : null;
+
+            if (cheatSig == null && memSig == null && !(relevantExt && inRelevantFolder))
+                return null;
+
+            bool isMinecraftFolder =
+                lowerPath.Contains(@"\.minecraft\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\.sklauncher\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\mods\", StringComparison.Ordinal);
+
+            bool isAllowAction = eventId == 1117 && actionName.Equals("Allow", StringComparison.OrdinalIgnoreCase);
+            bool isHackToolThreat = lowerThreat.Contains("hacktool", StringComparison.Ordinal) ||
+                                    lowerThreat.Contains("injector", StringComparison.Ordinal) ||
+                                    lowerThreat.Contains("cheat", StringComparison.Ordinal) ||
+                                    lowerThreat.Contains("autoclick", StringComparison.Ordinal);
+
+            bool isHigh = cheatSig != null || memSig != null || isMinecraftFolder || isAllowAction || isHackToolThreat;
+            string displayTarget = string.IsNullOrWhiteSpace(fileName) ? normalizedPath : fileName;
+
+            return new FindingRecord
+            {
+                RuleId = "HIST-DEFENDER-EVENT-DETECTION",
+                DetectionName = $"Defender Event {eventId}: {(cheatSig?.Name ?? memSig ?? threatName)} ({displayTarget})",
+                FindingTitle = $"Defender Detection (Event {eventId}): {displayTarget}",
+                Category = FindingCategory.RegistryArtifact,
+                EvidenceCategory = EvidenceCategory.Historical,
+                Classification = (cheatSig != null || memSig != null) ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                Severity = isHigh ? Severity.High : Severity.Medium,
+                EvidenceStrength = isHigh ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                EvidenceSource = "EventLog:WindowsDefender",
+                FilePath = normalizedPath,
+                ProcessName = string.IsNullOrWhiteSpace(processName) ? null : processName,
+                ObservedTimestamp = eventTimeUtc,
+                IsInScanWindow = false,
+                Interpretation = $"Windows Defender Event {eventId} flagged '{normalizedPath}' as '{threatName}'" +
+                    (!string.IsNullOrWhiteSpace(actionName) ? $" (Action: {actionName})" : string.Empty) +
+                    (eventTimeUtc.HasValue ? $" on {ForensicTimeFormatter.FormatIstDateTime(eventTimeUtc.Value)}." : "."),
+                WhyItMatters = "Defender Operational logs retain exact file paths, threat names, and timestamps even after the user deletes the file or quarantines/allows a loader.",
+                AlternativeLegitimateExplanations = "False-positive heuristic AV detection on an unsigned modding utility, crack, or third-party tool.",
+                WhatIsProven = $"Windows Defender logged Event {eventId} referencing '{normalizedPath}' with threat classification '{threatName}'.",
+                WhatIsNotProven = "AV detection alone does not prove active injection inside a Minecraft match unless paired with runtime/mod evidence.",
+                RecommendedReview = "Cross-check the flagged path against Prefetch, USN Journal, Browser Downloads, and rotated Minecraft logs."
+            };
+        }
+
+        return null;
+    }
+
+    private static string NormalizeDefenderPath(string rawPath, out string? innerEntryName)
+    {
+        innerEntryName = null;
+        string p = rawPath.Trim();
+        foreach (string prefix in new[] { "containerfile:_", "file:_", "webfile:_", "process:_", "regkey:_" })
+        {
+            if (p.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                p = p[prefix.Length..];
+                break;
+            }
+        }
+        int arrowIdx = p.IndexOf("->", StringComparison.Ordinal);
+        if (arrowIdx > 0)
+        {
+            innerEntryName = p[(arrowIdx + 2)..].Trim();
+            p = p[..arrowIdx].Trim();
+        }
+        return p;
+    }
+
+    private static string ExtractXmlDataValue(string xml, string dataName)
+    {
+        foreach (string needle in new[] { $"Name='{dataName}'>", $"Name=\"{dataName}\">" })
+        {
+            int idx = xml.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) continue;
+            int start = idx + needle.Length;
+            int end = xml.IndexOf('<', start);
+            if (end <= start) return string.Empty;
+            return System.Net.WebUtility.HtmlDecode(xml[start..end]).Trim();
+        }
+        return string.Empty;
     }
 
     private static void QueryRecentEventLog(
