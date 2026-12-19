@@ -273,6 +273,8 @@ public class ProcessScanner : IProcessScanner
                             ScanExternalHandlesTargetingGameProcess(item, wmiMeta);
                             ScanUnbackedThreads(proc, item);
                             CheckOpenGlRenderHooks(proc, item);
+                            CheckLoadedModulesForZeroedPeHeaders(proc, item);
+                            item.HasActiveJvmAttachPipe = ScanJvmAttachPipes(proc.Id).Count > 0;
                             if (inspectMemoryStrings)
                             {
                                 ScanProcessMemoryStrings(proc, item);
@@ -1854,6 +1856,77 @@ public class ProcessScanner : IProcessScanner
         finally
         {
             CloseHandle(hProcess);
+        }
+    }
+
+    /// <summary>
+    /// Detects active HotSpot JVM AttachListener pipes (\\.\pipe\javatool* or java_pid<pid>),
+    /// indicating dynamic runtime agent attachment (e.g., VirtualMachine.attach / JVMTI injection).
+    /// </summary>
+    public static List<string> ScanJvmAttachPipes(int? targetPid = null)
+    {
+        var matches = new List<string>();
+        if (!OperatingSystem.IsWindows()) return matches;
+
+        try
+        {
+            foreach (string pipe in Directory.GetFiles(@"\\.\pipe\"))
+            {
+                string name = Path.GetFileName(pipe);
+                if (name.StartsWith("javatool", StringComparison.OrdinalIgnoreCase) ||
+                    (targetPid.HasValue && name.Equals($"java_pid{targetPid.Value}", StringComparison.OrdinalIgnoreCase)))
+                {
+                    matches.Add(pipe);
+                }
+            }
+        }
+        catch { }
+
+        return matches;
+    }
+
+    /// <summary>
+    /// Read-only check verifying non-system loaded module bases in Minecraft have not had their
+    /// 64-byte DOS PE header wiped to all 0x00 bytes (anti-dump stealth technique).
+    /// </summary>
+    private static void CheckLoadedModulesForZeroedPeHeaders(System.Diagnostics.Process proc, DiscoveredProcess item)
+    {
+        if (!OperatingSystem.IsWindows() || item.LoadedModules.Count == 0) return;
+
+        IntPtr hProc = OpenProcess(0x0400 | 0x0010, false, proc.Id);
+        if (hProc == IntPtr.Zero) return;
+
+        try
+        {
+            byte[] hdr = new byte[64];
+            foreach (var mod in item.LoadedModules)
+            {
+                if (mod.IsStandardSystemModule || mod.BaseAddressRaw == 0 || mod.FilePath.StartsWith("<VirtualMemory:", StringComparison.Ordinal))
+                    continue;
+
+                if (ReadProcessMemory(hProc, new IntPtr(unchecked((long)mod.BaseAddressRaw)), hdr, hdr.Length, out IntPtr read) && (long)read == 64)
+                {
+                    bool allZero = true;
+                    for (int i = 0; i < 64; i++)
+                    {
+                        if (hdr[i] != 0)
+                        {
+                            allZero = false;
+                            break;
+                        }
+                    }
+
+                    if (allZero && !item.ZeroedPeHeaderModules.Contains(mod.FilePath))
+                    {
+                        item.ZeroedPeHeaderModules.Add(mod.FilePath);
+                    }
+                }
+            }
+        }
+        catch { }
+        finally
+        {
+            CloseHandle(hProc);
         }
     }
 

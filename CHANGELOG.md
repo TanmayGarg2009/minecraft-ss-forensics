@@ -4,6 +4,22 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.2.0] - 2026-12-19
+
+### Kernel Integrity, Live Service Memory Forensics, PCA/Amcache & Persistence Hardening
+- **Live Kernel Integrity & Code Integrity Logs (`KernelAndPersistenceScanner`)**:
+  - Added read-only `NtQuerySystemInformation` checks for Driver Signature Enforcement disabled (`KERNEL-DSE-DISABLED`), `TESTSIGNING` (`KERNEL-TESTSIGNING-ENABLED`), `DEBUGMODE` (`KERNEL-DEBUGMODE-ENABLED`), and attached kernel debugger (`KERNEL-DEBUGGER-ATTACHED`), plus `HKLM\SYSTEM\CurrentControlSet\Control\SystemStartOptions` checks (`KERNEL-BCD-INTEGRITY-BYPASS`).
+  - Added `Microsoft-Windows-CodeIntegrity/Operational` Event Log auditing (IDs `3001`/`3002`/`3004`/`3033`/`3077`) to detect blocked unsigned/revoked kernel drivers and suspicious protected-process injections within 10 days.
+  - Fixed NTFS Event ID `3079` USN Journal deletion lookup to query `Microsoft-Windows-Ntfs/Operational` instead of `Application`.
+- **PowerShell Script Block Logging (Event ID `4104`)**: Catches in-memory or wiped `iex`/`irm`/wiper/cheat scripts even when `ConsoleHost_history.txt` is cleared, explicitly excluding our own launcher/scanner paths and formal `[CmdletBinding()] param(...)` analyzer scripts unless wiper/tamper commands appear.
+- **Live Read-Only Service Memory Forensics (`ServiceMemoryForensics`)**: Added bounded read-only ASCII + unaligned UTF-16LE scanning of `svchost.exe -s DPS` (`!!`/`.exe!`), `svchost.exe -s PcaSvc` (`TRACE,`), `explorer.exe` (`pcaclient` and paths), and best-effort `csrss.exe` when elevated.
+- **Windows 11 PCA Text Logs & Amcache Read-Only Fallback**: Parses `C:\Windows\appcompat\pca\PcaAppLaunchDic.txt`, `PcaGeneralDb0.txt`, and `PcaGeneralDb1.txt` (auto-detecting UTF-16LE/UTF-8) plus truncated/locked PCA tampering detection, best-effort `Amcache.hve`/`.LOG1`/`.LOG2` scanning, and expanded BAM/DAM wiper/macro matching.
+- **Stealth Persistence, Self-Destruct & Rotated Log Edge Cases**:
+  - Added `ServiceDll` hijacking, per-user `HKCU` COM hijacking, `AppInit_DLLs`, `Winlogon` `Userinit`/`Shell`, WMI `root\subscription` consumers, non-Microsoft Scheduled Task XML checks, Defender Real-Time Protection status, 7-Zip history, and `ShellBags` (`BagMRU`) folder remnant checks.
+  - Added PEB loaded-module zeroed 64-byte DOS header detection (`PROC-ZEROED-PE-HEADER`), active HotSpot AttachListener pipe detection (`PROC-JVM-ATTACH-ACTIVE`), rotated `.log.gz` archive scanning (last 10 days), `mods/` symlink/reparse point checks (`MOD-SYMLINK-REDIRECT`), `mods/*.jar` NTFS ADS checks, anomalous timestamp/timestomp detection (`FILE-TIMESTOMP-ANOMALY`), and USN Journal `HARD_LINK_CHANGE`/`STREAM_CHANGE`/`BASIC_INFO_CHANGE` tracking for cheat filenames.
+
+---
+
 ## [3.1.3] - 2026-12-17
 
 ### 10-Day Cheat History >80% Scoring, 12-Hour IST Timestamps & Anti-Bypass Coverage

@@ -920,7 +920,7 @@ public class FileDiscoveryScanner
         catch { }
     }
 
-    private static void InspectHiddenAlternateDataStreams(FileInfo file, List<FindingRecord> findings)
+    public static void InspectHiddenAlternateDataStreams(FileInfo file, List<FindingRecord> findings)
     {
         if (!OperatingSystem.IsWindows()) return;
 

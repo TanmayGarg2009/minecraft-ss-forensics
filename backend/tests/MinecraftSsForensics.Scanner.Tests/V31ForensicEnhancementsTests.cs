@@ -869,4 +869,122 @@ public class V31ForensicEnhancementsTests : IDisposable
             f.RuleId == "LAUNCHER-JVM-AGENT-CONFIG" &&
             f.Severity == Severity.Critical);
     }
+
+    [Fact]
+    public void KernelAndPersistenceScanner_EvaluatesCodeIntegrityAndScriptBlocksAndTasks()
+    {
+        Assert.Empty(KernelAndPersistenceScanner.EvaluateCodeIntegrityOptions(
+            KernelAndPersistenceScanner.CODEINTEGRITY_OPTION_ENABLED,
+            kernelDebuggerEnabled: false,
+            kernelDebuggerNotPresent: true));
+
+        var tampered = KernelAndPersistenceScanner.EvaluateCodeIntegrityOptions(
+            KernelAndPersistenceScanner.CODEINTEGRITY_OPTION_TESTSIGN | KernelAndPersistenceScanner.CODEINTEGRITY_OPTION_DEBUGMODE_ENABLED,
+            kernelDebuggerEnabled: true,
+            kernelDebuggerNotPresent: false);
+        Assert.Contains(tampered, f => f.RuleId == "KERNEL-DSE-DISABLED" && f.Severity == Severity.Critical);
+        Assert.Contains(tampered, f => f.RuleId == "KERNEL-TESTSIGNING-ENABLED");
+        Assert.Contains(tampered, f => f.RuleId == "KERNEL-DEBUGMODE-ENABLED");
+
+        Assert.True(KernelAndPersistenceScanner.IsSuspiciousScriptBlock("fsutil usn deletejournal /d c:", out _));
+        Assert.True(KernelAndPersistenceScanner.IsSuspiciousScriptBlock("Set-MpPreference -ExclusionPath 'C:\\Users\\a\\AppData'", out _));
+        Assert.True(KernelAndPersistenceScanner.IsSuspiciousScriptBlock("curl https://api.prestigeclient.vip/dl", out _));
+        Assert.False(KernelAndPersistenceScanner.IsSuspiciousScriptBlock(
+            "Invoke-WebRequest 'https://raw.githubusercontent.com/TanmayGarg2009/minecraft-ss-forensics/master/launch.ps1'", out _));
+        Assert.False(KernelAndPersistenceScanner.IsSuspiciousScriptBlock(
+            "[CmdletBinding()] param([string]$Path, [switch]$SkipRuntimeScan, [switch]$SkipMemoryScan, [int]$MemoryScanMB = 192, [switch]$NoModVerification, [switch]$NoMegabase) $sigs = @('doomsdayclient')", out _));
+        Assert.True(KernelAndPersistenceScanner.IsSuspiciousScriptBlock(
+            "[CmdletBinding()] param([switch]$SkipRuntimeScan, [switch]$SkipMemoryScan) fsutil usn deletejournal /d c:", out _));
+
+        string badTaskXml = "<Task><Actions><Exec><Command>powershell.exe</Command><Arguments>-c vssadmin delete shadows /all</Arguments></Exec></Actions></Task>";
+        var badTask = KernelAndPersistenceScanner.AnalyzeScheduledTaskXml(badTaskXml);
+        Assert.True(badTask.Suspicious);
+        Assert.False(badTask.IsCheatMatch);
+
+        string cleanTaskXml = "<Task><Actions><Exec><Command>C:\\Program Files\\Vendor\\updater.exe</Command><Arguments>--quiet</Arguments></Exec></Actions></Task>";
+        var cleanTask = KernelAndPersistenceScanner.AnalyzeScheduledTaskXml(cleanTaskXml);
+        Assert.False(cleanTask.Suspicious);
+    }
+
+    [Fact]
+    public void HistoricalAndServiceMemory_ParsesPcaAmcacheAndUnalignedUtf16ServiceBuffers()
+    {
+        var pcaRecords = new List<HistoricalArtifactRecord>();
+        string pcaText = "C:\\Users\\Player\\Downloads\\prestige-0.1.0.exe|2026-12-18 10:15:30.123\r\nC:\\Windows\\System32\\fsutil.exe|2026-12-18 10:20:00.000\r\n";
+        HistoricalEvidenceScanner.ParsePcaTextContent(pcaText, "PcaAppLaunchDic.txt", pcaRecords);
+        Assert.Equal(2, pcaRecords.Count);
+        Assert.Contains(pcaRecords, r => r.Source == "Windows11PCA" && r.Path.Contains("prestige-0.1.0.exe") && !r.IsDeletedIndicator);
+        Assert.Contains(pcaRecords, r => r.Source == "Windows11PCA" && r.Path.Contains("fsutil.exe") && r.IsDeletedIndicator);
+
+        byte[] amcacheBytes = System.Text.Encoding.Unicode.GetBytes("\0\0C:\\Users\\Player\\Desktop\\doomsdayclient.exe\0\0");
+        var amcacheRecords = new List<HistoricalArtifactRecord>();
+        HistoricalEvidenceScanner.ScanAmcacheBytes(amcacheBytes, "Amcache.hve.LOG1", new HashSet<string>(StringComparer.OrdinalIgnoreCase), amcacheRecords);
+        Assert.Single(amcacheRecords);
+        Assert.Equal("Amcache", amcacheRecords[0].Source);
+
+        // Odd-offset unaligned UTF-16LE buffer simulating DPS !!<exe>! trace
+        byte[] dpsText = System.Text.Encoding.Unicode.GetBytes("!!doomsday.exe!2026/12/18:10:00:00!");
+        byte[] unaligned = new byte[dpsText.Length + 3];
+        unaligned[0] = 0xAA;
+        Array.Copy(dpsText, 0, unaligned, 1, dpsText.Length);
+        var dpsHits = MinecraftSsForensics.Scanner.Process.ServiceMemoryForensics.ScanBufferForServiceTraces(unaligned, "DPS", 1234);
+        Assert.Contains(dpsHits, h => h.MatchedClient == "Doomsday Client");
+
+        // ASCII buffer simulating PcaSvc TRACE, line
+        byte[] pcaMem = System.Text.Encoding.ASCII.GetBytes("\0TRACE,C:\\Users\\Player\\Downloads\\slinky.exe,0\0");
+        var pcaHits = MinecraftSsForensics.Scanner.Process.ServiceMemoryForensics.ScanBufferForServiceTraces(pcaMem, "PcaSvc", 4321);
+        Assert.Contains(pcaHits, h => h.MatchedClient.Contains("Slinky", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void CheatingLikelihood_SeparatesRotatedLogFromInstalledBytecodeAndPrioritizesPrimaryFactors()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var report = new StandaloneReport
+        {
+            ScanStartedAt = now,
+            MinecraftInstallations = new List<MinecraftInstallationInfo>
+            {
+                new() { RootPath = @"C:\Users\Player\.minecraft", ModsPath = @"C:\Users\Player\.minecraft\mods" }
+            },
+            Findings = new List<FindingRecord>
+            {
+                new() { RuleId = "MOD-RENAMED-GENUINE", FindingTitle = "Renamed benign mod 1", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new() { RuleId = "MOD-RENAMED-GENUINE", FindingTitle = "Renamed benign mod 2", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new() { RuleId = "MOD-DUPLICATE-ID", FindingTitle = "Duplicate voicechat 1", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new() { RuleId = "MOD-DUPLICATE-ID", FindingTitle = "Duplicate voicechat 2", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new()
+                {
+                    RuleId = "CHEAT-LOGGZ-HISTORY",
+                    FindingTitle = "Rotated Log Archive Match: dev/zprestige",
+                    Severity = Severity.Critical,
+                    Classification = FindingClassification.ConfirmedCheatArtifact,
+                    FilePath = @"C:\Users\Player\.minecraft\logs\2026-12-12-2.log.gz",
+                    ObservedTimestamp = now.AddDays(-2)
+                },
+                new()
+                {
+                    RuleId = "REG-DIALOG-MRU-CHEAT",
+                    FindingTitle = "File Open/Save Dialog Trace: Prestige Client",
+                    Severity = Severity.Critical,
+                    Classification = FindingClassification.ConfirmedCheatArtifact
+                }
+            }
+        };
+
+        var result = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry: false);
+        Assert.InRange(result.ScorePercent, 92, 96);
+        Assert.Contains("Rotated Minecraft log archive", result.Summary);
+        Assert.DoesNotContain("bytecode was found installed", result.Summary);
+        Assert.Contains("CHEAT-LOGGZ-HISTORY", result.Factors[0]);
+        Assert.Contains("REG-DIALOG-MRU-CHEAT", result.Factors[1]);
+
+        var dseOnlyReport = new StandaloneReport
+        {
+            ScanStartedAt = now,
+            Findings = KernelAndPersistenceScanner.EvaluateCodeIntegrityOptions(0, false, true)
+        };
+        var dseResult = CheatingLikelihoodCalculator.Evaluate(dseOnlyReport, hasUnavailableRequiredTelemetry: false);
+        Assert.InRange(dseResult.ScorePercent, 15, 42);
+    }
 }

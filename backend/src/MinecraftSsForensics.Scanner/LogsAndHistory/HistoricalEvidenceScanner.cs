@@ -115,6 +115,8 @@ public class HistoricalEvidenceScanner
         {
             CheckPrefetchConfiguration(records);
             ScanPrefetchDirectory(records);
+            ScanWindows11PcaTextLogs(records);
+            ScanAmcacheReadOnlyFallback(records);
             ScanBamRegistry(records);
             ScanPowerShellHistory(records);
             ScanHotspotPerfData(records);
@@ -315,11 +317,19 @@ public class HistoricalEvidenceScanner
 
                             string resolvedPath = ResolveDevicePath(valName);
                             string upperName = resolvedPath.ToUpperInvariant();
+                            string fileNameOnly = Path.GetFileName(resolvedPath);
 
-                            var cheatMatch = CheatDetectionDatabase.Signatures.FirstOrDefault(s =>
-                                s.KnownFileNames.Any(k => upperName.Contains(Path.GetFileNameWithoutExtension(k).ToUpperInvariant())));
+                            var cheatMatch = CheatDetectionDatabase.MatchFileName(fileNameOnly) ?? CheatDetectionDatabase.MatchFileName(resolvedPath);
+                            bool isWiperOrMacro =
+                                upperName.EndsWith(@"\FSUTIL.EXE") || upperName.EndsWith(@"\VSSADMIN.EXE") ||
+                                upperName.EndsWith(@"\WEVTUTIL.EXE") || upperName.EndsWith(@"\SDELETE.EXE") ||
+                                upperName.EndsWith(@"\SDELETE64.EXE") || upperName.EndsWith(@"\CIPHER.EXE") ||
+                                upperName.Contains("BLEACHBIT") || upperName.Contains("AUTOHOTKEY") ||
+                                upperName.Contains("IMDISK") || upperName.Contains("OSFMOUNT") ||
+                                upperName.Contains("VERACRYPT") || upperName.EndsWith(@"\SUBST.EXE") ||
+                                upperName.Contains("KDMAPPER");
 
-                            if (cheatMatch != null || upperName.Contains("JAVA") || upperName.Contains("MINECRAFT") || upperName.Contains(@"\TEMP\"))
+                            if (cheatMatch != null || isWiperOrMacro || upperName.Contains("JAVA") || upperName.Contains("MINECRAFT") || upperName.Contains(@"\TEMP\"))
                             {
                                 records.Add(new HistoricalArtifactRecord
                                 {
@@ -327,9 +337,11 @@ public class HistoricalEvidenceScanner
                                     Path = resolvedPath,
                                     Description = cheatMatch != null
                                         ? $"BAM execution record matching known cheat '{cheatMatch.Name}': {resolvedPath}"
-                                        : $"BAM execution record: {Path.GetFileName(resolvedPath)}",
+                                        : isWiperOrMacro
+                                            ? $"BAM execution record for anti-forensic / macro / mount utility: {resolvedPath}"
+                                            : $"BAM execution record: {fileNameOnly}",
                                     Timestamp = executionTime,
-                                    IsDeletedIndicator = false
+                                    IsDeletedIndicator = isWiperOrMacro
                                 });
                             }
                         }
@@ -346,6 +358,241 @@ public class HistoricalEvidenceScanner
                 HasAccessDenied = true,
                 LimitationNote = $"BAM/DAM registry access restricted in user mode: {ex.Message}"
             });
+        }
+    }
+
+    private static readonly string[] WiperOrMountExeNames =
+    {
+        "fsutil.exe", "vssadmin.exe", "wevtutil.exe", "sdelete.exe", "sdelete64.exe",
+        "cipher.exe", "bleachbit.exe", "autohotkey.exe", "autohotkey64.exe", "autohotkeyu64.exe",
+        "imdisk.exe", "osfmount.exe", "veracrypt.exe", "subst.exe", "kdmapper.exe"
+    };
+
+    /// <summary>
+    /// Parses Windows 11 Program Compatibility Assistant text logs (PcaAppLaunchDic.txt,
+    /// PcaGeneralDb0.txt, PcaGeneralDb1.txt). Requires Administrator privileges on standard installs.
+    /// </summary>
+    private static void ScanWindows11PcaTextLogs(List<HistoricalArtifactRecord> records)
+    {
+        string pcaDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"appcompat\pca");
+        if (!Directory.Exists(pcaDir)) return;
+
+        string[] files = { "PcaAppLaunchDic.txt", "PcaGeneralDb0.txt", "PcaGeneralDb1.txt" };
+        bool deniedLogged = false;
+
+        foreach (string name in files)
+        {
+            string fullPath = Path.Combine(pcaDir, name);
+            if (!File.Exists(fullPath)) continue;
+
+            try
+            {
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length == 0 || fs.Length > 12 * 1024 * 1024) continue;
+                byte[] raw = new byte[fs.Length];
+                int read = fs.Read(raw, 0, raw.Length);
+                if (read <= 0) continue;
+
+                string text = DecodePcaTextBytes(raw.AsSpan(0, read));
+                ParsePcaTextContent(text, name, records);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                if (!deniedLogged)
+                {
+                    deniedLogged = true;
+                    records.Add(new HistoricalArtifactRecord
+                    {
+                        Source = "Windows11PCA",
+                        Path = pcaDir,
+                        HasAccessDenied = true,
+                        LimitationNote = @"Windows 11 PCA text logs (C:\Windows\appcompat\pca\) require Administrator privileges."
+                    });
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static string DecodePcaTextBytes(ReadOnlySpan<byte> raw)
+    {
+        // Detect UTF-16LE BOM or null-interleaved ASCII typical of PcaGeneralDb*.txt
+        if (raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE)
+            return Encoding.Unicode.GetString(raw[2..]);
+
+        int nulls = 0;
+        int sample = Math.Min(raw.Length, 128);
+        for (int i = 1; i < sample; i += 2)
+        {
+            if (raw[i] == 0) nulls++;
+        }
+
+        if (sample >= 16 && nulls >= sample / 6)
+            return Encoding.Unicode.GetString(raw);
+
+        return Encoding.UTF8.GetString(raw);
+    }
+
+    /// <summary>
+    /// Pure parser for Windows 11 PCA pipe-delimited logs (path|timestamp or timestamp|...|path).
+    /// </summary>
+    public static void ParsePcaTextContent(string content, string sourceFileName, List<HistoricalArtifactRecord> records)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string rawLine in content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!rawLine.Contains('|')) continue;
+            string[] parts = rawLine.Split('|');
+            if (parts.Length < 2) continue;
+
+            string? candidatePath = null;
+            DateTime? parsedUtc = null;
+
+            foreach (string part in parts)
+            {
+                string trimmed = part.Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+
+                if (candidatePath == null &&
+                    (trimmed.Contains(@":\", StringComparison.Ordinal) || trimmed.StartsWith(@"\\", StringComparison.Ordinal)))
+                {
+                    candidatePath = trimmed;
+                }
+                else if (parsedUtc == null &&
+                         DateTime.TryParse(trimmed, System.Globalization.CultureInfo.InvariantCulture,
+                             System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                             out DateTime dt) &&
+                         dt.Year >= 2018 && dt <= DateTime.UtcNow.AddDays(2))
+                {
+                    parsedUtc = dt;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(candidatePath) || !seen.Add(candidatePath)) continue;
+
+            string fileName = Path.GetFileName(candidatePath);
+            string lowerName = fileName.ToLowerInvariant();
+            if (lowerName.Contains("minecraft-ss-forensics", StringComparison.Ordinal) ||
+                lowerName.Contains("minecraftssforensics", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var cheatSig = CheatDetectionDatabase.MatchFileName(fileName);
+            bool isWiperOrMacro = WiperOrMountExeNames.Contains(lowerName);
+
+            if (cheatSig != null || isWiperOrMacro)
+            {
+                records.Add(new HistoricalArtifactRecord
+                {
+                    Source = "Windows11PCA",
+                    Path = candidatePath,
+                    Timestamp = parsedUtc,
+                    IsDeletedIndicator = isWiperOrMacro,
+                    Description = cheatSig != null
+                        ? $"PCA log ({sourceFileName}) records execution of known cheat '{cheatSig.Name}': {candidatePath}"
+                        : $"PCA log ({sourceFileName}) records execution of anti-forensic / macro / mount utility: {candidatePath}"
+                });
+            }
+        }
+    }
+
+    /// <summary>
+    /// Best-effort read-only Amcache.hve + transaction log (.LOG1/.LOG2) check.
+    /// Reports kernel-lock honestly when the live OS holds an exclusive handle to Amcache.hve.
+    /// </summary>
+    private static void ScanAmcacheReadOnlyFallback(List<HistoricalArtifactRecord> records)
+    {
+        string appCompatDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"AppCompat\Programs");
+        if (!Directory.Exists(appCompatDir)) return;
+
+        string[] hiveFiles = { "Amcache.hve", "Amcache.hve.LOG1", "Amcache.hve.LOG2" };
+        bool anyReadable = false;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string hf in hiveFiles)
+        {
+            string full = Path.Combine(appCompatDir, hf);
+            if (!File.Exists(full)) continue;
+            try
+            {
+                using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                if (fs.Length == 0) continue;
+                int cap = (int)Math.Min(fs.Length, 24 * 1024 * 1024);
+                byte[] raw = new byte[cap];
+                int read = fs.Read(raw, 0, cap);
+                if (read <= 0) continue;
+                anyReadable = true;
+
+                ScanAmcacheBytes(raw.AsSpan(0, read), hf, seen, records);
+            }
+            catch (IOException)
+            {
+                if (hf == "Amcache.hve" && !anyReadable)
+                {
+                    records.Add(new HistoricalArtifactRecord
+                    {
+                        Source = "Amcache",
+                        Path = full,
+                        HasAccessDenied = false,
+                        LimitationNote = "Amcache.hve is locked by the Windows kernel; offline hive analysis requires a volume/memory image."
+                    });
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                if (hf == "Amcache.hve")
+                {
+                    records.Add(new HistoricalArtifactRecord
+                    {
+                        Source = "Amcache",
+                        Path = full,
+                        HasAccessDenied = true,
+                        LimitationNote = "Amcache.hve requires Administrator privileges."
+                    });
+                }
+            }
+        }
+    }
+
+    public static void ScanAmcacheBytes(ReadOnlySpan<byte> raw, string sourceFileName, HashSet<string> seen, List<HistoricalArtifactRecord> records)
+    {
+        var sb = new StringBuilder(128);
+        for (int i = 0; i + 1 < raw.Length; i += 2)
+        {
+            char c = (char)(raw[i] | (raw[i + 1] << 8));
+            if (c >= 0x20 && c <= 0x7E)
+            {
+                if (sb.Length < 300) sb.Append(c);
+            }
+            else
+            {
+                if (sb.Length >= 10)
+                {
+                    string s = sb.ToString();
+                    if ((s.Contains(@":\", StringComparison.Ordinal) || s.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase)) &&
+                        (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || s.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        string fname = Path.GetFileName(s);
+                        if (!fname.Contains("minecraftssforensics", StringComparison.OrdinalIgnoreCase) && seen.Add(s))
+                        {
+                            var sig = CheatDetectionDatabase.MatchFileName(fname);
+                            if (sig != null)
+                            {
+                                records.Add(new HistoricalArtifactRecord
+                                {
+                                    Source = "Amcache",
+                                    Path = s,
+                                    Description = $"Amcache ({sourceFileName}) retains record matching known cheat '{sig.Name}': {s}"
+                                });
+                            }
+                        }
+                    }
+                }
+                sb.Clear();
+            }
         }
     }
 
@@ -642,6 +889,9 @@ public class HistoricalEvidenceScanner
         const uint FSCTL_READ_USN_JOURNAL = 0x000900bb;
         const uint USN_REASON_FILE_DELETE = 0x00000200;
         const uint USN_REASON_RENAME_OLD_NAME = 0x00001000;
+        const uint USN_REASON_BASIC_INFO_CHANGE = 0x00008000;
+        const uint USN_REASON_HARD_LINK_CHANGE = 0x00010000;
+        const uint USN_REASON_STREAM_CHANGE = 0x00200000;
 
         IntPtr queryPtr = Marshal.AllocHGlobal(Marshal.SizeOf<USN_JOURNAL_DATA_V0>());
         IntPtr readInPtr = Marshal.AllocHGlobal(Marshal.SizeOf<READ_USN_JOURNAL_DATA_V0>());
@@ -693,7 +943,7 @@ public class HistoricalEvidenceScanner
             var readParams = new READ_USN_JOURNAL_DATA_V0
             {
                 StartUsn = journal.FirstUsn,
-                ReasonMask = USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME,
+                ReasonMask = USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME | USN_REASON_BASIC_INFO_CHANGE | USN_REASON_HARD_LINK_CHANGE | USN_REASON_STREAM_CHANGE,
                 ReturnOnlyOnClose = 0,
                 Timeout = 0,
                 BytesToWaitFor = 0,
@@ -721,12 +971,15 @@ public class HistoricalEvidenceScanner
                     if (majorVer is 2 or 3)
                     {
                         int tsOff = majorVer == 3 ? 48 : 32;
+                        int reasonOff = majorVer == 3 ? 56 : 40;
                         int nameLenOff = majorVer == 3 ? 72 : 56;
                         int nameOffOff = majorVer == 3 ? 74 : 58;
 
                         long fileTime = BitConverter.ToInt64(managed, offset + tsOff);
+                        uint reasonFlags = BitConverter.ToUInt32(managed, offset + reasonOff);
                         ushort nameLen = BitConverter.ToUInt16(managed, offset + nameLenOff);
                         ushort nameOff = BitConverter.ToUInt16(managed, offset + nameOffOff);
+                        bool isDeleteOrRename = (reasonFlags & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) != 0;
 
                         if (fileTime > 0 && nameLen > 0 && offset + nameOff + nameLen <= bytesRet)
                         {
@@ -744,7 +997,7 @@ public class HistoricalEvidenceScanner
                                 name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) ||
                                 name.EndsWith(".lua", StringComparison.OrdinalIgnoreCase);
 
-                            if (isMonitoredExt && tsUtc >= burstCutoffUtc)
+                            if (isDeleteOrRename && isMonitoredExt && tsUtc >= burstCutoffUtc)
                             {
                                 relevantDeleteBurst++;
                                 if (latestBurstEventUtc == null || tsUtc > latestBurstEventUtc)
@@ -768,11 +1021,16 @@ public class HistoricalEvidenceScanner
                                     var sig = CheatDetectionDatabase.MatchFileName(name);
                                     if (sig != null)
                                     {
+                                        string tag = (reasonFlags & USN_REASON_STREAM_CHANGE) != 0 ? "ADS"
+                                            : (reasonFlags & USN_REASON_HARD_LINK_CHANGE) != 0 ? "HardLink"
+                                            : (reasonFlags & USN_REASON_BASIC_INFO_CHANGE) != 0 && !isDeleteOrRename ? "Meta/Time"
+                                            : "Del/Rename";
                                         if (latestCheatEventUtc == null || tsUtc > latestCheatEventUtc)
                                             latestCheatEventUtc = tsUtc;
-                                        if (matchedDeletedCheats.Count < 10 && !matchedDeletedCheats.Contains($"{name} ({sig.Name})"))
+                                        string entry = $"{name} ({sig.Name} [{tag}])";
+                                        if (matchedDeletedCheats.Count < 10 && !matchedDeletedCheats.Contains(entry))
                                         {
-                                            matchedDeletedCheats.Add($"{name} ({sig.Name})");
+                                            matchedDeletedCheats.Add(entry);
                                             matchedRawFileNames.Add(name);
                                         }
                                     }

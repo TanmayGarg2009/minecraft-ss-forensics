@@ -45,6 +45,8 @@ public class DiscoveredProcess
     public List<UnbackedThreadObservation> UnbackedThreads { get; set; } = new();
     public List<RenderHookObservation> RenderHooks { get; set; } = new();
     public List<string> PebUnlinkedImagePaths { get; set; } = new();
+    public List<string> ZeroedPeHeaderModules { get; set; } = new();
+    public bool HasActiveJvmAttachPipe { get; set; }
     public List<LoadedModuleInfo> LoadedModules { get; set; } = new();
     public bool HasAccessDenied { get; set; }
     public string? AccessLimitationNote { get; set; }

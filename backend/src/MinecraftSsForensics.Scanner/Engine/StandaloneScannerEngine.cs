@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.1.3",
+            ScannerVersion = "3.2.0",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -357,6 +357,37 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 try
                 {
                     // Enumerate .jar files inside mods/ up to bounded depth 3 (catches mods/1.21/, mods/.hidden/cache/, etc.)
+                    // Detect symlink/junction redirection on mods/ folder itself
+                    try
+                    {
+                        var modsDirInfo = new DirectoryInfo(inst.ModsPath);
+                        if (modsDirInfo.Exists && (modsDirInfo.Attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "MOD-SYMLINK-REDIRECT",
+                                DetectionName = $"Mods Folder Is a Symlink/Junction Redirect: {inst.Name}",
+                                FindingTitle = $"Mods Folder Is a Symlink/Junction: {inst.Name}",
+                                Category = FindingCategory.ModIntegrity,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = FindingClassification.Suspicious,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                EvidenceSource = "FileSystem:ReparsePoint",
+                                MinecraftInstanceId = inst.InstanceId,
+                                MinecraftInstanceName = inst.Name,
+                                FilePath = inst.ModsPath,
+                                Interpretation = $"Directory '{inst.ModsPath}' is a filesystem reparse point (symlink/junction), redirecting mod loading to an alternate location (potentially external/hidden/removable).",
+                                AlternativeLegitimateExplanations = "Shared modpack folder or SSD space management symlink.",
+                                WhatIsProven = "NTFS ReparsePoint attribute is set on the mods directory.",
+                                WhatIsNotProven = "Redirection alone does not prove cheat mods exist at the target."
+                            });
+                        }
+                    }
+                    catch { }
+
                     foreach (var jar in EnumerateFilesBounded(inst.ModsPath, maxDepth: 3, p => p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase), maxFiles: 400))
                     {
                         modJars.Add((Path: jar, Instance: inst));
@@ -412,7 +443,70 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 var meta = await _archiveInspector.InspectModJarAsync(jarPath, ct);
 
                 DateTimeOffset? modTime = null;
-                try { if (File.Exists(jarPath)) modTime = new DateTimeOffset(File.GetLastWriteTimeUtc(jarPath)); } catch { }
+                try
+                {
+                    if (File.Exists(jarPath))
+                    {
+                        var jarFi = new FileInfo(jarPath);
+                        modTime = new DateTimeOffset(jarFi.LastWriteTimeUtc, TimeSpan.Zero);
+
+                        if ((jarFi.Attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "MOD-SYMLINK-REDIRECT",
+                                DetectionName = $"Mod JAR Is a Symlink/Reparse Point: {fileName}",
+                                FindingTitle = $"Mod JAR Symlink Redirect: {fileName}",
+                                Category = FindingCategory.ModIntegrity,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = FindingClassification.Suspicious,
+                                Severity = Severity.High,
+                                EvidenceStrength = EvidenceStrength.Strong,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.MetadataRule,
+                                EvidenceSource = "FileSystem:ReparsePoint",
+                                MinecraftInstanceId = instanceId,
+                                MinecraftInstanceName = instanceInfo.Name,
+                                FilePath = jarPath,
+                                Interpretation = $"Mod '{fileName}' is a symlink/reparse point redirecting to another file outside standard mods/ storage.",
+                                WhatIsProven = "NTFS ReparsePoint attribute is set on this JAR file.",
+                                WhatIsNotProven = "Does not prove malicious contents without inspecting the linked target."
+                            });
+                        }
+
+                        if (jarFi.LastWriteTimeUtc > DateTime.UtcNow.AddDays(1) || jarFi.LastWriteTimeUtc.Year < 2012)
+                        {
+                            report.Findings.Add(new FindingRecord
+                            {
+                                RuleId = "FILE-TIMESTOMP-ANOMALY",
+                                DetectionName = $"Suspicious Timestomp Date on Mod JAR: {fileName}",
+                                FindingTitle = $"Anomalous File Timestamp: {fileName}",
+                                Category = FindingCategory.ModIntegrity,
+                                EvidenceCategory = EvidenceCategory.Disk,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.Certain,
+                                DetectionMethod = DetectionMethod.Heuristic,
+                                EvidenceSource = "FileSystem:Timestamps",
+                                MinecraftInstanceId = instanceId,
+                                MinecraftInstanceName = instanceInfo.Name,
+                                FilePath = jarPath,
+                                ObservedTimestamp = modTime,
+                                Interpretation = $"Mod '{fileName}' has an anomalous modification date ({ForensicTimeFormatter.FormatIstDateTime(jarFi.LastWriteTimeUtc)}), consistent with timestomping or broken archive metadata.",
+                                AlternativeLegitimateExplanations = "System clock misconfiguration or fixed-epoch reproducible build archive.",
+                                WhatIsProven = "Filesystem LastWriteTimeUtc lies before 2012 or more than 24 hours in the future.",
+                                WhatIsNotProven = "Timestamp anomaly alone does not prove cheating."
+                            });
+                        }
+
+                        if (OperatingSystem.IsWindows())
+                        {
+                            FileDiscoveryScanner.InspectHiddenAlternateDataStreams(jarFi, report.Findings);
+                        }
+                    }
+                }
+                catch { }
 
                 var extraModProps = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 if (!string.IsNullOrEmpty(meta.LauncherSourceUrl))
@@ -968,6 +1062,17 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             }
 
             ScanJvmCrashLogs(accessibleInstallations, report);
+            ScanRotatedLogGzHistory(accessibleInstallations, report);
+
+            var svcMemLimitations = new List<string>();
+            var svcMemFindings = ServiceMemoryForensics.ScanLiveServices(svcMemLimitations);
+            report.Findings.AddRange(svcMemFindings);
+            foreach (var lim in svcMemLimitations)
+            {
+                if (!report.TechnicalLimitations.Contains(lim))
+                    report.TechnicalLimitations.Add(lim);
+            }
+
             foreach (var proc in processes)
             {
                 report.RunningProcesses.Add(new ProcessTelemetryItem
@@ -1949,6 +2054,60 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         });
                     }
 
+                    // Check PEB loaded non-system modules with wiped 64-byte DOS headers (anti-dump stealth)
+                    foreach (var zeroMod in proc.ZeroedPeHeaderModules)
+                    {
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-ZEROED-PE-HEADER",
+                            DetectionName = $"Loaded Module Has Wiped PE Header in {proc.ProcessName}: {Path.GetFileName(zeroMod)}",
+                            FindingTitle = $"Wiped PE Header in Loaded Module: {Path.GetFileName(zeroMod)}",
+                            Category = FindingCategory.ProcessInjection,
+                            EvidenceCategory = EvidenceCategory.Injected,
+                            Classification = FindingClassification.ConfirmedCheatArtifact,
+                            Severity = Severity.Critical,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            SoftwareState = SoftwareEvidenceState.SoftwareInteractingWithMinecraft,
+                            ExecutionState = ExecutionEvidenceState.ProcessLoadedModule,
+                            EvidenceSource = "ReadProcessMemory:ModuleHeader",
+                            FilePath = zeroMod,
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"The first 64 bytes of loaded module '{zeroMod}' inside PID {proc.ProcessId} are completely zeroed (0x00), a classic anti-dump technique used by ghost clients/injectors.",
+                            WhatIsProven = "Live module base address holds all-zero bytes instead of a valid MZ DOS header.",
+                            WhatIsNotProven = "Header wiping alone does not identify the client brand without string/disk correlation."
+                        });
+                    }
+
+                    // Active JVM Attach API listener pipe (dynamic VirtualMachine.attach / JVMTI agent)
+                    if (proc.HasActiveJvmAttachPipe)
+                    {
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "PROC-JVM-ATTACH-ACTIVE",
+                            DetectionName = $"Dynamic JVM Attach API Listener Active on {proc.ProcessName} (PID {proc.ProcessId})",
+                            FindingTitle = $"JVM Attach API Active (PID {proc.ProcessId})",
+                            Category = FindingCategory.JvmEnvironment,
+                            EvidenceCategory = EvidenceCategory.JvmEnvironment,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            EvidenceSource = @"Windows:NamedPipes\javatool",
+                            ProcessId = proc.ProcessId,
+                            ProcessName = proc.ProcessName,
+                            IsInScanWindow = true,
+                            Interpretation = $"HotSpot AttachListener pipe is active for running Minecraft PID {proc.ProcessId}. Dynamic agents can attach post-launch via VirtualMachine.attach() without appearing in launch arguments.",
+                            AlternativeLegitimateExplanations = "Developer profiler (VisualVM, JFR, JConsole, IntelliJ debugger) attached to this JVM.",
+                            WhatIsProven = "Active JVM Attach API named pipe was present at scan time.",
+                            WhatIsNotProven = "Does not establish malicious agent attachment without module/memory corroboration."
+                        });
+                    }
+
                     // Active-session check for 0-byte wiped latest.log while javaw.exe is actively running
                     if (!string.IsNullOrWhiteSpace(proc.GameDirectory) &&
                         proc.StartTime.HasValue &&
@@ -2124,23 +2283,86 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         });
                     }
                 }
-                else if ((string.Equals(hr.Source, "WindowsBAM", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(hr.Source, "WindowsDAM", StringComparison.OrdinalIgnoreCase)) &&
-                         !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description) &&
-                         hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase))
+                else if (string.Equals(hr.Source, "Windows11PCA", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
                 {
+                    bool isWiper = hr.IsDeletedIndicator;
                     DateTimeOffset? obsTs = hr.Timestamp.HasValue
                         ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
                         : null;
                     report.Findings.Add(new FindingRecord
                     {
-                        RuleId = "EXEC-BAM-CHEAT",
-                        DetectionName = $"Windows BAM Execution Record: {Path.GetFileName(hr.Path)}",
-                        FindingTitle = $"BAM Kernel Execution Record: {Path.GetFileName(hr.Path)}",
+                        RuleId = isWiper ? "EXEC-ANTIFORENSIC-TOOL-RUN" : "EXEC-PCA-LOG-CHEAT",
+                        DetectionName = isWiper
+                            ? $"Windows 11 PCA Log Records Evasion/Macro/Mount Utility: {Path.GetFileName(hr.Path)}"
+                            : $"Windows 11 PCA Log Records Cheat Execution: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = isWiper
+                            ? $"PCA Log Utility Run: {Path.GetFileName(hr.Path)}"
+                            : $"PCA Log Cheat Execution: {Path.GetFileName(hr.Path)}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = isWiper ? FindingClassification.NeedsReview : FindingClassification.ConfirmedCheatArtifact,
+                        Severity = isWiper ? Severity.High : Severity.Critical,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                        EvidenceSource = "Windows11PCA",
+                        FilePath = hr.Path,
+                        ObservedTimestamp = obsTs,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description + (obsTs.HasValue ? $" (Logged: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
+                        AlternativeLegitimateExplanations = isWiper
+                            ? "Manual administrative maintenance or disk/archive utility."
+                            : "Historical execution prior to scan.",
+                        WhatIsProven = "Windows 11 Program Compatibility Assistant text log recorded execution path.",
+                        WhatIsNotProven = "Does not establish active injection if the game was closed during scan."
+                    });
+                }
+                else if (string.Equals(hr.Source, "Amcache", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = "EXEC-AMCACHE-CHEAT",
+                        DetectionName = $"Windows Amcache Retains Cheat Artifact: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = $"Amcache Cheat Artifact: {Path.GetFileName(hr.Path)}",
                         Category = FindingCategory.ExecutionArtifacts,
                         EvidenceCategory = EvidenceCategory.Historical,
                         Classification = FindingClassification.ConfirmedCheatArtifact,
                         Severity = Severity.Critical,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                        EvidenceSource = "WindowsAmcache",
+                        FilePath = hr.Path,
+                        IsInScanWindow = false,
+                        Interpretation = hr.Description,
+                        WhatIsProven = "Amcache hive/transaction log preserved the matched binary path.",
+                        WhatIsNotProven = "Does not establish exact match-time execution without correlated timestamp."
+                    });
+                }
+                else if ((string.Equals(hr.Source, "WindowsBAM", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(hr.Source, "WindowsDAM", StringComparison.OrdinalIgnoreCase)) &&
+                         !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description) &&
+                         (hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase) || hr.IsDeletedIndicator))
+                {
+                    bool isCheat = hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase);
+                    DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                        ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                        : null;
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = isCheat ? "EXEC-BAM-CHEAT" : "EXEC-ANTIFORENSIC-TOOL-RUN",
+                        DetectionName = isCheat
+                            ? $"Windows BAM Execution Record: {Path.GetFileName(hr.Path)}"
+                            : $"Windows BAM Evasion/Macro/Mount Utility Run: {Path.GetFileName(hr.Path)}",
+                        FindingTitle = isCheat
+                            ? $"BAM Kernel Execution Record: {Path.GetFileName(hr.Path)}"
+                            : $"BAM Utility Run: {Path.GetFileName(hr.Path)}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = isCheat ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
+                        Severity = isCheat ? Severity.Critical : Severity.High,
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.Certain,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -3757,6 +3979,91 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             .OrderByDescending(e => e.Timestamp)
             .Take(35)
             .ToList();
+    }
+
+    /// <summary>
+    /// Scans up to 10 recent rotated .log.gz archives (last 10 days) per profile to catch
+    /// cheaters who restart Minecraft to push cheat load lines out of latest.log.
+    /// </summary>
+    private static void ScanRotatedLogGzHistory(List<DiscoveredInstallation> installations, StandaloneReport report)
+    {
+        DateTime cutoffUtc = DateTime.UtcNow.AddDays(-10);
+        var seenHits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var inst in installations)
+        {
+            if (string.IsNullOrWhiteSpace(inst.LogsPath) || !Directory.Exists(inst.LogsPath))
+                continue;
+
+            try
+            {
+                var gzFiles = new DirectoryInfo(inst.LogsPath)
+                    .GetFiles("*.log.gz", SearchOption.TopDirectoryOnly)
+                    .Where(f => f.LastWriteTimeUtc >= cutoffUtc && f.Length > 0 && f.Length <= 4 * 1024 * 1024)
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Take(10);
+
+                foreach (var gz in gzFiles)
+                {
+                    try
+                    {
+                        using var fs = new FileStream(gz.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        using var gzs = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionMode.Decompress);
+                        using var sr = new StreamReader(gzs, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+
+                        int linesRead = 0;
+                        int bytesRead = 0;
+                        string? line;
+                        while ((line = sr.ReadLine()) != null && linesRead++ < 8000 && bytesRead < 2 * 1024 * 1024)
+                        {
+                            bytesRead += line.Length;
+                            bool isChat = line.Contains("[CHAT]", StringComparison.OrdinalIgnoreCase) ||
+                                          line.Contains("joined the game", StringComparison.OrdinalIgnoreCase) ||
+                                          line.Contains("left the game", StringComparison.OrdinalIgnoreCase) ||
+                                          line.Contains("anticheat", StringComparison.OrdinalIgnoreCase) ||
+                                          line.Contains("]: <", StringComparison.OrdinalIgnoreCase);
+                            if (isChat) continue;
+
+                            string? hiSpec = CheatDetectionDatabase.HighSpecificityMemoryIndicators.FirstOrDefault(tok =>
+                                (tok.Contains('/') || tok.Contains('.') || tok.Contains('_')) &&
+                                line.Contains(tok, StringComparison.OrdinalIgnoreCase));
+                            if (hiSpec != null)
+                            {
+                                string key = $"{inst.InstanceId}:{gz.Name}:{hiSpec}";
+                                if (seenHits.Add(key) && seenHits.Count <= 8)
+                                {
+                                    report.Findings.Add(new FindingRecord
+                                    {
+                                        RuleId = "CHEAT-LOGGZ-HISTORY",
+                                        DetectionName = $"Rotated Minecraft Log Archive Matches Cheat ({hiSpec}): {gz.Name}",
+                                        FindingTitle = $"Rotated Log Archive Match: {hiSpec}",
+                                        Category = FindingCategory.CheatArtifact,
+                                        EvidenceCategory = EvidenceCategory.Historical,
+                                        Classification = FindingClassification.ConfirmedCheatArtifact,
+                                        Severity = Severity.Critical,
+                                        EvidenceStrength = EvidenceStrength.Strong,
+                                        Confidence = ConfidenceLevel.High,
+                                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                        SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                                        EvidenceSource = "MinecraftLogArchive (.log.gz)",
+                                        MinecraftInstanceId = inst.InstanceId,
+                                        MinecraftInstanceName = inst.Name,
+                                        FilePath = gz.FullName,
+                                        ObservedTimestamp = new DateTimeOffset(gz.LastWriteTimeUtc, TimeSpan.Zero),
+                                        Interpretation = $"Non-chat line in rotated Minecraft log '{gz.Name}' ({ForensicTimeFormatter.FormatIstDateTime(gz.LastWriteTimeUtc)}) references '{hiSpec}'. Restarting Minecraft rotates latest.log into .log.gz.",
+                                        AlternativeLegitimateExplanations = "Stacktrace or modpack error message mentioning the token.",
+                                        WhatIsProven = $"Compressed log archive '{gz.Name}' records non-chat indicator '{hiSpec}'.",
+                                        WhatIsNotProven = "Historical log archive reflects a previous session, not necessarily the live match."
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
     }
 
     public static void InspectLatestLogNonChatCheatTraces(

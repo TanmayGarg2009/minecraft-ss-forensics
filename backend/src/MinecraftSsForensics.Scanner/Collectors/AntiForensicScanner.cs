@@ -57,6 +57,7 @@ public class AntiForensicScanner
         CheckWinRarNonArchiveHistory(findings);
         CheckDisallowedCertificates(findings);
         CheckDefenderExclusions(findings, limitations);
+        KernelAndPersistenceScanner.RunAll(findings, limitations);
 
         outcomes.Add(CollectionOutcome.Succeeded("AntiForensicScanner", findings.Count, TimeSpan.Zero, limitations));
         return findings;
@@ -207,7 +208,7 @@ public class AntiForensicScanner
         QueryRecentEventLog("System", "*[System[(EventID=104)]]", "ANTIFORENSIC-EVENTLOG-CLEARED", "System Event Log Cleared (Event ID 104)", findings, limitations);
         QueryRecentEventLog("Security", "*[System[(EventID=1102)]]", "ANTIFORENSIC-AUDITLOG-CLEARED", "Security Audit Log Cleared (Event ID 1102)", findings, limitations);
         QuerySystemTimeChangeEvents(findings, limitations);
-        QueryRecentEventLog("Application", "*[System[(EventID=3079)]]", "ANTIFORENSIC-USN-DELETED", "NTFS USN Journal Deletion Event (Event ID 3079)", findings, limitations);
+        QueryRecentEventLog("Microsoft-Windows-Ntfs/Operational", "*[System[(EventID=3079)]]", "ANTIFORENSIC-USN-DELETED", "NTFS USN Journal Deletion Event (Event ID 3079)", findings, limitations);
     }
 
     private static void QueryRecentEventLog(
