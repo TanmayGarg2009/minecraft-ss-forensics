@@ -183,6 +183,30 @@ public class SafeArchiveInspector : ISafeArchiveInspector
                 metadata.Loader = "Vanilla / Plain JAR";
             }
 
+            if (fabricEntry != null && (archive.GetEntry("plugin.yml") != null || archive.GetEntry("paper-plugin.yml") != null))
+            {
+                AddUnique(metadata.SuspiciousNotes, "JAR contains both fabric.mod.json and server plugin manifest (plugin.yml/paper-plugin.yml) — dual-loader disguise or hybrid archive.");
+            }
+            if (fabricEntry != null && (forgeEntry != null || neoForgeEntry != null))
+            {
+                try
+                {
+                    var fm = new ModMetadata();
+                    ParseFabricModJson(await ReadEntryTextAsync(fabricEntry, cancellationToken), fm);
+                    var other = new ModMetadata();
+                    var otherEntry = neoForgeEntry ?? forgeEntry!;
+                    ParseModsToml(await ReadEntryTextAsync(otherEntry, cancellationToken), other, "Forge");
+                    string normF = (fm.ModId ?? string.Empty).Replace("-", "").Replace("_", "");
+                    string normO = (other.ModId ?? string.Empty).Replace("-", "").Replace("_", "");
+                    if (!string.IsNullOrEmpty(normF) && !string.IsNullOrEmpty(normO) &&
+                        !string.Equals(normF, normO, StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddUnique(metadata.SuspiciousNotes, $"Metadata mismatch: fabric.mod.json declares modId '{fm.ModId}' while {otherEntry.FullName} declares '{other.ModId}'.");
+                    }
+                }
+                catch { }
+            }
+
             if (jarJarEntry != null && jarJarEntry.Length <= MaxMetadataReadBytes)
             {
                 CollectDeclaredNestedJarPaths(await ReadEntryTextAsync(jarJarEntry, cancellationToken), declaredNestedJars);

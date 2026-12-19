@@ -33,7 +33,8 @@ public class AntiForensicScanner
 
     public List<FindingRecord> ScanAntiForensicIndicators(
         out List<CollectionOutcome> outcomes,
-        out List<string> limitations)
+        out List<string> limitations,
+        DateTimeOffset? latestJavawStartUtc = null)
     {
         var findings = new List<FindingRecord>();
         outcomes = new List<CollectionOutcome>();
@@ -47,7 +48,8 @@ public class AntiForensicScanner
 
         CheckPrefetchParameters(findings, limitations);
         CheckReadOnlyPrefetchFiles(findings, limitations);
-        CheckCriticalTelemetryServices(findings, limitations);
+        CheckTempFolderCleared(findings);
+        CheckCriticalTelemetryServices(findings, limitations, latestJavawStartUtc);
         CheckEventLogs(findings, outcomes, limitations);
         CheckIfeoHooks(findings, limitations);
         CheckRegistryRestrictions(findings);
@@ -167,6 +169,35 @@ public class AntiForensicScanner
                         WhatIsProven = "Prefetch folder currently contains 0 .pf files.",
                         WhatIsNotProven = "Absence of Prefetch files alone does not prove deliberate wiping of cheat traces.",
                         RecommendedReview = "Check Security Event Log 1102 / System 104 / PowerShell history."
+                    });
+                }
+            }
+
+            if (totalPfCount > 0 && totalPfCount < 15 && Environment.TickCount64 > 3_600_000)
+            {
+                DateTime pfDirWriteUtc = Directory.GetLastWriteTimeUtc(pfDir);
+                if ((DateTime.UtcNow - pfDirWriteUtc).TotalMinutes <= 30)
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "ANTIFORENSIC-PREFETCH-SPARSIFIED",
+                        DetectionName = $"Windows Prefetch Folder Sparsely Populated ({totalPfCount} .pf files, recently modified)",
+                        FindingTitle = $"Prefetch Folder Recently Cleared ({totalPfCount} files)",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.Medium,
+                        EvidenceStrength = EvidenceStrength.Moderate,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "FileSystem:Prefetch",
+                        FilePath = pfDir,
+                        ObservedTimestamp = new DateTimeOffset(pfDirWriteUtc, TimeSpan.Zero),
+                        Interpretation = $"C:\\Windows\\Prefetch contains only {totalPfCount} .pf file(s) despite >1 hour of uptime and was modified at {ForensicTimeFormatter.FormatIstDateTime(pfDirWriteUtc)}.",
+                        WhyItMatters = "Normal Windows PCs hold 100-300+ Prefetch files; sudden drops right before a screenshare often indicate selective or full Prefetch clearing.",
+                        AlternativeLegitimateExplanations = "Disk cleanup utility (e.g., CCleaner/BleachBit) or Windows feature update.",
+                        WhatIsProven = $"Prefetch currently has {totalPfCount} .pf files and directory LastWriteTimeUtc={ForensicTimeFormatter.FormatIstDateTime(pfDirWriteUtc)}.",
+                        WhatIsNotProven = "Does not identify which specific .pf files were removed."
                     });
                 }
             }
@@ -898,11 +929,159 @@ public class AntiForensicScanner
         }
     }
 
-    internal static void CheckCriticalTelemetryServices(List<FindingRecord> findings, List<string> limitations)
+    internal static void CheckTempFolderCleared(List<FindingRecord> findings)
+    {
+        try
+        {
+            string tempDir = Path.GetTempPath();
+            if (string.IsNullOrWhiteSpace(tempDir) || !Directory.Exists(tempDir)) return;
+
+            DateTime lastWriteUtc = Directory.GetLastWriteTimeUtc(tempDir);
+            if ((DateTime.UtcNow - lastWriteUtc).TotalMinutes > 30) return;
+
+            int entryCount = 0;
+            foreach (var _ in Directory.EnumerateFileSystemEntries(tempDir))
+            {
+                if (++entryCount >= 5) break;
+            }
+
+            if (entryCount < 5 && Environment.TickCount64 > 1_800_000)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-TEMP-CLEARED",
+                    DetectionName = $"User %TEMP% Directory Recently Cleared ({entryCount} items left)",
+                    FindingTitle = $"%TEMP% Folder Recently Cleared ({entryCount} items)",
+                    Category = FindingCategory.ExecutionArtifacts,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "FileSystem:Temp",
+                    FilePath = tempDir,
+                    ObservedTimestamp = new DateTimeOffset(lastWriteUtc, TimeSpan.Zero),
+                    Interpretation = $"User %TEMP% contains only {entryCount} item(s) and was modified at {ForensicTimeFormatter.FormatIstDateTime(lastWriteUtc)}.",
+                    WhyItMatters = "Injectors and loaders commonly extract temporary DLLs into %TEMP%; clearing it right before a scan can hide extracted payloads.",
+                    AlternativeLegitimateExplanations = "Windows Storage Sense, Disk Cleanup, or routine manual cache clearing.",
+                    WhatIsProven = $"%TEMP% currently has {entryCount} entries with a recent directory modification timestamp.",
+                    WhatIsNotProven = "Clearing %TEMP% alone does not prove cheating."
+                });
+            }
+        }
+        catch { }
+    }
+
+    public static FindingRecord? EvaluateServiceRestart(
+        string serviceName,
+        DateTimeOffset serviceStartUtc,
+        DateTimeOffset osBootUtc,
+        DateTimeOffset? latestJavawStartUtc,
+        DateTimeOffset scanTimeUtc)
+    {
+        bool isCoreService =
+            serviceName.Equals("DPS", StringComparison.OrdinalIgnoreCase) ||
+            serviceName.Equals("SysMain", StringComparison.OrdinalIgnoreCase) ||
+            serviceName.Equals("PcaSvc", StringComparison.OrdinalIgnoreCase) ||
+            serviceName.Equals("EventLog", StringComparison.OrdinalIgnoreCase);
+
+        // Windows Fast Startup calibration: ignore boot-time starts and old restarts (>30 min before scan and before javaw)
+        if (serviceStartUtc <= osBootUtc.AddMinutes(5))
+            return null;
+
+        bool restartedAfterJavaw = latestJavawStartUtc.HasValue && serviceStartUtc > latestJavawStartUtc.Value.AddSeconds(15);
+        double minsBeforeScan = (scanTimeUtc - serviceStartUtc).TotalMinutes;
+        bool restartedWithin30Min = minsBeforeScan <= 30.0 && minsBeforeScan >= -0.2;
+
+        if (!restartedAfterJavaw && !restartedWithin30Min)
+            return null;
+
+        string triggerReason = restartedAfterJavaw && restartedWithin30Min
+            ? "both after javaw.exe started and within 30 minutes of scan"
+            : restartedAfterJavaw
+                ? "after javaw.exe started"
+                : $"within {Math.Max(0, minsBeforeScan):F0} minute(s) before scan";
+
+        if (isCoreService)
+        {
+            return new FindingRecord
+            {
+                RuleId = "ANTIFORENSIC-SERVICE-RESTARTED",
+                DetectionName = $"Forensic Service Restarted Recently: {serviceName}",
+                FindingTitle = $"Service Restarted: {serviceName}",
+                Category = FindingCategory.ExecutionArtifacts,
+                EvidenceCategory = EvidenceCategory.Historical,
+                Classification = FindingClassification.StrongIndicator,
+                Severity = Severity.High,
+                EvidenceStrength = EvidenceStrength.Strong,
+                Confidence = ConfidenceLevel.High,
+                DetectionMethod = DetectionMethod.RuntimeObservation,
+                EvidenceSource = "ServiceControlManager",
+                ObservedTimestamp = serviceStartUtc,
+                Interpretation = $"Core forensic service '{serviceName}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}; OS boot {ForensicTimeFormatter.FormatIstDateTime(osBootUtc)}). Restarting DPS/PcaSvc/SysMain/EventLog flushes in-memory execution caches.",
+                WhyItMatters = "Restarting core Windows telemetry services after launching Minecraft or shortly before a screenshare clears volatile RAM traces (such as DPS and PcaSvc caches).",
+                AlternativeLegitimateExplanations = "Windows Update, crash recovery, or Windows Fast Startup resume anomaly.",
+                WhatIsProven = $"Service host process for '{serviceName}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
+                WhatIsNotProven = "Service restart alone does not establish intentional tampering without corroborating evidence.",
+                RecommendedReview = "Correlate restart timestamp with Event Log clears (104/1102), USN deletions, and PowerShell history."
+            };
+        }
+
+        // Guardrail #4: DiagTrack / DusmSvc stay Low/Informational unless paired with other tampering.
+        return new FindingRecord
+        {
+            RuleId = "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED",
+            DetectionName = $"Secondary Telemetry Service Restarted: {serviceName}",
+            FindingTitle = $"Secondary Service Restarted: {serviceName}",
+            Category = FindingCategory.ExecutionArtifacts,
+            EvidenceCategory = EvidenceCategory.Historical,
+            Classification = FindingClassification.Informational,
+            Severity = Severity.Low,
+            EvidenceStrength = EvidenceStrength.Weak,
+            Confidence = ConfidenceLevel.High,
+            DetectionMethod = DetectionMethod.RuntimeObservation,
+            EvidenceSource = "ServiceControlManager",
+            ObservedTimestamp = serviceStartUtc,
+            Interpretation = $"Secondary telemetry service '{serviceName}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}). Informational only unless paired with other tampering.",
+            WhyItMatters = "Some clean-up scripts restart DiagTrack or DusmSvc alongside core services, though Windows also restarts them routinely.",
+            AlternativeLegitimateExplanations = "Normal Windows background service recycling or Fast Startup resume.",
+            WhatIsProven = $"Service host process for '{serviceName}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
+            WhatIsNotProven = "Does not indicate cheating or deliberate log wiping by itself."
+        };
+    }
+
+    private static DateTimeOffset GetApproximateOsBootUtc()
+    {
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem");
+            foreach (System.Management.ManagementObject obj in searcher.Get())
+            {
+                string? raw = obj["LastBootUpTime"]?.ToString();
+                if (!string.IsNullOrEmpty(raw))
+                {
+                    DateTime dt = System.Management.ManagementDateTimeConverter.ToDateTime(raw).ToUniversalTime();
+                    return new DateTimeOffset(dt, TimeSpan.Zero);
+                }
+            }
+        }
+        catch { }
+
+        return DateTimeOffset.UtcNow.AddMilliseconds(-Environment.TickCount64);
+    }
+
+    internal static void CheckCriticalTelemetryServices(
+        List<FindingRecord> findings,
+        List<string> limitations,
+        DateTimeOffset? latestJavawStartUtc = null)
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        string[] services = { "SysMain", "EventLog", "DPS", "PcaSvc" };
+        string[] services = { "SysMain", "EventLog", "DPS", "PcaSvc", "DiagTrack", "DusmSvc" };
+        DateTimeOffset bootUtc = GetApproximateOsBootUtc();
+        DateTimeOffset scanTimeUtc = DateTimeOffset.UtcNow;
+
         IntPtr scm = OpenSCManagerW(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
         if (scm == IntPtr.Zero)
         {
@@ -925,6 +1104,8 @@ public class AntiForensicScanner
                     {
                         if (status.dwCurrentState == 1 /* SERVICE_STOPPED */)
                         {
+                            bool isSecondary = svcName.Equals("DiagTrack", StringComparison.OrdinalIgnoreCase) ||
+                                               svcName.Equals("DusmSvc", StringComparison.OrdinalIgnoreCase);
                             bool criticalEvent = svcName.Equals("EventLog", StringComparison.OrdinalIgnoreCase);
                             findings.Add(new FindingRecord
                             {
@@ -933,18 +1114,34 @@ public class AntiForensicScanner
                                 FindingTitle = $"Windows Forensic Telemetry Service Stopped: {svcName}",
                                 Category = FindingCategory.ExecutionArtifacts,
                                 EvidenceCategory = EvidenceCategory.Historical,
-                                Classification = criticalEvent ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
-                                Severity = criticalEvent ? Severity.High : Severity.Medium,
+                                Classification = criticalEvent ? FindingClassification.StrongIndicator : (isSecondary ? FindingClassification.Informational : FindingClassification.NeedsReview),
+                                Severity = criticalEvent ? Severity.High : (isSecondary ? Severity.Low : Severity.Medium),
                                 EvidenceStrength = criticalEvent ? EvidenceStrength.Strong : EvidenceStrength.Weak,
                                 Confidence = ConfidenceLevel.Certain,
                                 DetectionMethod = DetectionMethod.RuntimeObservation,
                                 EvidenceSource = "ServiceControlManager",
                                 Interpretation = $"Windows service '{svcName}' is currently STOPPED (dwCurrentState=1). Stopped SysMain disables Prefetch recording; stopped PcaSvc/DPS/EventLog limits execution logs.",
-                                AlternativeLegitimateExplanations = "Windows debloat/gaming optimization scripts frequently stop SysMain (Superfetch) and DPS.",
+                                AlternativeLegitimateExplanations = "Windows debloat/gaming optimization scripts frequently stop SysMain (Superfetch), DiagTrack, and DPS.",
                                 WhatIsProven = $"Service '{svcName}' is in SERVICE_STOPPED state at scan time.",
-                                WhatIsNotProven = "A stopped SysMain or DPS service does NOT prove cheat execution or deliberate tampering.",
+                                WhatIsNotProven = "A stopped telemetry service does NOT prove cheat execution or deliberate tampering.",
                                 RecommendedReview = "Check PowerShell history and Startup/Services start type for intentional disabling."
                             });
+                        }
+                        else if (status.dwCurrentState == 4 /* SERVICE_RUNNING */ && status.dwProcessId > 0)
+                        {
+                            try
+                            {
+                                using var p = System.Diagnostics.Process.GetProcessById((int)status.dwProcessId);
+                                DateTimeOffset svcStartUtc = new DateTimeOffset(p.StartTime.ToUniversalTime(), TimeSpan.Zero);
+                                var restartFinding = EvaluateServiceRestart(svcName, svcStartUtc, bootUtc, latestJavawStartUtc, scanTimeUtc);
+                                if (restartFinding != null)
+                                    findings.Add(restartFinding);
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                limitations.Add($"Service '{svcName}' process start time requires Administrator privileges.");
+                            }
+                            catch { }
                         }
                     }
                 }

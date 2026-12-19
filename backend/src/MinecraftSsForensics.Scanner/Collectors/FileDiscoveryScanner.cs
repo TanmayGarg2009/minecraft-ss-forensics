@@ -40,10 +40,24 @@ public class FileDiscoveryScanner
         _archiveInspector = archiveInspector ?? new SafeArchiveInspector();
     }
 
+    private const FileAttributes RecallOnDataAccessAttribute = (FileAttributes)0x00400000;
+    private const FileAttributes RecallOnOpenAttribute = (FileAttributes)0x00040000;
+    private const long MaxDiscoverFilesBudgetMs = 12_000;
+
     public List<DiscoveredFileItem> DiscoverFiles(out List<FindingRecord> findings)
+    {
+        return DiscoverFiles(out findings, out _, progressCallback: null);
+    }
+
+    public List<DiscoveredFileItem> DiscoverFiles(
+        out List<FindingRecord> findings,
+        out List<string> notes,
+        Action<int, int, string>? progressCallback = null)
     {
         var items = new List<DiscoveredFileItem>();
         findings = new List<FindingRecord>();
+        notes = new List<string>();
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
 
         var targetFolders = new List<(string Path, int Depth)>();
 
@@ -96,12 +110,22 @@ public class FileDiscoveryScanner
         int jarBudget = 80;
         int scriptBudget = 80;
         int disguisedBudget = 150;
+        var seenJars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var distinctFolders = targetFolders.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToList();
 
-        foreach (var folder in targetFolders.DistinctBy(x => x.Path, StringComparer.OrdinalIgnoreCase))
+        for (int idx = 0; idx < distinctFolders.Count; idx++)
         {
+            if (totalSw.ElapsedMilliseconds >= MaxDiscoverFilesBudgetMs)
+            {
+                notes.Add($"Staging file discovery stopped after {totalSw.ElapsedMilliseconds / 1000.0:F1}s safety budget ({idx}/{distinctFolders.Count} roots completed).");
+                break;
+            }
+
+            var folder = distinctFolders[idx];
+            progressCallback?.Invoke(idx, Math.Max(1, distinctFolders.Count), Path.GetFileName(folder.Path.TrimEnd('\\')));
             try
             {
-                ScanDirectoryRecursive(folder.Path, items, findings, currentDepth: 0, maxDepth: folder.Depth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
+                ScanDirectoryRecursive(folder.Path, items, findings, currentDepth: 0, maxDepth: folder.Depth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget, seenJars, totalSw);
             }
             catch (UnauthorizedAccessException)
             {
@@ -114,6 +138,7 @@ public class FileDiscoveryScanner
         }
 
         // Check Recycle Bin across all fixed drives
+        progressCallback?.Invoke(distinctFolders.Count, Math.Max(1, distinctFolders.Count), "$Recycle.Bin");
         ScanRecycleBin(items, findings);
 
         // Check well-known orphaned cheat client configuration folders (non-execution historical remnants)
@@ -137,8 +162,66 @@ public class FileDiscoveryScanner
         int jarBudget = 60;
         int scriptBudget = 60;
         int disguisedBudget = 120;
-        ScanDirectoryRecursive(directory, items, findings, currentDepth: 0, maxDepth: maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
+        var seenJars = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        ScanDirectoryRecursive(directory, items, findings, currentDepth: 0, maxDepth: maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget, seenJars, sw);
         return items;
+    }
+
+    private static bool IsCloudOnlyPlaceholder(FileAttributes attrs) =>
+        (attrs & (FileAttributes.Offline | RecallOnDataAccessAttribute | RecallOnOpenAttribute)) != 0;
+
+    /// <summary>
+    /// Fast central-directory check (&lt;5 ms) to detect pure Bukkit/Paper/Spigot server plugin JARs
+    /// that contain no Fabric/Forge metadata and no cheat-matching entry names, preventing multi-second
+    /// full bytecode decompression of shaded 10-20 MB server plugins on Desktop/Downloads.
+    /// </summary>
+    private static bool ShouldSkipHeavyServerPluginDecompression(string jarPath, bool fileNameMatchedCheat)
+    {
+        if (fileNameMatchedCheat) return false;
+        try
+        {
+            var fi = new FileInfo(jarPath);
+            // Tiny plugin JARs (<2 MB) inspect in milliseconds; only skip heavy bytecode decompression on large shaded server plugins.
+            if (fi.Length < 2 * 1024 * 1024) return false;
+
+            using var fs = new FileStream(jarPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var zip = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
+            bool hasServerManifest = false;
+            bool hasClientModManifest = false;
+            foreach (var entry in zip.Entries)
+            {
+                string n = entry.FullName;
+                if (n.Equals("plugin.yml", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("paper-plugin.yml", StringComparison.OrdinalIgnoreCase) ||
+                    n.Equals("bungee.yml", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasServerManifest = true;
+                }
+                else if (n.Equals("fabric.mod.json", StringComparison.OrdinalIgnoreCase) ||
+                         n.Equals("META-INF/mods.toml", StringComparison.OrdinalIgnoreCase) ||
+                         n.Equals("META-INF/neoforge.mods.toml", StringComparison.OrdinalIgnoreCase) ||
+                         n.Equals("mcmod.info", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasClientModManifest = true;
+                }
+                else if (n.EndsWith(".class", StringComparison.OrdinalIgnoreCase) &&
+                         CheatDetectionDatabase.MatchClassOrPackage(n) != null)
+                {
+                    return false; // Always run full inspection if any class name matches a known cheat
+                }
+                else if (n.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                         n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false; // Never skip JARs carrying native binaries
+                }
+            }
+            return hasServerManifest && !hasClientModManifest;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void ScanDirectoryRecursive(
@@ -150,15 +233,19 @@ public class FileDiscoveryScanner
         ref int peBudget,
         ref int jarBudget,
         ref int scriptBudget,
-        ref int disguisedBudget)
+        ref int disguisedBudget,
+        HashSet<string> seenJars,
+        System.Diagnostics.Stopwatch totalSw)
     {
-        if (currentDepth > maxDepth || !Directory.Exists(currentDir)) return;
+        if (currentDepth > maxDepth || !Directory.Exists(currentDir) || totalSw.ElapsedMilliseconds >= MaxDiscoverFilesBudgetMs) return;
 
         try
         {
             var dirInfo = new DirectoryInfo(currentDir);
             foreach (var file in dirInfo.GetFiles("*.*", SearchOption.TopDirectoryOnly))
             {
+                if (totalSw.ElapsedMilliseconds >= MaxDiscoverFilesBudgetMs) break;
+                if (IsCloudOnlyPlaceholder(file.Attributes)) continue;
                 string ext = file.Extension.ToLowerInvariant();
                 bool isScript = ext is ".ps1" or ".hta" or ".bat" or ".cmd" or ".vbs" or ".ahk" or ".lua";
                 bool isBinary = ext is ".jar" or ".exe" or ".dll";
@@ -320,6 +407,13 @@ public class FileDiscoveryScanner
                 // Deep staged JAR bytecode inspection (especially catches renamed cheat JARs in Downloads/Temp)
                 if (ext == ".jar" && jarBudget > 0 && file.Length <= 20 * 1024 * 1024)
                 {
+                    string dedupKey = $"{file.Name}:{file.Length}:{file.LastWriteTimeUtc.Ticks}";
+                    if (!seenJars.Add(dedupKey) || ShouldSkipHeavyServerPluginDecompression(file.FullName, sig != null))
+                    {
+                        if (OperatingSystem.IsWindows())
+                            InspectHiddenAlternateDataStreams(file, findings);
+                        continue;
+                    }
                     jarBudget--;
                     try
                     {
@@ -496,6 +590,36 @@ public class FileDiscoveryScanner
                                         RecommendedReview = "Check Prefetch/BAM and verify file provenance."
                                     });
                                 }
+                                else if (ext == ".exe" && file.Length <= 10 * 1024 * 1024 && IsCompiledAutoHotkeyExecutable(file.FullName))
+                                {
+                                    TryHashFile();
+                                    bool modifiedRecently = (DateTime.UtcNow - file.LastWriteTimeUtc).TotalHours <= 2.0;
+                                    findings.Add(new FindingRecord
+                                    {
+                                        RuleId = "MACRO-COMPILED-AHK",
+                                        DetectionName = $"Compiled AutoHotkey Binary in Staging Folder: {file.Name}",
+                                        FindingTitle = $"Compiled AutoHotkey Macro: {file.Name}",
+                                        Category = FindingCategory.CheatArtifact,
+                                        EvidenceCategory = EvidenceCategory.Disk,
+                                        Classification = modifiedRecently ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                                        Severity = modifiedRecently ? Severity.High : Severity.Medium,
+                                        EvidenceStrength = modifiedRecently ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                                        Confidence = ConfidenceLevel.High,
+                                        DetectionMethod = DetectionMethod.MetadataRule,
+                                        SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                        EvidenceSource = $"PeBinaryAnalyzer ({dirInfo.Name})",
+                                        FilePath = file.FullName,
+                                        FileSha256 = sha256,
+                                        FileSizeBytes = file.Length,
+                                        ObservedTimestamp = file.LastWriteTimeUtc,
+                                        Interpretation = $"Unsigned executable '{file.Name}' contains compiled AutoHotkey script signatures ('>AUTOHOTKEY SCRIPT<' / AHK metadata).",
+                                        WhyItMatters = "Compiled AHK binaries run autoclickers, crystal/anchor macros, and triggerbots without leaving .ahk files behind.",
+                                        AlternativeLegitimateExplanations = "Legitimate productivity shortcut compiled by the user with Ahk2Exe.",
+                                        WhatIsProven = "The executable contains AutoHotkey compiled script markers on disk.",
+                                        WhatIsNotProven = "Presence on disk does not establish execution during a Minecraft match without BAM/Prefetch correlation.",
+                                        RecommendedReview = "Check BAM/Prefetch timestamps and inspect embedded script intent."
+                                    });
+                                }
                             }
                         }
                     }
@@ -521,7 +645,7 @@ public class FileDiscoveryScanner
                     // Avoid infinite symlink recursion and skip massive build/VCS caches
                     if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                     if (subDir.Name is ".git" or "node_modules" or "bin" or "obj" or ".vs" or "TestResults") continue;
-                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget);
+                    ScanDirectoryRecursive(subDir.FullName, items, findings, currentDepth + 1, maxDepth, ref peBudget, ref jarBudget, ref scriptBudget, ref disguisedBudget, seenJars, totalSw);
                 }
             }
         }
@@ -565,7 +689,7 @@ public class FileDiscoveryScanner
             {
                 try
                 {
-                    foreach (var iFile in userDir.GetFiles("$I*", SearchOption.AllDirectories))
+                    foreach (var iFile in userDir.GetFiles("$I*", SearchOption.TopDirectoryOnly))
                     {
                         var meta = ParseIndexFile(iFile.FullName);
                             if (meta == null || string.IsNullOrWhiteSpace(meta.OriginalFileName)) continue;
@@ -1221,16 +1345,19 @@ public class FileDiscoveryScanner
                         string? hit = keywords.FirstOrDefault(k => text.Contains(k, StringComparison.OrdinalIgnoreCase));
                         if (hit == null) continue;
 
+                        bool modifiedRecently = (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalHours <= 2.0;
                         findings.Add(new FindingRecord
                         {
                             RuleId = "MACRO-PERIPHERAL-CONFIG",
                             DetectionName = $"Mouse/Keyboard Macro Software Profile References '{hit}': {fi.Name}",
-                            FindingTitle = $"Peripheral Macro Profile Match ({hit}): {fi.Name}",
+                            FindingTitle = modifiedRecently
+                                ? $"Recently Modified Peripheral Macro ({hit}): {fi.Name}"
+                                : $"Peripheral Macro Profile Match ({hit}): {fi.Name}",
                             Category = FindingCategory.CheatArtifact,
                             EvidenceCategory = EvidenceCategory.Disk,
-                            Classification = FindingClassification.NeedsReview,
-                            Severity = Severity.Medium,
-                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Classification = modifiedRecently ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                            Severity = modifiedRecently ? Severity.High : Severity.Medium,
+                            EvidenceStrength = modifiedRecently ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
                             Confidence = ConfidenceLevel.High,
                             DetectionMethod = DetectionMethod.MetadataRule,
                             SoftwareState = SoftwareEvidenceState.SoftwarePresent,
@@ -1238,7 +1365,9 @@ public class FileDiscoveryScanner
                             FilePath = fp,
                             FileSizeBytes = fi.Length,
                             ObservedTimestamp = fi.LastWriteTimeUtc,
-                            Interpretation = $"Peripheral driver configuration file '{fi.Name}' contains PvP/clicker macro keyword '{hit}'.",
+                            Interpretation = $"Peripheral driver configuration file '{fi.Name}' contains PvP/clicker macro keyword '{hit}'" +
+                                (modifiedRecently ? $" and was modified recently ({ForensicTimeFormatter.FormatIstDateTime(fi.LastWriteTimeUtc)})." : "."),
+                            WhyItMatters = "Hardware mouse/keyboard macros execute outside Minecraft's JVM and leave no mod JAR or injected DLL.",
                             AlternativeLegitimateExplanations = "Mouse/keyboard hardware suites allow custom profiles; profile could be inactive, bound to non-Minecraft apps, or created earlier.",
                             WhatIsProven = $"String '{hit}' exists inside hardware peripheral configuration file '{fp}'.",
                             WhatIsNotProven = "Profile presence on disk does not establish that a macro was enabled or active during any Minecraft match.",
@@ -1250,6 +1379,41 @@ public class FileDiscoveryScanner
             }
         }
         catch { }
+    }
+
+    public static bool IsCompiledAutoHotkeyExecutable(string exePath)
+    {
+        try
+        {
+            var vi = System.Diagnostics.FileVersionInfo.GetVersionInfo(exePath);
+            if ((vi.ProductName?.Contains("AutoHotkey", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (vi.FileDescription?.Contains("AutoHotkey", StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (vi.InternalName?.Contains("AutoHotkey", StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                return true;
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            long len = fs.Length;
+            if (len < 1024) return false;
+            int tailLen = (int)Math.Min(512 * 1024, len);
+            fs.Seek(len - tailLen, SeekOrigin.Begin);
+            byte[] buf = new byte[tailLen];
+            int n = fs.Read(buf, 0, tailLen);
+            if (n > 32)
+            {
+                string ascii = Encoding.ASCII.GetString(buf, 0, n);
+                if (ascii.Contains(">AUTOHOTKEY SCRIPT<", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+        catch { }
+
+        return false;
     }
 
     private enum StreamInfoLevels

@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.2.0";
+    private const string Version = "3.3.0";
 
     public static async Task<int> RunInteractiveAsync()
     {
@@ -98,18 +98,28 @@ public static class TerminalUi
         Console.WriteLine();
         ConsoleReportRenderer.RenderSummary(Console.Out, report, useColors: true);
 
+        bool browserOpened = false;
         while (true)
         {
             Console.WriteLine();
-            Console.WriteLine("Next step:  [G] Open Browser GUI  |  [S] Save Report  |  [M] Mods  |  [F] Findings  |  [C] Coverage  |  [V] Verify Seal  |  [Q] Quit");
-            Console.Write("Select option [G]: ");
-            string? rawChoice = Console.ReadLine()?.Trim().ToLowerInvariant();
-            string choice = string.IsNullOrEmpty(rawChoice) ? "g" : rawChoice;
+            Console.WriteLine(browserOpened
+                ? "Next step:  [G] Re-open Browser GUI  |  [S] Save Report  |  [M] Mods  |  [F] Findings  |  [C] Coverage  |  [V] Verify Seal  |  [Q] Quit"
+                : "Next step:  [G] Open Browser GUI  |  [S] Save Report  |  [M] Mods  |  [F] Findings  |  [C] Coverage  |  [V] Verify Seal  |  [Q] Quit");
+            Console.Write(browserOpened ? "Select option [Q]: " : "Select option [G]: ");
+            string? line = Console.ReadLine();
+            if (line == null)
+            {
+                // EOF / closed stdin stream: exit cleanly instead of looping forever.
+                return 0;
+            }
+            string rawChoice = line.Trim().ToLowerInvariant();
+            string choice = string.IsNullOrEmpty(rawChoice) ? (browserOpened ? "q" : "g") : rawChoice;
             switch (choice)
             {
                 case "g":
                 case "gui":
                     OpenInGuiInteractive(report);
+                    browserOpened = true;
                     break;
                 case "s":
                     SaveReportInteractive(report);
@@ -160,11 +170,15 @@ public static class TerminalUi
     private static void SaveReportInteractive(StandaloneReport report)
     {
         Console.Write("Format (json/txt/csv/md/html/all) [all]: ");
-        string fmt = (Console.ReadLine() ?? "").Trim().ToLowerInvariant();
+        string? fmtLine = Console.ReadLine();
+        if (fmtLine == null) return;
+        string fmt = fmtLine.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(fmt)) fmt = "all";
 
         Console.Write("Output directory (Enter = ./reports): ");
-        string dir = (Console.ReadLine() ?? "").Trim().Trim('"');
+        string? dirLine = Console.ReadLine();
+        if (dirLine == null) return;
+        string dir = dirLine.Trim().Trim('"');
         if (string.IsNullOrEmpty(dir))
             dir = Path.Combine(Directory.GetCurrentDirectory(), "reports");
 

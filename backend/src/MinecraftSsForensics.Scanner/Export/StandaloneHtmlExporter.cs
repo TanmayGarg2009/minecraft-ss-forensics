@@ -304,11 +304,18 @@ public static class StandaloneHtmlExporter
         }
         else
         {
+            DateTimeOffset? javawStartUtc = report.RunningProcesses
+                .Where(p => p.ProcessName.StartsWith("java", StringComparison.OrdinalIgnoreCase) && p.StartTime.HasValue)
+                .Select(p => (DateTimeOffset?)p.StartTime!.Value.ToUniversalTime())
+                .OrderByDescending(t => t)
+                .FirstOrDefault();
+
             sb.AppendLine("            <ul class=\"timeline-list\">");
-            foreach (var ev in report.TimelineEvents.Take(12))
+            foreach (var ev in report.TimelineEvents.Take(20))
             {
+                string rel = Correlation.FindingCategoryMapper.FormatSessionRelativeOffset(ev.Timestamp, javawStartUtc, report.ScanStartedAt);
                 sb.AppendLine("              <li>");
-                sb.AppendLine($"                <span class=\"mono tl-time\">{E(ForensicTimeFormatter.FormatIstCompact(ev.Timestamp))}</span>");
+                sb.AppendLine($"                <span class=\"mono tl-time\">{E(ForensicTimeFormatter.FormatIstCompact(ev.Timestamp))}<br/><small class=\"text-muted\">{E(rel)}</small></span>");
                 sb.AppendLine($"                <span class=\"tl-body\"><span class=\"pill pill-muted\">{E(ev.Source)}</span> {E(ev.Description)}</span>");
                 sb.AppendLine("              </li>");
             }
@@ -459,6 +466,14 @@ public static class StandaloneHtmlExporter
             foreach (var f in report.Findings.OrderByDescending(x => x.Severity))
             {
                 string sevTag = f.Severity.ToString().ToLowerInvariant();
+                string bucket = Correlation.FindingCategoryMapper.Classify(f);
+                string bucketPill = bucket switch
+                {
+                    Correlation.FindingCategoryMapper.ActiveInjection => "pill-danger",
+                    Correlation.FindingCategoryMapper.ConfirmedCheat => "pill-danger",
+                    Correlation.FindingCategoryMapper.AntiForensicTampering => "pill-warn",
+                    _ => "pill-muted"
+                };
                 string sevPill = f.Severity is Severity.Critical or Severity.High ? "pill-danger" :
                                  f.Severity == Severity.Medium ? "pill-warn" :
                                  f.Severity == Severity.Low ? "pill-muted" : "pill-muted";
@@ -467,6 +482,7 @@ public static class StandaloneHtmlExporter
                 sb.AppendLine("          <div class=\"finding-head\">");
                 sb.AppendLine("            <div class=\"finding-badges\">");
                 sb.AppendLine($"              <span class=\"pill {sevPill}\">{f.Severity}</span>");
+                sb.AppendLine($"              <span class=\"pill {bucketPill}\">{E(bucket)}</span>");
                 sb.AppendLine($"              <span class=\"pill pill-muted\">{f.EvidenceCategory}</span>");
                 sb.AppendLine($"              <span class=\"pill pill-muted mono\">{E(f.RuleId)}</span>");
                 if (f.IsInScanWindow)
@@ -484,6 +500,8 @@ public static class StandaloneHtmlExporter
                     sb.AppendLine($"          <div class=\"finding-kv\"><span class=\"meta-k\">Process:</span> <span class=\"mono\">PID {f.TargetProcessId} ({E(f.TargetProcessName ?? "javaw")})</span></div>");
 
                 sb.AppendLine($"          <p class=\"finding-body\">{E(!string.IsNullOrWhiteSpace(f.Interpretation) ? f.Interpretation : f.TechnicalExplanation)}</p>");
+                if (!string.IsNullOrWhiteSpace(f.WhyItMatters))
+                    sb.AppendLine($"          <div class=\"finding-kv\"><span class=\"meta-k\">Why It Matters:</span> {E(f.WhyItMatters)}</div>");
 
                 sb.AppendLine("          <div class=\"evidence-pair\">");
                 sb.AppendLine($"            <div class=\"ev-box ev-proven\"><div class=\"ev-lbl\">What This Proves</div><div>{E(!string.IsNullOrWhiteSpace(f.WhatIsProven) ? f.WhatIsProven : f.Interpretation)}</div></div>");

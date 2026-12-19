@@ -4,6 +4,28 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.3.0] - 2026-12-19
+
+### Windows 11 Prefetch Fix, Self-Destruct Forensics, Active Injection Correlation & Speed Hardening
+- **Fixed Browser Spam Loop (`TerminalUi`)**: Exiting cleanly on EOF (`Console.ReadLine() == null`) and defaulting to `[Q]` after opening the browser report once so repeated `Enter` presses never loop infinitely.
+- **Fixed Windows 10/11 Prefetch Decompression (`PrefetchParser`)**: Allocates the required `XPRESS_HUFF` workspace via `RtlGetCompressionWorkSpaceSize` before calling `RtlDecompressBufferEx` (eliminating `NTSTATUS 0xC00000E8`), corrects the SCCA v30/v31 timestamp offset to `0x80`, and adds recent non-Minecraft `.pf` screening for renamed loaders referencing `jvm.dll`/`javaw.exe`/`.minecraft`.
+- **Fixed `89%` Stall & Timer Freeze (`FileDiscoveryScanner`, `AuthenticodeTrustValidator`, `SmoothConsoleProgressBar`)**:
+  - Added `WTD_CACHE_ONLY_URL_RETRIEVAL` to `WinVerifyTrust`, `SearchOption.TopDirectoryOnly` on `$Recycle.Bin`, OneDrive offline placeholder skipping, a 12 s staging safety budget, and a fast central-directory pre-filter for pure Bukkit/Paper server plugin JARs.
+  - Replaced the ThreadPool timer in `SmoothConsoleProgressBar` with a dedicated background thread, reliable 1 s elapsed ticks, `Working...` at stage ceilings instead of frozen ETA equilibrium, and temporary Windows QuickEdit Mode disabling (restored on exit).
+- **Behavioral Active Injection Correlation (Zero Hardcoded DLL Names)**: Escalates `MOD-EMBEDDED-EXECUTABLE` + `PROC-SUSP-TEMP-MODULE` to `PROC-ACTIVE-EMBEDDED-DLL-INJECTION` (`Active Injection / Payload`, Critical) only when the parent JAR is not hash-verified on Modrinth/CurseForge and the loaded temp DLL is unsigned.
+- **JVM Manual-Map & RWX Hardening (`ProcessScanner`)**: Pairs adjacent private `R`/`RW` `.rdata` pages when probing header-stripped `RX`/`RWX` regions and cross-checks unbacked thread start addresses without flagging bare HotSpot JIT/JNA RWX pages.
+- **Deletion, CrashDump, VHD & Service Restart Forensics**:
+  - Expanded NTFS USN Journal reads to 2 MB chunks / 2.8 s budget (strictly forward from `journal.FirstUsn`) covering `CREATE`, `OVERWRITE`, `TRUNCATION`, `DELETE`, `RENAME`, `.log`/`.log.gz`, and cached `OpenFileById` parent-directory resolution for `.minecraft`/`.sklauncher`/`mods`/`Temp`/`Downloads`.
+  - Added bounded read-only `javaw.exe.*.dmp` (`CrashDumps`) scanning, VHD/VHDX virtual disk mount forensics (`Enum\SCSI`, `MountedDevices`, `VHDMP/Operational`), sparse `Prefetch` / recently cleared `%TEMP%` detection, and broader `ConsoleHost_history.txt` (`taskkill`, `del`, `Remove-Item`, `subst`).
+  - Added Fast Startup-calibrated service restart checks for `DPS`, `SysMain`, `PcaSvc`, and `EventLog` (High only when restarted post-`javaw` or within 30 min of scan), keeping `DiagTrack`/`DusmSvc` at Low/Informational.
+- **4-Category Taxonomy, Session-Anchored Timeline & Parallel Collectors**: Groups findings into `Active Injection / Payload`, `Confirmed Cheat Artifact`, `Anti-Forensic Tampering`, and `Suspicious / Needs Review`, adds `+Xm vs javaw` offsets and plain-language `Why It Matters` explanations, runs collectors 5–11 in parallel, caches `ModMetadata` by SHA-256 across profiles, and flags dual-loader (`fabric.mod.json` + `plugin.yml`) or mismatched `fabric.mod.json`/`mods.toml` IDs.
+- **Universal Behavioral Detection (Unlisted, Private & Renamed Cheats)**:
+  - Pure-Java heuristics (`MOD-BEHAVIORAL-COMBAT-CLIENT`) on unverified JARs combining heavy/non-ASCII/invisible Unicode obfuscation with combat/hitbox/crystal/anchor/packet Mixin targets, `defineClass`, `Unsafe`/`VarHandle`, or `Instrumentation` (strictly skipping Modrinth/CurseForge hash-verified mods).
+  - External ghost/self-destruct/macro coverage: detects deleted session-time staging executables via BAM (`EXEC-SESSION-SELF-DESTRUCT`), compiled AutoHotkey binaries (`MACRO-COMPILED-AHK`), recently modified mouse macro profiles (escalated to High within 2 h), and suspicious behavioral/embedded open `.jar` handles outside `mods/`.
+  - Active `options.txt` X-Ray pack detection (`MOD-ACTIVE-XRAY-RESOURCEPACK`), flagging enabled packs by name or transparent terrain texture/model stubs (`stone.png`/`deepslate.png` `<110 B` or empty `stone.json`).
+
+---
+
 ## [3.2.0] - 2026-12-19
 
 ### Kernel Integrity, Live Service Memory Forensics, PCA/Amcache & Persistence Hardening

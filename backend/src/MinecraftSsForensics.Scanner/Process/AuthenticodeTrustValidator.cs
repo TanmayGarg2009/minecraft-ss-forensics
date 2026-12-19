@@ -45,6 +45,7 @@ public static class AuthenticodeTrustValidator
     private const uint WTD_REVOKE_NONE = 0;
     private const uint WTD_STATEACTION_IGNORE = 0;
     private const uint WTD_SAFER_FLAG = 0x00000100;
+    private const uint WTD_CACHE_ONLY_URL_RETRIEVAL = 0x00001000;
 
     // Standard WinVerifyTrust HRESULT return codes
     private const uint ERROR_SUCCESS = 0x00000000;
@@ -153,7 +154,7 @@ public static class AuthenticodeTrustValidator
                 dwStateAction = WTD_STATEACTION_IGNORE,
                 hWVTStateData = IntPtr.Zero,
                 pwszURLReference = IntPtr.Zero,
-                dwProvFlags = WTD_SAFER_FLAG,
+                dwProvFlags = WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL,
                 dwUIContext = 0,
                 pSignatureSettings = IntPtr.Zero
             };

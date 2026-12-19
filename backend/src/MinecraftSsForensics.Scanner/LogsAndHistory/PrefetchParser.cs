@@ -32,6 +32,12 @@ public static class PrefetchParser
     private const ushort COMPRESSION_FORMAT_XPRESS_HUFF = 0x0004;
 
     [DllImport("ntdll.dll")]
+    private static extern int RtlGetCompressionWorkSpaceSize(
+        ushort CompressionFormatAndEngine,
+        out uint CompressBufferWorkSpaceSize,
+        out uint CompressFragmentWorkSpaceSize);
+
+    [DllImport("ntdll.dll")]
     private static extern int RtlDecompressBufferEx(
         ushort CompressionFormat,
         byte[] UncompressedBuffer,
@@ -112,14 +118,40 @@ public static class PrefetchParser
                 byte[] compressedPayload = new byte[bytes.Length - 8];
                 Buffer.BlockCopy(bytes, 8, compressedPayload, 0, compressedPayload.Length);
 
-                int status = RtlDecompressBufferEx(
+                int wsStatus = RtlGetCompressionWorkSpaceSize(
                     COMPRESSION_FORMAT_XPRESS_HUFF,
-                    sccaBytes,
-                    uncompressedSize,
-                    compressedPayload,
-                    compressedPayload.Length,
-                    out int finalSize,
-                    IntPtr.Zero);
+                    out _,
+                    out uint decompressWorkSpaceSize);
+                if (wsStatus != 0)
+                {
+                    result.Success = false;
+                    result.IsCorrupt = true;
+                    result.FailureReason = $"Failed to query XPRESS_HUFF workspace size (NTSTATUS 0x{wsStatus:X8}).";
+                    return result;
+                }
+
+                IntPtr workSpace = IntPtr.Zero;
+                int status;
+                int finalSize;
+                try
+                {
+                    if (decompressWorkSpaceSize > 0)
+                        workSpace = Marshal.AllocHGlobal((int)decompressWorkSpaceSize);
+
+                    status = RtlDecompressBufferEx(
+                        COMPRESSION_FORMAT_XPRESS_HUFF,
+                        sccaBytes,
+                        uncompressedSize,
+                        compressedPayload,
+                        compressedPayload.Length,
+                        out finalSize,
+                        workSpace);
+                }
+                finally
+                {
+                    if (workSpace != IntPtr.Zero)
+                        Marshal.FreeHGlobal(workSpace);
+                }
 
                 if (status != 0 || finalSize <= 0)
                 {
@@ -179,17 +211,22 @@ public static class PrefetchParser
             // Parse Execution Timestamps and Run Counter based on Windows version
             if ((sccaVersion == 30 || sccaVersion == 31) && sccaBytes.Length >= 212) // Windows 10 & 11
             {
-                // Run count is at offset 208 (0xD0)
-                result.RunCount = BitConverter.ToInt32(sccaBytes, 208);
+                // Run count is at offset 208 (0xD0) on Win10 1903+/Win11, fallback to 200 (0xC8) if 0xD0 is invalid
+                int runCount = BitConverter.ToInt32(sccaBytes, 208);
+                if (runCount < 0 || runCount > 1_000_000)
+                    runCount = BitConverter.ToInt32(sccaBytes, 200);
+                result.RunCount = Math.Max(0, runCount);
 
-                // Up to 8 execution timestamps at offset 120 (0x78)
+                // Up to 8 execution FILETIME timestamps start at offset 128 (0x80) in SCCA v26/v30/v31
+                long minFt = new DateTime(2010, 1, 1, 0, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
+                long maxFt = DateTime.UtcNow.AddDays(2).ToFileTimeUtc();
                 for (int i = 0; i < 8; i++)
                 {
-                    int tsOffset = 120 + (i * 8);
+                    int tsOffset = 128 + (i * 8);
                     if (tsOffset + 8 <= sccaBytes.Length)
                     {
                         long fileTime = BitConverter.ToInt64(sccaBytes, tsOffset);
-                        if (fileTime > 0)
+                        if (fileTime >= minFt && fileTime <= maxFt)
                         {
                             try
                             {

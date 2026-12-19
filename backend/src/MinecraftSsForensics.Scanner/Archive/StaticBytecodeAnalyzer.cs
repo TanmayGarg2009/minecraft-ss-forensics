@@ -40,6 +40,7 @@ public class BytecodeAnalysisResult
     public int MalformedClassesCount { get; set; }
     public int NumericClassCount { get; set; }
     public int NonAsciiClassCount { get; set; }
+    public int InvisibleClassCount { get; set; }
     public int FullwidthClassCount { get; set; }
     public int JapaneseClassCount { get; set; }
     public int SingleLetterClassCount { get; set; }
@@ -68,6 +69,9 @@ public class BytecodeAnalysisResult
     public bool HasDynamicMixinInjection { get; set; }
     public bool HasScriptEngineEval { get; set; }
     public bool HasReflectiveClassloaderBypass { get; set; }
+    public bool HasUnsafeMemoryAccess { get; set; }
+    public bool HasInstrumentationApi { get; set; }
+    public List<string> CombatMixinTargetHits { get; set; } = new();
     public bool HasAutomationCapabilities => DetectedCapabilities.Any(c =>
         c.CapabilityType == BytecodeCapabilityType.CrystalAutomation ||
         c.CapabilityType == BytecodeCapabilityType.CombatAutomation ||
@@ -204,6 +208,33 @@ public static class StaticBytecodeAnalyzer
             AddUnique(result.SecurityFlags, "Reflective classloader/MethodHandles URL injection primitive (addUrlFwd / lenni0451 reflect) detected.");
         if (result.JdkNamespaceSquatCount >= 3)
             AddUnique(result.SecurityFlags, $"JDK namespace squatting: {result.JdkNamespaceSquatCount} class(es) placed under com/sun/ outside standard JDK packages.");
+        if (result.InvisibleClassCount >= 2)
+            AddUnique(result.SecurityFlags, $"Invisible/zero-width Unicode characters detected in {result.InvisibleClassCount} class name(s) (anti-audit obfuscation).");
+        if (result.HasInstrumentationApi)
+            AddUnique(result.SecurityFlags, "Java Instrumentation API (retransformClasses / redefineClasses) referenced inside mod JAR.");
+
+        double pathObfRatio = result.TotalClassesAnalyzed > 0
+            ? (double)result.DeepObfuscatedPathClassCount / result.TotalClassesAnalyzed
+            : 0.0;
+        bool heavilyObfuscated = result.TotalClassesAnalyzed >= 6 &&
+            (pathObfRatio >= 0.30 || result.NonAsciiClassCount >= 3 || result.InvisibleClassCount >= 2 ||
+             result.HasCryptoDynamicLoader || result.MatchedObfuscators.Count > 0);
+        bool hasCombatOrInjectionTrait = result.HasAutomationCapabilities ||
+            result.CombatMixinTargetHits.Count > 0 ||
+            result.HasDynamicClassDefinition ||
+            result.HasInstrumentationApi ||
+            result.HasUnsafeMemoryAccess;
+
+        if (heavilyObfuscated && hasCombatOrInjectionTrait)
+        {
+            var traits = new List<string>();
+            if (result.HasAutomationCapabilities) traits.Add("automation/combat bytecode");
+            if (result.CombatMixinTargetHits.Count > 0) traits.Add($"combat/packet targets ({string.Join(", ", result.CombatMixinTargetHits.Take(4))})");
+            if (result.HasDynamicClassDefinition || result.HasCryptoDynamicLoader) traits.Add("dynamic/encrypted class loading");
+            if (result.HasInstrumentationApi) traits.Add("JVM Instrumentation");
+            if (result.HasUnsafeMemoryAccess) traits.Add("Unsafe/VarHandle memory access");
+            AddUnique(result.SecurityFlags, $"Behavioral combat/evasion + obfuscation pattern (potential private/unlisted pure-Java client): {string.Join("; ", traits)}.");
+        }
     }
 
     private static void AnalyzeClassNameStatistics(string entryPath, BytecodeAnalysisResult result)
@@ -216,6 +247,8 @@ public static class StaticBytecodeAnalyzer
 
         if (DigitsOnlyRegex.IsMatch(leaf)) result.NumericClassCount++;
         if (leaf.Any(c => c > 0x7F)) result.NonAsciiClassCount++;
+        if (leaf.Any(c => c is >= '\u200B' and <= '\u200F' or >= '\u202A' and <= '\u202E' or >= '\u2060' and <= '\u206F' or '\uFEFF' or '\u00AD' or '\u034F'))
+            result.InvisibleClassCount++;
         if (FullwidthCharRegex.IsMatch(leaf)) result.FullwidthClassCount++;
         if (JapaneseKanaRegex.IsMatch(leaf)) result.JapaneseClassCount++;
         if (SingleLetterRegex.IsMatch(leaf)) result.SingleLetterClassCount++;
@@ -438,6 +471,32 @@ public static class StaticBytecodeAnalyzer
 
         if (poolStrings.Contains("addUrlFwd") || poolStrings.Any(s => s.StartsWith("net/lenni0451/reflect/", StringComparison.Ordinal)))
             result.HasReflectiveClassloaderBypass = true;
+
+        if (poolStrings.Contains("sun/misc/Unsafe") ||
+            poolStrings.Contains("jdk/internal/misc/Unsafe") ||
+            poolStrings.Contains("java/lang/invoke/VarHandle"))
+        {
+            result.HasUnsafeMemoryAccess = true;
+        }
+
+        if (poolStrings.Contains("java/lang/instrument/Instrumentation") ||
+            (poolStrings.Contains("retransformClasses") || poolStrings.Contains("redefineClasses")))
+        {
+            result.HasInstrumentationApi = true;
+        }
+
+        // Universal combat/hitbox/reach/crystal/anchor/packet-spoof target tracking (only triggers finding when paired with obfuscation on unverified JARs)
+        string[] combatTargetTokens =
+        {
+            "getBoundingBox", "getTargetingMargin", "doAttack", "method_1536",
+            "PlayerMoveC2SPacket", "class_2828", "EndCrystalEntity", "class_1511",
+            "RespawnAnchorBlock", "class_4969", "EntityInteractPacket", "PlayerInteractEntityC2SPacket"
+        };
+        foreach (string tok in combatTargetTokens)
+        {
+            if (poolStrings.Any(s => s.Contains(tok, StringComparison.Ordinal)))
+                AddUnique(result.CombatMixinTargetHits, tok);
+        }
 
         foreach (string rawStr in poolStrings)
         {

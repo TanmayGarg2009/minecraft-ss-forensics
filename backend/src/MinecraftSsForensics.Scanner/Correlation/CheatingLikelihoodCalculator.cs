@@ -357,14 +357,15 @@ public static class CheatingLikelihoodCalculator
         return active &&
                (f.Classification == FindingClassification.ConfirmedCheatArtifact ||
                 f.Severity == Severity.Critical ||
-                f.RuleId is "PROC-OPENGL-RENDER-HOOK" or "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or "PROC-MANUAL-MAPPED-PE" or "PROC-INJECTED-JNI-DLL" or "PROC-ZEROED-PE-HEADER");
+                f.RuleId is "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "PROC-OPENGL-RENDER-HOOK" or "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or "PROC-MANUAL-MAPPED-PE" or "PROC-INJECTED-JNI-DLL" or "PROC-ZEROED-PE-HEADER");
     }
 
     private static bool IsConfirmedCheatArtifactOrDisallowedMod(FindingRecord f)
     {
         if (f.RuleId is "MOD-PROHIBITED-POLICY" or "FILE-STAGED-CHEAT-JAR" or "FILE-PE-CHEAT-STRINGS" or
             "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "MOD-LIBRARY-TAMPER" or "MOD-EMBEDDED-EXECUTABLE" or
-            "CHEAT-LOGGZ-HISTORY" or "PERSIST-COM-HIJACK")
+            "CHEAT-LOGGZ-HISTORY" or "PERSIST-COM-HIJACK" or "HIST-CRASHDUMP-CHEAT" or "HIST-VHD-CHEAT-MOUNT" or
+            "MOD-BEHAVIORAL-COMBAT-CLIENT" or "MOD-ACTIVE-XRAY-RESOURCEPACK")
             return f.Severity >= Severity.High;
 
         if (f.Classification == FindingClassification.ConfirmedCheatArtifact &&
@@ -399,8 +400,11 @@ public static class CheatingLikelihoodCalculator
             "PERSIST-WMI-CONSUMER" or "PERSIST-SCHEDULED-TASK";
 
     private static bool IsAntiForensicSignal(FindingRecord f) =>
-        f.RuleId.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId.Equals("KERNEL-DSE-DISABLED", StringComparison.OrdinalIgnoreCase);
+        (f.RuleId.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED", StringComparison.OrdinalIgnoreCase)) ||
+        f.RuleId.Equals("KERNEL-DSE-DISABLED", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.Equals("HIST-USN-SCOPED-DELETION", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.Equals("EXEC-SESSION-SELF-DESTRUCT", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsInsideMinecraftDirectory(string? filePath, IReadOnlyList<MinecraftInstallationInfo>? instances)
     {

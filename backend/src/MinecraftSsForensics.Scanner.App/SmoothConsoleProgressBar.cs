@@ -1,28 +1,42 @@
 using System;
 using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using MinecraftSsForensics.Scanner.Engine;
 
 namespace MinecraftSsForensics.Scanner.App;
 
 /// <summary>
-/// Thread-safe, single-line console progress bar that steps smoothly 1% at a time
-/// and computes a real-time smoothed ETA without noisy per-stage text output.
+/// Thread-safe, single-line console progress bar driven by a dedicated lightweight thread
+/// so the elapsed timer never freezes on ThreadPool contention or Windows QuickEdit clicks.
+/// Switches from static ETA equilibrium to "Working..." while waiting at a stage ceiling.
 /// </summary>
 public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, IDisposable
 {
     private static readonly int[] StageMilestones = { 5, 12, 14, 48, 50, 59, 60, 66, 76, 80, 84, 90, 94, 98, 100 };
+    private const int STD_INPUT_HANDLE = -10;
+    private const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
+    private const uint ENABLE_EXTENDED_FLAGS = 0x0080;
 
     private readonly TextWriter _output;
     private readonly bool _isInteractive;
     private readonly bool _useUnicodeBlocks;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
     private readonly object _sync = new();
-    private readonly Timer? _timer;
+    private readonly ManualResetEventSlim _stopEvent = new(false);
+    private readonly Thread? _renderThread;
+
+    private IntPtr _savedConsoleInHandle = IntPtr.Zero;
+    private uint _savedConsoleMode;
+    private bool _consoleModeModified;
 
     private int _targetPct = 1;
     private int _displayedPct;
     private int _lastCreepAdvanceMs;
+    private int _lastProgressAdvanceMs;
+    private int _lastRenderMs = -1000;
+    private int _lastDisplayedSec = -1;
     private int _lastRedirectedBucket = -1;
     private double? _smoothedEtaSeconds;
     private int _lastEtaTickMs;
@@ -36,17 +50,66 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
         _isInteractive = interactiveOverride || !Console.IsOutputRedirected;
         _useUnicodeBlocks = _isInteractive &&
                             (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION")) ||
-                             Console.OutputEncoding.CodePage == 65001);
+                             TryGetUtf8Console());
 
         if (_isInteractive)
         {
+            if (!interactiveOverride && OperatingSystem.IsWindows())
+                TryDisableQuickEditMode();
+
             _displayedPct = 1;
+            _lastProgressAdvanceMs = 0;
             RenderInteractiveLineLocked();
-            _timer = new Timer(_ => OnTimerTick(), null, 85, 85);
+            _renderThread = new Thread(RenderLoop)
+            {
+                IsBackground = true,
+                Name = "SsForensicsProgressBar"
+            };
+            _renderThread.Start();
         }
         else
         {
             _displayedPct = 0;
+        }
+    }
+
+    private static bool TryGetUtf8Console()
+    {
+        try { return Console.OutputEncoding.CodePage == 65001; }
+        catch { return false; }
+    }
+
+    private void TryDisableQuickEditMode()
+    {
+        try
+        {
+            IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
+            if (hIn == IntPtr.Zero || hIn == new IntPtr(-1)) return;
+            if (!GetConsoleMode(hIn, out uint mode)) return;
+            if ((mode & ENABLE_QUICK_EDIT_MODE) == 0) return;
+
+            uint newMode = (mode & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            if (SetConsoleMode(hIn, newMode))
+            {
+                _savedConsoleInHandle = hIn;
+                _savedConsoleMode = mode;
+                _consoleModeModified = true;
+            }
+        }
+        catch { }
+    }
+
+    private void RestoreQuickEditMode()
+    {
+        if (!_consoleModeModified) return;
+        try
+        {
+            SetConsoleMode(_savedConsoleInHandle, _savedConsoleMode);
+        }
+        catch { }
+        finally
+        {
+            _consoleModeModified = false;
         }
     }
 
@@ -62,6 +125,7 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
             if (pct > _targetPct)
             {
                 _targetPct = pct;
+                _lastProgressAdvanceMs = (int)_stopwatch.ElapsedMilliseconds;
             }
 
             if (!_isInteractive)
@@ -71,8 +135,9 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
                 {
                     _lastRedirectedBucket = bucket;
                     _displayedPct = pct;
-                    UpdateEtaLocked((int)_stopwatch.ElapsedMilliseconds);
-                    _output.WriteLine(FormatProgressLine(pct, _stopwatch.Elapsed, GetCurrentEta(), asciiOnly: true));
+                    int nowMs = (int)_stopwatch.ElapsedMilliseconds;
+                    UpdateEtaLocked(nowMs);
+                    _output.WriteLine(FormatProgressLine(pct, _stopwatch.Elapsed, GetCurrentEta(), waitingAtCeiling: false, asciiOnly: true));
                 }
             }
         }
@@ -88,7 +153,6 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
 
         if (_isInteractive)
         {
-            // Animate remaining percentages cleanly 1% by 1% up to 100%
             var swCatchup = Stopwatch.StartNew();
             while (swCatchup.ElapsedMilliseconds < 1200)
             {
@@ -110,7 +174,7 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
                 _smoothedEtaSeconds = 0;
                 _finished = true;
                 RenderInteractiveLineLocked();
-                _output.WriteLine();
+                try { _output.WriteLine(); } catch { }
             }
         }
         else
@@ -121,10 +185,19 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
                 {
                     _displayedPct = 100;
                     _smoothedEtaSeconds = 0;
-                    _output.WriteLine(FormatProgressLine(100, _stopwatch.Elapsed, TimeSpan.Zero, asciiOnly: true));
+                    _output.WriteLine(FormatProgressLine(100, _stopwatch.Elapsed, TimeSpan.Zero, waitingAtCeiling: false, asciiOnly: true));
                 }
                 _finished = true;
             }
+        }
+        _stopEvent.Set();
+    }
+
+    private void RenderLoop()
+    {
+        while (!_stopEvent.Wait(100))
+        {
+            OnTimerTick();
         }
     }
 
@@ -135,6 +208,7 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
             if (_finished || _disposed) return;
 
             int nowMs = (int)_stopwatch.ElapsedMilliseconds;
+            int currentSec = nowMs / 1000;
             int nextCeiling = GetNextStageCeiling(_targetPct);
             bool advanced = false;
 
@@ -142,19 +216,23 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
             {
                 _displayedPct++;
                 _lastCreepAdvanceMs = nowMs;
+                _lastProgressAdvanceMs = nowMs;
                 advanced = true;
             }
             else if (_displayedPct < nextCeiling && (nowMs - _lastCreepAdvanceMs) >= 620)
             {
                 _displayedPct++;
                 _lastCreepAdvanceMs = nowMs;
+                _lastProgressAdvanceMs = nowMs;
                 advanced = true;
             }
 
             UpdateEtaLocked(nowMs);
 
-            if (advanced || (nowMs % 340 < 90))
+            if (advanced || currentSec != _lastDisplayedSec || (nowMs - _lastRenderMs) >= 250)
             {
+                _lastRenderMs = nowMs;
+                _lastDisplayedSec = currentSec;
                 RenderInteractiveLineLocked();
             }
         }
@@ -187,7 +265,6 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
         }
         else
         {
-            // Gently tick down with real elapsed wall time while blending with actual pace
             double decayed = Math.Max(1.0, _smoothedEtaSeconds.Value - (dtMs / 1000.0));
             _smoothedEtaSeconds = (decayed * 0.80) + (instantRemaining * 0.20);
         }
@@ -202,11 +279,26 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
 
     private void RenderInteractiveLineLocked()
     {
-        string line = FormatProgressLine(_displayedPct, _stopwatch.Elapsed, GetCurrentEta(), !_useUnicodeBlocks);
-        int pad = Math.Max(0, _lastLineLength - line.Length);
-        _lastLineLength = line.Length;
-        _output.Write("\r" + line + (pad > 0 ? new string(' ', pad) : string.Empty));
-        _output.Flush();
+        try
+        {
+            int nowMs = (int)_stopwatch.ElapsedMilliseconds;
+            bool waitingAtCeiling = _displayedPct < 100 && (nowMs - _lastProgressAdvanceMs) >= 4000;
+            string line = FormatProgressLine(_displayedPct, _stopwatch.Elapsed, GetCurrentEta(), waitingAtCeiling, !_useUnicodeBlocks);
+
+            try
+            {
+                int winWidth = Console.WindowWidth;
+                if (winWidth > 20 && line.Length >= winWidth)
+                    line = line[..(winWidth - 1)];
+            }
+            catch { }
+
+            int pad = Math.Max(0, _lastLineLength - line.Length);
+            _lastLineLength = line.Length;
+            _output.Write("\r" + line + (pad > 0 ? new string(' ', pad) : string.Empty));
+            _output.Flush();
+        }
+        catch { }
     }
 
     private static int GetNextStageCeiling(int currentTarget)
@@ -220,6 +312,9 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
     }
 
     public static string FormatProgressLine(int percent, TimeSpan elapsed, TimeSpan? eta, bool asciiOnly = false)
+        => FormatProgressLine(percent, elapsed, eta, waitingAtCeiling: false, asciiOnly: asciiOnly);
+
+    public static string FormatProgressLine(int percent, TimeSpan elapsed, TimeSpan? eta, bool waitingAtCeiling, bool asciiOnly)
     {
         int clamped = Math.Clamp(percent, 0, 100);
         const int barWidth = 30;
@@ -230,10 +325,12 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
 
         string elapsedStr = FormatDuration(elapsed);
         string etaStr = clamped >= 100
-            ? "Done     "
-            : eta.HasValue
-                ? $"ETA {FormatDuration(eta.Value)}"
-                : "ETA --:--";
+            ? "Done      "
+            : waitingAtCeiling
+                ? "Working..."
+                : eta.HasValue
+                    ? $"ETA {FormatDuration(eta.Value)}"
+                    : "ETA --:--";
 
         return $"  [{bar}] {clamped,3}%  |  {elapsedStr} elapsed  |  {etaStr}";
     }
@@ -251,7 +348,19 @@ public sealed class SmoothConsoleProgressBar : IProgress<ScanProgressUpdate>, ID
         {
             if (_disposed) return;
             _disposed = true;
-            _timer?.Dispose();
         }
+        _stopEvent.Set();
+        try { _renderThread?.Join(500); } catch { }
+        RestoreQuickEditMode();
+        _stopEvent.Dispose();
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
 }

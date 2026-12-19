@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
+using MinecraftSsForensics.Scanner.Cheats;
 using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.Collectors;
@@ -104,7 +106,137 @@ public class UsbHistoryScanner
         }
         catch { /* Fallback */ }
 
+        ScanVirtualDiskAndVhdHistory(devices, findings);
+
         return devices;
+    }
+
+    private static void ScanVirtualDiskAndVhdHistory(List<UsbDeviceItem> devices, List<FindingRecord> findings)
+    {
+        var vhdEntries = new List<string>();
+        var cheatVhdHits = new List<string>();
+
+        // 1. SCSI Enum Virtual Disk entries
+        try
+        {
+            using var scsi = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\SCSI");
+            if (scsi != null)
+            {
+                foreach (string dev in scsi.GetSubKeyNames())
+                {
+                    if (!dev.Contains("Virtual_Disk", StringComparison.OrdinalIgnoreCase) &&
+                        !dev.Contains("VHD", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    using var devKey = scsi.OpenSubKey(dev);
+                    if (devKey == null) continue;
+                    foreach (string inst in devKey.GetSubKeyNames())
+                    {
+                        using var ik = devKey.OpenSubKey(inst);
+                        string friendly = ik?.GetValue("FriendlyName")?.ToString() ?? dev;
+                        vhdEntries.Add($"{friendly} ({inst})");
+                        devices.Add(new UsbDeviceItem
+                        {
+                            DeviceName = $"[Virtual Disk] {friendly}",
+                            SerialNumber = inst,
+                            MountLocation = dev
+                        });
+                    }
+                }
+            }
+        }
+        catch { }
+
+        // 2. MountedDevices count/markers for removable/VHD GUID mounts
+        try
+        {
+            using var md = Registry.LocalMachine.OpenSubKey(@"SYSTEM\MountedDevices");
+            if (md != null)
+            {
+                int dosMounted = 0;
+                foreach (string val in md.GetValueNames())
+                {
+                    if (!val.StartsWith(@"\DosDevices\", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (md.GetValue(val) is byte[] raw && raw.Length >= 8)
+                    {
+                        string text = System.Text.Encoding.Unicode.GetString(raw);
+                        if (text.Contains("USBSTOR", StringComparison.OrdinalIgnoreCase) ||
+                            text.Contains("Virtual_Disk", StringComparison.OrdinalIgnoreCase))
+                        {
+                            dosMounted++;
+                        }
+                    }
+                }
+                if (dosMounted > 0)
+                    vhdEntries.Add($"MountedDevices references {dosMounted} removable/virtual drive letter mapping(s)");
+            }
+        }
+        catch { }
+
+        // 3. Microsoft-Windows-VHDMP/Operational Event Log (last 10 days)
+        try
+        {
+            const string channel = "Microsoft-Windows-VHDMP/Operational";
+            const string xpath = "*[System[(EventID=1 or EventID=2 or EventID=12)]]";
+            var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            DateTime cutoff = DateTime.UtcNow.AddDays(-10);
+            int inspected = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected++ < 40)
+            {
+                using (rec)
+                {
+                    DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                    if (tc.HasValue && tc.Value < cutoff) break;
+                    string xml = string.Empty;
+                    try { xml = rec.ToXml(); } catch { continue; }
+                    var m = Regex.Match(xml, @"<Data[^>]*Name=['""](?:VhdFile|FileName)['""][^>]*>(.*?)</Data>", RegexOptions.IgnoreCase);
+                    if (!m.Success) continue;
+                    string vhdPath = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
+                    if (string.IsNullOrWhiteSpace(vhdPath)) continue;
+
+                    string label = $"{vhdPath} (Event {rec.Id}" +
+                                   (tc.HasValue ? $" @ {ForensicTimeFormatter.FormatIstDateTime(tc.Value)}" : string.Empty) + ")";
+                    if (!vhdEntries.Contains(label, StringComparer.OrdinalIgnoreCase))
+                        vhdEntries.Add(label);
+
+                    if (CheatDetectionDatabase.MatchFileName(Path.GetFileName(vhdPath)) != null)
+                        cheatVhdHits.Add(label);
+                }
+            }
+        }
+        catch { }
+
+        if (vhdEntries.Count == 0) return;
+
+        bool hasCheatVhd = cheatVhdHits.Count > 0;
+        findings.Add(new FindingRecord
+        {
+            RuleId = hasCheatVhd ? "HIST-VHD-CHEAT-MOUNT" : "INFO-VIRTUAL-DISK-HISTORY",
+            DetectionName = hasCheatVhd
+                ? $"Virtual Disk (VHD/VHDX) Mount Matches Cheat Name ({cheatVhdHits.Count})"
+                : $"Virtual Disk / VHD Mount History Observed ({vhdEntries.Count} record(s))",
+            FindingTitle = hasCheatVhd
+                ? "Cheat-Named VHD/VHDX Mount Observed"
+                : $"Virtual Disk / VHD Mount History ({vhdEntries.Count})",
+            Category = FindingCategory.UsbArtifact,
+            EvidenceCategory = EvidenceCategory.Historical,
+            Classification = hasCheatVhd ? FindingClassification.StrongIndicator : FindingClassification.Informational,
+            Severity = hasCheatVhd ? Severity.High : Severity.Low,
+            EvidenceStrength = hasCheatVhd ? EvidenceStrength.Strong : EvidenceStrength.Weak,
+            Confidence = ConfidenceLevel.High,
+            DetectionMethod = DetectionMethod.HistoricalArtifact,
+            EvidenceSource = "Registry:SCSI/MountedDevices & EventLog:VHDMP",
+            IsInScanWindow = false,
+            EvidenceClusterId = "CLUSTER-VHD-HISTORY",
+            Interpretation = $"Detected virtual disk mount history: {string.Join("; ", (hasCheatVhd ? cheatVhdHits : vhdEntries).Take(6))}.",
+            WhyItMatters = "Players sometimes store and execute cheats from mounted VHD/VHDX images so unplugging/unmounting hides the files from standard disk scans.",
+            AlternativeLegitimateExplanations = "WSL2, Docker Desktop, Hyper-V, Windows Sandbox, or backup images legitimately mount VHDX virtual disks.",
+            WhatIsProven = "Windows recorded virtual disk device or VHDMP mount records listed above.",
+            WhatIsNotProven = "Does not establish Minecraft cheat execution unless correlated with Prefetch, BAM, or runtime telemetry.",
+            RecommendedReview = "Check whether any non-WSL/Docker VHDX files were mounted around the Minecraft session start time."
+        });
     }
 
     private static Dictionary<string, DateTimeOffset> ParseSetupApiLog()

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using MinecraftSsForensics.Scanner.Correlation;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
 using MinecraftSsForensics.Scanner.Process;
@@ -75,6 +76,11 @@ public static class ConsoleReportRenderer
         WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
         output.WriteLine($" Profiles: {report.MinecraftInstallations.Count} | Mods: {report.ModInventory.Count} ({report.SummaryCounts.VerifiedMods} verified, {report.SummaryCounts.ProhibitedMods} prohibited)");
         output.WriteLine($" Active Processes: {report.RunningProcesses.Count} | Findings: {report.SummaryCounts.TotalFindings} | Limited Checks: {report.SummaryCounts.IncompleteOrFailedChecks}");
+        int activeInj = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.ActiveInjection);
+        int confCheat = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.ConfirmedCheat);
+        int tamperCnt = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.AntiForensicTampering);
+        int reviewCnt = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.SuspiciousNeedsReview);
+        output.WriteLine($" Categories: Injection={activeInj} | Confirmed={confCheat} | Tampering={tamperCnt} | Review={reviewCnt}");
         WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
 
         if (report.RunningProcesses.Count > 0)
@@ -100,6 +106,12 @@ public static class ConsoleReportRenderer
         {
             output.WriteLine();
             WriteLineColored(output, $"KEY FINDINGS ({actionable.Count})", ConsoleColor.Yellow, color);
+            DateTimeOffset? javawStartUtc = report.RunningProcesses
+                .Where(p => p.ProcessName.StartsWith("java", StringComparison.OrdinalIgnoreCase) && p.StartTime.HasValue)
+                .Select(p => (DateTimeOffset?)p.StartTime!.Value.ToUniversalTime())
+                .OrderByDescending(t => t)
+                .FirstOrDefault();
+
             int idx = 1;
             foreach (var f in actionable.Take(12))
             {
@@ -111,17 +123,26 @@ public static class ConsoleReportRenderer
                     _ => ConsoleColor.Cyan
                 };
 
+                string bucket = FindingCategoryMapper.Classify(f);
                 output.Write($"  {idx++,2}. ");
                 WriteColored(output, $"[{f.Severity.ToString().ToUpperInvariant()}]", sevColor, color);
-                output.WriteLine($" {SanitizeForConsole(f.FindingTitle)}");
+                output.WriteLine($" [{bucket}] {SanitizeForConsole(f.FindingTitle)}");
                 if (!string.IsNullOrWhiteSpace(f.FilePath))
                     output.WriteLine($"      File: {SanitizeForConsole(f.GetRedactedPath())}");
                 if (f.ObservedTimestamp.HasValue)
-                    output.WriteLine($"      Time: {ForensicTimeFormatter.FormatIstDateTime(f.ObservedTimestamp.Value)}");
+                {
+                    string rel = FindingCategoryMapper.FormatSessionRelativeOffset(f.ObservedTimestamp.Value, javawStartUtc, report.ScanStartedAt);
+                    output.WriteLine($"      Time: {ForensicTimeFormatter.FormatIstDateTime(f.ObservedTimestamp.Value)} ({rel})");
+                }
                 if (!string.IsNullOrWhiteSpace(f.Interpretation))
                 {
                     string shortFact = f.Interpretation.Length > 150 ? f.Interpretation[..150] + "..." : f.Interpretation;
                     output.WriteLine($"      Note: {SanitizeForConsole(shortFact)}");
+                }
+                if (!string.IsNullOrWhiteSpace(f.WhyItMatters))
+                {
+                    string shortWhy = f.WhyItMatters.Length > 140 ? f.WhyItMatters[..140] + "..." : f.WhyItMatters;
+                    output.WriteLine($"      Why : {SanitizeForConsole(shortWhy)}");
                 }
             }
             if (actionable.Count > 12)

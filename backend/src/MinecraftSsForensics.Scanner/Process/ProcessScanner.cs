@@ -272,6 +272,8 @@ public class ProcessScanner : IProcessScanner
                             ScanOpenFileHandles(proc, item);
                             ScanExternalHandlesTargetingGameProcess(item, wmiMeta);
                             ScanUnbackedThreads(proc, item);
+                            if (item.ModuleEnumerationStatus != ModuleEnumerationStatus.AccessDenied)
+                                ScanReflectiveInjections(proc, item, item.LoadedModules);
                             CheckOpenGlRenderHooks(proc, item);
                             CheckLoadedModulesForZeroedPeHeaders(proc, item);
                             item.HasActiveJvmAttachPipe = ScanJvmAttachPipes(proc.Id).Count > 0;
@@ -451,12 +453,8 @@ public class ProcessScanner : IProcessScanner
             item.ModuleEnumerationNote = $"Module enumeration failed: {ex.Message}";
         }
 
-        // Isolated, safe, read-only scan for unbacked reflective PE image injection
-        if (item.IsGameProcess && item.ModuleEnumerationStatus != ModuleEnumerationStatus.AccessDenied)
-        {
-            ScanReflectiveInjections(proc, item, modules);
-        }
-
+        // ScanReflectiveInjections runs after ScanUnbackedThreads inside ScanProcesses so RWX regions
+        // can be corroborated against unbacked thread start addresses (Guardrail #3).
         return modules;
     }
 
@@ -1378,6 +1376,7 @@ public class ProcessScanner : IProcessScanner
             IntPtr currentAddr = IntPtr.Zero;
             uint mbiSize = (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>();
             int injectionCount = 0;
+            var sw = Stopwatch.StartNew();
             var loadedBases = new HashSet<ulong>(modules.Where(m => m.BaseAddressRaw > 0).Select(m => m.BaseAddressRaw));
             var loadedPaths = new HashSet<string>(
                 modules.Where(m => !string.IsNullOrWhiteSpace(m.FilePath) && !m.FilePath.StartsWith("<", StringComparison.Ordinal))
@@ -1385,9 +1384,15 @@ public class ProcessScanner : IProcessScanner
                 StringComparer.OrdinalIgnoreCase);
             var seenImageBases = new HashSet<ulong>();
             var mappedSb = new StringBuilder(512);
+            var unbackedThreadAddrs = item.UnbackedThreads.Select(t => t.StartAddressRaw).ToList();
 
-            while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 && (injectionCount < 10 || item.PebUnlinkedImagePaths.Count < 10))
+            while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 &&
+                   sw.ElapsedMilliseconds < 2000 &&
+                   (injectionCount < 10 || item.PebUnlinkedImagePaths.Count < 10))
             {
+                ulong regionBase = (ulong)mbi.BaseAddress;
+                long regionSize = (long)mbi.RegionSize;
+
                 if (mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE && item.PebUnlinkedImagePaths.Count < 10)
                 {
                     ulong allocBase = (ulong)mbi.AllocationBase;
@@ -1407,69 +1412,56 @@ public class ProcessScanner : IProcessScanner
                     }
                 }
 
+                // Guardrail #3: never flag bare private RWX regions (HotSpot JIT / JNA) without corroboration
+                // by MZ header, manual-map/JNI/MinHook/ImGui/cheat markers (including adjacent private R/RW pages),
+                // or an unbacked thread starting inside the region.
                 if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && injectionCount < 10)
                 {
                     bool isExec = (mbi.Protect == PAGE_EXECUTE_READWRITE) ||
                                   (mbi.Protect == PAGE_EXECUTE_READ) ||
                                   (mbi.Protect == PAGE_EXECUTE);
 
-                    if (isExec && (long)mbi.RegionSize >= 4096)
+                    if (isExec && regionSize >= 4096)
                     {
                         byte[] sample = new byte[64];
                         if (ReadProcessMemory(hProcess, mbi.BaseAddress, sample, sample.Length, out var bytesRead) && (long)bytesRead >= 2)
                         {
                             bool hasMz = sample[0] == 0x4D && sample[1] == 0x5A;
+                            bool hasUnbackedThread = unbackedThreadAddrs.Any(a => a >= regionBase && a < regionBase + (ulong)regionSize);
                             string? erasedHeaderEvidence = null;
 
-                            // Detect PE-header-erased manual-mapped native injectors containing C++ JNI / MinHook / ImGui markers
-                            if (!hasMz && (long)mbi.RegionSize <= 8 * 1024 * 1024 && (long)mbi.RegionSize >= 16384)
+                            if (!hasMz && regionSize >= 16384 && regionSize <= 32 * 1024 * 1024)
                             {
-                                int probeLen = (int)Math.Min(128 * 1024, (long)mbi.RegionSize);
-                                byte[] execProbe = new byte[probeLen];
-                                if (ReadProcessMemory(hProcess, mbi.BaseAddress, execProbe, probeLen, out var execRead) && (long)execRead >= 1024)
-                                {
-                                    string asciiText = Encoding.ASCII.GetString(execProbe, 0, (int)(long)execRead);
-                                    bool hasJniHook = asciiText.Contains("JNI_GetCreatedJavaVMs", StringComparison.Ordinal) ||
-                                                      asciiText.Contains("RetransformClasses", StringComparison.Ordinal) ||
-                                                      asciiText.Contains("RedefineClasses", StringComparison.Ordinal) ||
-                                                      asciiText.Contains("MH_CreateHook", StringComparison.Ordinal);
-                                    string? cheatTok = CheatDetectionDatabase.HighSpecificityMemoryIndicators.FirstOrDefault(tok =>
-                                        asciiText.Contains(tok, StringComparison.OrdinalIgnoreCase));
-
-                                    if (hasJniHook || cheatTok != null)
-                                    {
-                                        erasedHeaderEvidence = cheatTok != null
-                                            ? $"cheat token '{cheatTok}'"
-                                            : "native JNI/JVMTI hook markers in PE-header-stripped RX/RWX page";
-                                    }
-                                }
+                                erasedHeaderEvidence = ProbePrivateExecAndAdjacentRdata(hProcess, mbi.BaseAddress, regionSize);
                             }
 
-                            if (hasMz || erasedHeaderEvidence != null)
+                            if (hasMz || erasedHeaderEvidence != null || hasUnbackedThread)
                             {
                                 injectionCount++;
-                                string baseAddrHex = $"0x{(ulong)mbi.BaseAddress:X}";
-                                long sizeBytes = (long)mbi.RegionSize;
+                                string baseAddrHex = $"0x{regionBase:X}";
+                                string reason = hasMz
+                                    ? $"Unbacked private executable memory region ({regionSize / 1024} KB) containing PE DOS header (MZ). Known reflective DLL injection indicator."
+                                    : erasedHeaderEvidence != null
+                                        ? $"Unbacked private executable memory region ({regionSize / 1024} KB) corroborated by {erasedHeaderEvidence}. Potential header-stripped manual-mapped DLL."
+                                        : $"Unbacked private executable memory region ({regionSize / 1024} KB) hosts an active unbacked thread start address.";
 
                                 var modInfo = new LoadedModuleInfo
                                 {
                                     ModuleName = hasMz ? $"[Manual Mapped PE: {baseAddrHex}]" : $"[Unbacked Hook Region: {baseAddrHex}]",
                                     FilePath = $"<VirtualMemory:{baseAddrHex}>",
                                     BaseAddressHex = baseAddrHex,
-                                    BaseAddressRaw = (ulong)mbi.BaseAddress,
-                                    ModuleMemorySize = sizeBytes,
-                                    FileSizeBytes = sizeBytes,
+                                    BaseAddressRaw = regionBase,
+                                    ModuleMemorySize = regionSize,
+                                    FileSizeBytes = regionSize,
                                     CollectionTimeUtc = DateTimeOffset.UtcNow,
                                     ModuleEnumerationStatus = ModuleEnumerationStatus.Complete,
                                     IsStandardSystemModule = false,
                                     IsSuspiciousLocation = true,
                                     IsRecognizedJavaNativeLibrary = false,
-                                    ProvenanceAssessment = hasMz
-                                        ? $"Unbacked private executable memory region ({sizeBytes / 1024} KB) containing PE DOS header (MZ). Known reflective DLL injection indicator."
-                                        : $"Unbacked private executable memory region ({sizeBytes / 1024} KB) containing {erasedHeaderEvidence}. Potential header-stripped manual-mapped DLL."
+                                    ProvenanceAssessment = reason
                                 };
 
-                                var modInstId = new ModuleInstanceId(item.ProcessInstanceId ?? $"proc:local:{proc.Id}", baseAddrHex, sizeBytes, "reflective-pe");
+                                var modInstId = new ModuleInstanceId(item.ProcessInstanceId ?? $"proc:local:{proc.Id}", baseAddrHex, regionSize, "reflective-pe");
                                 modInfo.ModuleInstanceId = modInstId.ToString();
 
                                 modules.Add(modInfo);
@@ -1478,8 +1470,8 @@ public class ProcessScanner : IProcessScanner
                     }
                 }
 
-                ulong nextAddr = (ulong)mbi.BaseAddress + (ulong)mbi.RegionSize;
-                if (nextAddr <= (ulong)mbi.BaseAddress) break;
+                ulong nextAddr = regionBase + (ulong)regionSize;
+                if (nextAddr <= regionBase) break;
                 currentAddr = (IntPtr)nextAddr;
             }
         }
@@ -1491,6 +1483,62 @@ public class ProcessScanner : IProcessScanner
         {
             CloseHandle(hProcess);
         }
+    }
+
+    private static string? ProbePrivateExecAndAdjacentRdata(IntPtr hProcess, IntPtr baseAddr, long regionSize)
+    {
+        string? hit = ProbeSingleMemoryRegionForManualMapMarkers(hProcess, baseAddr, regionSize);
+        if (hit != null) return hit;
+
+        // Check up to 2 adjacent committed MEM_PRIVATE R/RW pages (split .text RX + .rdata R/RW layout)
+        uint mbiSize = (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>();
+        ulong cursor = (ulong)baseAddr + (ulong)regionSize;
+        for (int hop = 0; hop < 2; hop++)
+        {
+            if (VirtualQueryEx(hProcess, (IntPtr)cursor, out var nextMbi, mbiSize) == 0)
+                break;
+            long nextSize = (long)nextMbi.RegionSize;
+            if (nextMbi.State != MEM_COMMIT || nextMbi.Type != MEM_PRIVATE || nextSize <= 0 || nextSize > 16 * 1024 * 1024)
+                break;
+
+            bool isReadableData = (nextMbi.Protect & PAGE_GUARD) == 0 &&
+                                  ((nextMbi.Protect & 0xFF) is PAGE_READONLY or PAGE_READWRITE or PAGE_WRITECOPY);
+            if (isReadableData)
+            {
+                string? adjHit = ProbeSingleMemoryRegionForManualMapMarkers(hProcess, nextMbi.BaseAddress, nextSize);
+                if (adjHit != null)
+                    return $"{adjHit} (adjacent private .rdata region)";
+            }
+
+            ulong nextCursor = (ulong)nextMbi.BaseAddress + (ulong)nextSize;
+            if (nextCursor <= cursor) break;
+            cursor = nextCursor;
+        }
+        return null;
+    }
+
+    private static string? ProbeSingleMemoryRegionForManualMapMarkers(IntPtr hProcess, IntPtr regionAddr, long regionSize)
+    {
+        int probeLen = (int)Math.Min(256 * 1024, regionSize);
+        byte[] probe = new byte[probeLen];
+        if (!ReadProcessMemory(hProcess, regionAddr, probe, probeLen, out var readPtr) || (long)readPtr < 1024)
+            return null;
+
+        string asciiText = Encoding.ASCII.GetString(probe, 0, (int)(long)readPtr);
+        bool hasJniHook = asciiText.Contains("JNI_GetCreatedJavaVMs", StringComparison.Ordinal) ||
+                          asciiText.Contains("RetransformClasses", StringComparison.Ordinal) ||
+                          asciiText.Contains("RedefineClasses", StringComparison.Ordinal) ||
+                          asciiText.Contains("MH_CreateHook", StringComparison.Ordinal) ||
+                          asciiText.Contains("imgui", StringComparison.OrdinalIgnoreCase);
+
+        string? cheatTok = CheatDetectionDatabase.HighSpecificityMemoryIndicators.FirstOrDefault(tok =>
+            asciiText.Contains(tok, StringComparison.OrdinalIgnoreCase));
+
+        if (cheatTok != null)
+            return $"cheat token '{cheatTok}'";
+        if (hasJniHook)
+            return "native JNI/JVMTI/MinHook/ImGui markers";
+        return null;
     }
 
     private static void ScanExternalHandlesTargetingGameProcess(
