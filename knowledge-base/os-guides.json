@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-12-20",
+  "guides": [
+    {
+      "id": "guide-windows",
+      "title": "Windows Screenshare Verification Checklist",
+      "platform": "windows",
+      "summary": "Read-only verification workflow for Windows 10/11 covering services, Prefetch, USN Journal, BAM, Event Logs, and process memory.",
+      "limitations": ["Standard User runs cannot inspect C:\\Windows\\Prefetch, USN Journal, Security Event Log, or PPL processes; run elevated for full telemetry.", "User-mode tools cannot guarantee detection of Ring-0 kernel rootkits."],
+      "steps": [
+        { "phase": 1, "title": "Consent, Elevation & Environment Check", "details": "Explain the read-only scan scope, confirm user consent, and note OS boot time, connected volumes (especially non-journaled FAT32/exFAT), and whether the scanner ran as Administrator.", "commands": ["MinecraftSsLauncher.exe", "Get-CimInstance Win32_OperatingSystem | Select-Object LastBootUpTime"] },
+        { "phase": 2, "title": "Critical Services & Suspended Threads", "details": "Check SysMain, PcaSvc, DPS, EventLog, Schedule, Bam, DusmSvc, Appinfo, CDPSvc, DcomLaunch, PlugPlay, wsearch, and WinDefend for stopped states, post-launch restarts, or suspended worker threads. Account for debloat scripts before escalating.", "commands": ["Get-Service SysMain,PcaSvc,DPS,EventLog,Schedule,DusmSvc,Appinfo,CDPSvc,DcomLaunch,PlugPlay,WSearch,WinDefend"] },
+        { "phase": 3, "title": "Mods, JVM Flags & Active Process Memory", "details": "Review unverified/flagged mods (hash-verified Modrinth/CurseForge mods are whitelisted), -javaagent/-agentpath args, unsigned temp DLLs loaded into javaw.exe, and corroborated RWX/manual-map regions.", "commands": ["Get-CimInstance Win32_Process -Filter \"Name='javaw.exe'\" | Select-Object ProcessId,CommandLine"] },
+        { "phase": 4, "title": "Execution History & Self-Destruct Traces", "details": "Cross-reference Prefetch (including deleted targets, Read-Only/Hidden flags, and duplicate hashes), BAM/DAM, Win11 PCA logs, USN Journal deletions/renames, Recycle Bin ($I + Event 10006), and rotated .log.gz files.", "commands": ["dir /ar %WINDIR%\\Prefetch", "dir /r %USERPROFILE%\\Downloads"] },
+        { "phase": 5, "title": "Event Logs, Defender & Kernel Integrity", "details": "Review Event IDs 104/1102 (cleared logs), 3079 (USN deleted), 4616 (clock jump), 7045 (new service/driver), 4104/4103 (PowerShell), 5007/1116/1117 (Defender), DSE/TestSigning, Secure Boot, and optional Sysmon 6/7/8/10/11.", "commands": ["wevtutil qe \"Microsoft-Windows-Windows Defender/Operational\" /q:\"*[System[(EventID=5007 or EventID=1116 or EventID=1117)]]\" /c:10 /rd:true /f:text"] }
+      ]
+    },
+    {
+      "id": "guide-macos",
+      "title": "macOS Screenshare Verification Checklist",
+      "platform": "macos",
+      "summary": "Read-only workflow for Apple Silicon (arm64) and Intel (x64) Macs using shell history, quarantine databases, dylib inspection, and Unified Logging.",
+      "limitations": ["macOS does not provide Prefetch, BAM, or an NTFS USN Journal.", "Inspecting other processes via vmmap may require elevated privileges or SIP considerations."],
+      "steps": [
+        { "phase": 1, "title": "Confirm Architecture & Security Posture", "details": "Record Apple Silicon vs Intel architecture, macOS version, System Integrity Protection (SIP), and Gatekeeper assessment state.", "commands": ["uname -m && sw_vers", "csrutil status", "spctl --status"] },
+        { "phase": 2, "title": "Inspect Minecraft Instances & Libraries", "details": "Check ~/Library/Application Support/minecraft, Prism, MultiMC, Modrinth, Lunar, Badlion, and hidden home dot-directories. Compare library JAR modification times against launcher_profiles.json.", "commands": ["ls -la ~/Library/Application\\ Support/minecraft/mods", "ls -la ~/ | grep '^\\.'"] },
+        { "phase": 3, "title": "Review Active Java Process & Dylibs", "details": "Inspect full java command-line flags for -javaagent and check loaded .dylib paths outside /usr/lib, /System, JDK, and official launcher caches.", "commands": ["ps -ef | grep java", "vmmap $(pgrep -n java) 2>/dev/null | grep -i '\\.dylib'"] },
+        { "phase": 4, "title": "Shell History, Quarantine & Persistence", "details": "Search ~/.zsh_history and ~/.bash_history for DYLD_INSERT_LIBRARIES, -javaagent, curl/rm wiping, review com.apple.quarantine / LSQuarantineEventsV2 hosts, LaunchAgents, ~/.Trash, and recent Unified Logs.", "commands": ["grep -iE 'DYLD_INSERT_LIBRARIES|javaagent|dylib|rm -rf|curl|wget' ~/.zsh_history ~/.bash_history 2>/dev/null", "log show --last 1h --predicate 'process == \"java\"' 2>/dev/null | tail -40"] }
+      ]
+    },
+    {
+      "id": "guide-linux",
+      "title": "Linux Screenshare Verification Checklist",
+      "platform": "linux",
+      "summary": "Read-only workflow across Ubuntu, Debian, Arch, Fedora, Flatpak, Snap, and AppImage using /proc, shell histories, systemd, and uinput tools.",
+      "limitations": ["Linux has no Prefetch, BAM, or NTFS USN Journal; shell history and live /proc state are primary sources.", "Reading /proc/<pid>/environ or journalctl system entries may require sudo."],
+      "steps": [
+        { "phase": 1, "title": "Environment & Launcher Discovery", "details": "Check distro/kernel info and locate Minecraft across ~/.minecraft, XDG directories, Flatpak (~/.var/app/...), Snap, Prism, MultiMC, Modrinth, and Lunar.", "commands": ["cat /etc/os-release && uname -a", "ls -la ~/ | grep '^\\.'"] },
+        { "phase": 2, "title": "Inspect /proc for LD_PRELOAD, memfd & Deleted Binaries", "details": "Audit /proc/<pid>/cmdline, /proc/<pid>/environ (LD_PRELOAD), /proc/<pid>/exe, and /proc/<pid>/maps for unexpected .so libraries, /memfd: anonymous mappings, or (deleted) running binaries.", "commands": ["for pid in $(pgrep java); do tr '\\0' '\\n' < /proc/$pid/environ | grep -iE 'preload|agent|inject'; done", "grep -iE '\\.so|memfd|\\(deleted\\)' /proc/$(pgrep -n java)/maps"] },
+        { "phase": 3, "title": "Shell History, Trash & Persistence", "details": "Inspect ~/.bash_history, ~/.zsh_history, ~/.local/share/fish/fish_history, shell RC exports, ~/.config/systemd/user, crontab, and ~/.local/share/Trash/info.", "commands": ["grep -iE 'LD_PRELOAD|javaagent|rm -rf|curl|wget|base64' ~/.bash_history ~/.zsh_history 2>/dev/null", "ls -la ~/.config/systemd/user/ 2>/dev/null"] },
+        { "phase": 4, "title": "Input Automation & Journal Logs", "details": "Check for running xdotool, ydotool/ydotoold, dotool, evemu, or AutoKey processes alongside Minecraft and review recent journalctl entries.", "commands": ["ps -ef | grep -iE 'xdotool|ydotool|dotool|evemu|autokey'", "journalctl --since '2 hours ago' 2>/dev/null | grep -iE 'java|minecraft|ptrace|segfault' | tail -40"] }
+      ]
+    },
+    {
+      "id": "guide-alt-checking",
+      "title": "Privacy-Safe Alt Account Checking Guide",
+      "platform": "all",
+      "summary": "Verify cached Minecraft usernames and UUIDs across launchers without ever reading, copying, or exposing authentication tokens.",
+      "limitations": ["Shared family machines, siblings, or legitimate secondary testing accounts can produce multiple usernames without ban evasion."],
+      "steps": [
+        { "phase": 1, "title": "Token Safety Rule", "details": "NEVER extract, copy, screenshot, or transmit OAuth, Microsoft, access, refresh, or session tokens. Record only display usernames, UUIDs, account type (MSA/Mojang/Offline), launcher source, and last-used timestamps.", "commands": [] },
+        { "phase": 2, "title": "Cross-Launcher Account Sources", "details": "Check Official (launcher_accounts.json / launcher_profiles.json / usercache.json), Prism Launcher (accounts.json), MultiMC (accounts.json), Modrinth App (app.db SQLite), Lunar Client (accounts.json), LabyMod (accounts.json), Feather, ATLauncher, SKlauncher (v3.2 metadata / v4.0 accounts.json), and TLauncher.", "commands": [] },
+        { "phase": 3, "title": "Correlate Against Server Records", "details": "Compare discovered usernames/UUIDs against your server moderation/ban history rather than assuming multiple launcher entries prove ban evasion.", "commands": [] }
+      ]
+    }
+  ]
+}

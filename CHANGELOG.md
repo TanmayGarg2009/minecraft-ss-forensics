@@ -4,6 +4,33 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [4.0.0] - 2026-12-20
+
+### Deep Cross-Platform Forensics, Versioned Knowledge Base, Alt Accounts & Zero-Prerequisite Launchers
+- **Carry-Over `v3.3.2` Polish Fixes**:
+  - Increased NTFS USN Journal primary-volume read budget (`12 s` / `8,000` iterations, secondary `4 s`) while explicitly capturing post-boot `JAVA.EXE-`/`JAVAW.EXE-` Prefetch tamper events (`ANTIFORENSIC-PREFETCH-USN-TAMPERED`).
+  - Fixed double-escaped `&amp;middot;` entity in `StandaloneHtmlExporter` Overview category cards so separators render cleanly as `·`.
+  - Deduplicated Windows Defender Operational Event `1116` (detection) and `1117` (action taken) pairs matching the same normalized `(FilePath, ThreatName)` within 30 seconds (`AntiForensicScanner.MergeCorrelatedDefenderFindings`).
+- **Website-Ready Embedded Knowledge Base (`knowledge-base/` & `KnowledgeBaseLoader`)**:
+  - Added versioned JSON schemas (`knowledge-base/schema/*.schema.json`) and curated offline datasets: 45 bypass techniques (`bypasses.json`), 7 cheat families (`cheats.json`), 4 OS verification guides (`os-guides.json`), and 22 official read-only tools (`tools.json`).
+  - Embedded datasets directly inside `MinecraftSsForensics.Scanner` and added `export-kb` CLI command to emit `knowledge-base-bundle.json` for companion website consumption.
+  - Added expandable **How This Works & Manual Verification** `<details>` drawers on HTML report findings and a searchable **Knowledge Base** tab.
+- **Deep Windows & Kernel-Level Forensics**:
+  - Added `NtfsDeepInspector`: bounded raw MFT `$STANDARD_INFORMATION` (`0x10`) vs `$FILE_NAME` (`0x30`) timestomp checks (`FSCTL_GET_NTFS_FILE_RECORD`, admin-gated), Unicode RTLO/invisible/mixed-script homoglyph spoofing (`FILE-UNICODE-SPOOFING`), scoped ADS checks on Minecraft/mods roots, and `Help\OEM\IndexStore\Cache` inspection.
+  - Expanded `AntiForensicScanner` (12 critical services + `WinDefend`, `Bam` driver disabled check, System EID `10006` Recycle Bin clear, `Kernel-PnP/Configuration` EID `400`, ScriptBlock/ActivityFeed policy checks, Secure Boot/Measured Boot anomalies, and read-only suspended service thread inspection via `NtQuerySystemInformation(5)`).
+  - Expanded `KernelAndPersistenceScanner` (PowerShell Operational `4103`/`4100` & classic `403`/`600`/`800`, plus optional read-only Sysmon Operational EID `6`/`7`/`8`/`10`/`11`).
+  - Extended `HistoricalEvidenceScanner` (Prefetch Hidden attribute, duplicate SHA-256 overwrite anomaly, and spoofed-extension `PK\x03\x04` references), `ServiceMemoryForensics` (`DcomLaunch`, `DWM`, and `DPS` localhost MUP), `CheatDetectionDatabase` (additional BYOVD/LOLDrivers tokens), `StaticBytecodeAnalyzer` (Java 22+ Panama FFM, `allowAttachSelf`, self-deletion, base64 `PK`/`CAFEBABE`), `FileDiscoveryScanner` (expanded peripheral macro suites), and `UsbHistoryScanner` (calibrated FAT32/exFAT non-journaled drive context & cloud-sync folder notice).
+- **Privacy-Safe Alt Account Discovery (`AltAccountScanner`)**:
+  - Cross-platform discovery across Official Launcher, MS Store, `usercache.json`, LabyMod, SKlauncher (`accounts.bin` presence / v4.0 JSON), Prism/MultiMC, Modrinth (`app.db`, `Pooling=false`), Lunar, Feather, ATLauncher, TLauncher, and Badlion.
+  - Strictly reads ONLY usernames, UUIDs, account types, launcher names, and last-used timestamps — **never** OAuth, access, or refresh tokens — with a dedicated `Alt Accounts` HTML tab and explicit consent-banner disclosure.
+- **Cross-Platform `net8.0` Retargeting & Native Collectors**:
+  - Retargeted `Scanner`, `Scanner.App`, and `Scanner.Tests` to `net8.0` (keeping WPF `Viewer.App` strictly Windows-only `net8.0-windows`).
+  - Added `MacOsForensicCollector` (`DYLD_INSERT_LIBRARIES`, `vmmap`, shell histories, `~/.Trash`, `LaunchAgents`, `csrutil`/`spctl`, `LSQuarantineEventsV2`, macro apps) and `LinuxForensicCollector` (`/proc/<pid>/{exe,environ,maps}` `/memfd:` & deleted `.so`, shell histories/RC files, Trash, systemd user units, active `xdotool`/`ydotool`, `journalctl`), plus dynamic macOS/Linux/Flatpak/Snap roots in `InstallationLocator`.
+- **Zero-Prerequisite Native Launchers & Cross-Platform Release CI**:
+  - Added trimmed self-contained single-file `MinecraftSsLauncher.exe` (Windows, SHA-256 fail-closed, optional UAC prompt with standard-user fallback, zero Defender modifications), `MinecraftSsLauncher.command` + `install-mac.sh` (macOS), `minecraft-ss-launcher.sh` (Linux), and updated `build.ps1` and GitHub Actions workflows for Windows/macOS/Linux matrix builds.
+
+---
+
 ## [3.3.2] - 2026-12-19
 
 ### Smart Deleted-File Escalation, Defender Operational Event Log, Session-Log Cross-Check & Scoped Download Audit

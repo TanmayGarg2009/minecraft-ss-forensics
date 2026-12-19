@@ -6,6 +6,7 @@ using System.Text;
 using MinecraftSsForensics.Scanner.Cli;
 using MinecraftSsForensics.Scanner.Engine;
 using MinecraftSsForensics.Scanner.Export;
+using MinecraftSsForensics.Scanner.KnowledgeBase;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
 using MinecraftSsForensics.Scanner.Policy;
@@ -33,7 +34,19 @@ public static class HeadlessCli
 
             if (verb is "--version" or "-v")
             {
-                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 3.3.2");
+                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 4.0.0");
+                return 0;
+            }
+
+            if (verb == "export-kb")
+            {
+                string outPath = args.Length >= 2 && !string.IsNullOrWhiteSpace(args[1])
+                    ? args[1]
+                    : Path.Combine(Environment.CurrentDirectory, "knowledge-base-bundle.json");
+                string? dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(outPath, KnowledgeBaseLoader.SerializeBundleJson(indented: true), Encoding.UTF8);
+                stdout.WriteLine($"Exported Knowledge Base bundle: {Path.GetFullPath(outPath)}");
                 return 0;
             }
 
@@ -259,13 +272,14 @@ public static class HeadlessCli
 
     private static void PrintHelp(TextWriter output)
     {
-        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v3.3.2");
+        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v4.0.0");
         output.WriteLine();
         output.WriteLine("Usage:");
         output.WriteLine("  MinecraftSsForensics.exe                             Launch interactive CMD prompt");
         output.WriteLine("  MinecraftSsForensics.exe scan --consent [options]    Run headless CLI scan");
         output.WriteLine("  MinecraftSsForensics.exe verify <report.json>        Verify report SHA-256 integrity seal");
         output.WriteLine("  MinecraftSsForensics.exe inspect <report.json>       Inspect sealed JSON report in CMD");
+        output.WriteLine("  MinecraftSsForensics.exe export-kb [out.json]        Export embedded Knowledge Base JSON bundle");
         output.WriteLine("  MinecraftSsForensics.exe list-policies               List built-in gamemode rulesets");
         output.WriteLine("  MinecraftSsForensics.exe --help                      Show help");
         output.WriteLine();

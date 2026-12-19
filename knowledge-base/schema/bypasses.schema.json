@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://minecraft-ss-forensics.local/schema/bypasses.schema.json",
+  "title": "SS Forensics Bypass Knowledge Base",
+  "type": "object",
+  "required": ["schemaVersion", "updatedAt", "entries"],
+  "properties": {
+    "schemaVersion": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "entries": {
+      "type": "array",
+      "minItems": 40,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "category",
+          "level",
+          "os",
+          "riskLevel",
+          "summary",
+          "howItWorks",
+          "automatedIndicators",
+          "manualVerification",
+          "falsePositiveNotes",
+          "relatedRuleIds"
+        ],
+        "properties": {
+          "id": { "type": "string", "pattern": "^kb-[a-z0-9-]+$" },
+          "title": { "type": "string" },
+          "category": { "type": "string" },
+          "level": { "type": "string", "enum": ["Beginner", "Intermediate", "Advanced"] },
+          "os": { "type": "array", "items": { "type": "string", "enum": ["windows", "macos", "linux"] }, "minItems": 1 },
+          "riskLevel": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+          "summary": { "type": "string" },
+          "howItWorks": { "type": "string" },
+          "automatedIndicators": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "manualVerification": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "falsePositiveNotes": { "type": "string" },
+          "relatedRuleIds": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

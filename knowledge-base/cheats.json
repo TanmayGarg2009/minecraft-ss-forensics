@@ -1,0 +1,83 @@
+{
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-12-20",
+  "families": [
+    {
+      "id": "fam-internal-mod",
+      "name": "Internal Fabric / Forge / NeoForge Cheat Mods",
+      "vector": "Mod JAR loaded directly by game loader",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "Critical",
+      "summary": "Standard or disguised .jar mods placed inside mods/ (or renamed) implementing combat, render, crystal/anchor, or movement modules.",
+      "behavioralSignals": ["Unverified SHA-256 on Modrinth/CurseForge", "Combat/hitbox/packet Mixin targets", "Heavy or invisible Unicode obfuscation", "Mismatched fabric.mod.json / mods.toml identity"],
+      "artifactsLeft": ["JAR on disk (or USN/Prefetch deletion traces)", "Rotated .log.gz loaded mod entries", "RecentDocs / OpenSavePidlMRU / browser download records"],
+      "relatedKbIds": ["kb-bytecode-obfuscation", "kb-mod-panama-dynamic-loader", "kb-hex-editing"]
+    },
+    {
+      "id": "fam-ghost-injector",
+      "name": "External Ghost Clients & Native Injectors",
+      "vector": "Manual-mapped DLL/SO/dylib or JNI/JVMTI agent",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "Critical",
+      "summary": "External executables or native libraries injected into a running javaw.exe / java process with self-destruct cleanup.",
+      "behavioralSignals": ["Unsigned native DLL loaded from Temp/AppData", "Unbacked RX/RWX PE regions with JNI/MinHook/ImGui traits", "External unsigned process holding VM_WRITE/CREATE_THREAD handles", "Linux /memfd: or (deleted) .so mappings"],
+      "artifactsLeft": ["BAM/Prefetch/PCA execution entries", "DPS/PcaSvc/DcomLaunch RAM strings", "USN delete/rename bursts", "CrashDump .dmp snapshots"],
+      "relatedKbIds": ["kb-dll-injection", "kb-process-hollowing", "kb-jvmti-classfileloadhook", "kb-shellcode-injection", "kb-linux-memfd-deleted", "kb-macos-dyld-inject"]
+    },
+    {
+      "id": "fam-javaagent",
+      "name": "Java Agent & ClassLoader Droppers",
+      "vector": "-javaagent / -agentpath / dynamic ClassLoader",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "High",
+      "summary": "Agents loaded at JVM launch or dynamically attached via VirtualMachine.loadAgent / Lookup.defineClass / Panama FFM.",
+      "behavioralSignals": ["Premain-Class / Agent-Class manifest entries", "Suspicious -javaagent flags or JAVA_TOOL_OPTIONS", "URLClassLoader or base64 PK/CAFEBABE blobs", "allowAttachSelf enabled"],
+      "artifactsLeft": ["Launcher profile JVM args", "hsperfdata_<user> snapshot", "Prefetch JAVA/JAVAW loaded-file references"],
+      "relatedKbIds": ["kb-javaagent-injection", "kb-mod-panama-dynamic-loader", "kb-dcomlaunch-jar"]
+    },
+    {
+      "id": "fam-kernel-byovd",
+      "name": "Kernel-Mode Cheats & BYOVD Mappers",
+      "vector": "Signed vulnerable driver / DSE bypass / UEFI",
+      "os": ["windows"],
+      "riskLevel": "Critical",
+      "summary": "Low-level cheats reading/writing game memory from Ring-0 or hiding processes/drivers from user-mode enumeration.",
+      "behavioralSignals": ["DSE disabled or TestSigning active", "LOLDrivers/BYOVD driver installed via Event 7045", "Secure Boot disabled with MeasuredBoot deviation"],
+      "artifactsLeft": ["System Event ID 7045", "CodeIntegrity/Operational 3001/3004/3077", "Registry Services entries & Sysmon Event 6"],
+      "relatedKbIds": ["kb-byovd-loldrivers", "kb-dkom-pool-tags", "kb-uefi-bootkits"]
+    },
+    {
+      "id": "fam-autoclicker-macro",
+      "name": "Autoclickers, Scripts & Hardware Mouse Macros",
+      "vector": "Synthetic input injection / peripheral firmware",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "Medium",
+      "summary": "External clickers, AutoHotkey scripts, mouse software loops, or Linux uinput daemons simulating rapid clicks.",
+      "behavioralSignals": ["Compiled AHK script markers", "Recently modified LGHUB/Synapse/iCUE/Glorious/Bloody/Wooting profiles", "Active xdotool/ydotoold/dotool alongside Minecraft", "dwm.exe Macro keyword hits"],
+      "artifactsLeft": ["Peripheral profile DB/JSON timestamps", "BAM/Prefetch execution records", "ConsoleHost_history / shell history"],
+      "relatedKbIds": ["kb-macros-scripts", "kb-linux-uinput-macros"]
+    },
+    {
+      "id": "fam-visual-xray",
+      "name": "X-Ray Resource Packs & Shaders",
+      "vector": "Active texture/model overrides in options.txt",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "Medium",
+      "summary": "Packs that make terrain transparent or highlight ores by replacing stone/deepslate textures or block models.",
+      "behavioralSignals": ["Active pack listed in options.txt", "Transparent <110B stone.png/deepslate.png stubs", "Empty block model JSON definitions"],
+      "artifactsLeft": ["options.txt resourcePacks list", "ZIP archive under resourcepacks/"],
+      "relatedKbIds": ["kb-xray-resourcepacks"]
+    },
+    {
+      "id": "fam-fileless-proxy",
+      "name": "Fileless LotL Loaders & External Proxies",
+      "vector": "PowerShell memory execution / remote relay",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "High",
+      "summary": "Memory-only loaders via PowerShell/WMI/mshta or external packet-relay proxies that leave local game folders clean.",
+      "behavioralSignals": ["PowerShell 4104/4103 encoded blobs & Assembly::Load", "DNS cache entries matching known cheat portals", "Non-direct relay endpoints in network inspection"],
+      "artifactsLeft": ["PowerShell Operational Event Logs", "Local DNS cache", "Browser download metadata"],
+      "relatedKbIds": ["kb-fileless-lotl", "kb-wmic-execution", "kb-proxy-clients"]
+    }
+  ]
+}

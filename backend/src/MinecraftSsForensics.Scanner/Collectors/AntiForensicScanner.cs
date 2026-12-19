@@ -4,6 +4,7 @@ using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Security.Cryptography.X509Certificates;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Models;
@@ -50,6 +51,9 @@ public class AntiForensicScanner
         CheckReadOnlyPrefetchFiles(findings, limitations);
         CheckTempFolderCleared(findings);
         CheckCriticalTelemetryServices(findings, limitations, latestJavawStartUtc);
+        CheckSuspendedServiceThreads(findings, limitations);
+        CheckLoggingAndActivityPolicies(findings);
+        CheckSecureBootAndMeasuredBoot(findings, limitations);
         CheckEventLogs(findings, outcomes, limitations, latestJavawStartUtc);
         CheckIfeoHooks(findings, limitations);
         CheckRegistryRestrictions(findings);
@@ -65,6 +69,7 @@ public class AntiForensicScanner
         return findings;
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckPrefetchParameters(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -115,6 +120,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckReadOnlyPrefetchFiles(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -233,6 +239,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckEventLogs(List<FindingRecord> findings, List<CollectionOutcome> outcomes, List<string> limitations, DateTimeOffset? latestJavawStartUtc)
     {
         // System Log Event 104 (Log Cleared) & Microsoft-Windows-Ntfs/Operational Event 3079 (USN Journal Deleted)
@@ -240,9 +247,12 @@ public class AntiForensicScanner
         QueryRecentEventLog("Security", "*[System[(EventID=1102)]]", "ANTIFORENSIC-AUDITLOG-CLEARED", "Security Audit Log Cleared (Event ID 1102)", findings, limitations);
         QuerySystemTimeChangeEvents(findings, limitations);
         QueryRecentEventLog("Microsoft-Windows-Ntfs/Operational", "*[System[(EventID=3079)]]", "ANTIFORENSIC-USN-DELETED", "NTFS USN Journal Deletion Event (Event ID 3079)", findings, limitations);
+        QueryRecentEventLog("System", "*[System[(EventID=10006)]]", "ANTIFORENSIC-RECYCLEBIN-CLEARED", "Recycle Bin Cleared Event Recorded (Event ID 10006)", findings, limitations);
+        QueryRecentDeviceChangeEvents(findings, limitations);
         QueryDefenderOperationalEvents(findings, limitations, latestJavawStartUtc);
     }
 
+    [SupportedOSPlatform("windows")]
     private static void QueryDefenderOperationalEvents(
         List<FindingRecord> findings,
         List<string> limitations,
@@ -258,11 +268,11 @@ public class AntiForensicScanner
             using var reader = new EventLogReader(query);
             DateTimeOffset scanTimeUtc = DateTimeOffset.UtcNow;
             DateTimeOffset cutoffUtc = scanTimeUtc.AddDays(-14);
-            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var rawFindings = new List<(int EventId, string ThreatName, string ActionName, FindingRecord Finding)>();
+            var seen5007 = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int inspected = 0;
-            int emitted = 0;
             EventRecord? rec;
-            while ((rec = reader.ReadEvent()) != null && inspected < 120 && emitted < 25)
+            while ((rec = reader.ReadEvent()) != null && inspected < 180 && rawFindings.Count < 45)
             {
                 using (rec)
                 {
@@ -275,16 +285,26 @@ public class AntiForensicScanner
 
                     string xml = rec.ToXml();
                     var finding = ParseDefenderOperationalEventXml(rec.Id, eventTimeUtc, xml, latestJavawStartUtc, scanTimeUtc);
-                    if (finding != null)
+                    if (finding == null) continue;
+
+                    if (rec.Id == 5007)
                     {
-                        string dedup = $"{finding.RuleId}|{finding.FilePath}|{finding.FindingTitle}";
-                        if (seenKeys.Add(dedup))
-                        {
-                            findings.Add(finding);
-                            emitted++;
-                        }
+                        string dedup5007 = $"{finding.RuleId}|{finding.FilePath}|{finding.FindingTitle}";
+                        if (seen5007.Add(dedup5007))
+                            rawFindings.Add((rec.Id, string.Empty, string.Empty, finding));
+                    }
+                    else
+                    {
+                        string threat = ExtractXmlDataValue(xml, "Threat Name");
+                        string action = ExtractXmlDataValue(xml, "Action Name");
+                        rawFindings.Add((rec.Id, threat, action, finding));
                     }
                 }
+            }
+
+            foreach (var merged in MergeCorrelatedDefenderFindings(rawFindings))
+            {
+                findings.Add(merged);
             }
         }
         catch (UnauthorizedAccessException)
@@ -300,6 +320,89 @@ public class AntiForensicScanner
             limitations.Add($"Event Log '{logName}' access denied without elevation.");
         }
         catch { }
+    }
+
+    /// <summary>
+    /// Deduplicates Windows Defender Operational Event 1116 (detection) and 1117 (action taken) pairs
+    /// sharing the same normalized file path and threat name within 30 seconds into a single correlated finding.
+    /// </summary>
+    public static List<FindingRecord> MergeCorrelatedDefenderFindings(
+        IEnumerable<(int EventId, string ThreatName, string ActionName, FindingRecord Finding)> events)
+    {
+        var output = new List<FindingRecord>();
+        var detectionClusters = new List<(string NormPath, string NormThreat, DateTimeOffset? Ts, bool Has1116, bool Has1117, string Action, FindingRecord Finding)>();
+
+        foreach (var (eventId, threatName, actionName, finding) in events)
+        {
+            if (eventId == 5007)
+            {
+                output.Add(finding);
+                continue;
+            }
+
+            string normPath = (finding.FilePath ?? string.Empty).Trim().ToLowerInvariant();
+            string normThreat = (threatName ?? string.Empty).Trim().ToLowerInvariant();
+            DateTimeOffset? ts = finding.ObservedTimestamp;
+
+            int matchIdx = -1;
+            for (int i = 0; i < detectionClusters.Count; i++)
+            {
+                var c = detectionClusters[i];
+                if (!string.Equals(c.NormPath, normPath, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(c.NormThreat, normThreat, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                bool within30s = !c.Ts.HasValue || !ts.HasValue || Math.Abs((c.Ts.Value - ts.Value).TotalSeconds) <= 30.0;
+                if (within30s)
+                {
+                    matchIdx = i;
+                    break;
+                }
+            }
+
+            if (matchIdx < 0)
+            {
+                detectionClusters.Add((normPath, normThreat, ts, eventId == 1116, eventId == 1117, actionName ?? string.Empty, finding));
+                continue;
+            }
+
+            var existing = detectionClusters[matchIdx];
+            bool has1116 = existing.Has1116 || eventId == 1116;
+            bool has1117 = existing.Has1117 || eventId == 1117;
+            string bestAction = !string.IsNullOrWhiteSpace(actionName) ? actionName : existing.Action;
+            var merged = existing.Finding;
+
+            if (finding.Severity > merged.Severity)
+                merged.Severity = finding.Severity;
+            if (finding.Classification == FindingClassification.ConfirmedCheatArtifact)
+                merged.Classification = FindingClassification.ConfirmedCheatArtifact;
+            if (string.IsNullOrWhiteSpace(merged.ProcessName) && !string.IsNullOrWhiteSpace(finding.ProcessName))
+                merged.ProcessName = finding.ProcessName;
+
+            DateTimeOffset? chosenTs = existing.Ts.HasValue && ts.HasValue
+                ? (ts.Value > existing.Ts.Value ? ts.Value : existing.Ts.Value)
+                : (existing.Ts ?? ts);
+            merged.ObservedTimestamp = chosenTs;
+
+            string displayTarget = Path.GetFileName(merged.FilePath ?? string.Empty);
+            if (string.IsNullOrWhiteSpace(displayTarget)) displayTarget = merged.FilePath ?? "Artifact";
+            if (has1116 && has1117)
+            {
+                merged.FindingTitle = $"Defender Detection & Action (Events 1116/1117): {displayTarget}";
+                merged.DetectionName = $"Defender Events 1116/1117: {(string.IsNullOrWhiteSpace(threatName) ? displayTarget : threatName)} ({displayTarget})";
+                if (!string.IsNullOrWhiteSpace(bestAction) && !merged.Interpretation.Contains($"Action: {bestAction}", StringComparison.OrdinalIgnoreCase))
+                {
+                    merged.Interpretation += $" • Correlated action (Event 1117): {bestAction}.";
+                }
+            }
+
+            detectionClusters[matchIdx] = (existing.NormPath, existing.NormThreat, chosenTs, has1116, has1117, bestAction, merged);
+        }
+
+        foreach (var c in detectionClusters)
+            output.Add(c.Finding);
+
+        return output;
     }
 
     /// <summary>
@@ -528,6 +631,7 @@ public class AntiForensicScanner
         return string.Empty;
     }
 
+    [SupportedOSPlatform("windows")]
     private static void QueryRecentEventLog(
         string logName,
         string xpath,
@@ -602,6 +706,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void QuerySystemTimeChangeEvents(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -662,6 +767,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckIfeoHooks(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -710,6 +816,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckRegistryRestrictions(List<FindingRecord> findings)
     {
         var checks = new (RegistryKey Hive, string SubKey, string ValueName, string Label)[]
@@ -1023,6 +1130,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckWinRarNonArchiveHistory(List<FindingRecord> findings)
     {
         try
@@ -1101,6 +1209,7 @@ public class AntiForensicScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckDefenderExclusions(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -1337,6 +1446,7 @@ public class AntiForensicScanner
         };
     }
 
+    [SupportedOSPlatform("windows")]
     private static DateTimeOffset GetApproximateOsBootUtc()
     {
         try
@@ -1364,9 +1474,41 @@ public class AntiForensicScanner
     {
         if (!OperatingSystem.IsWindows()) return;
 
-        string[] services = { "SysMain", "EventLog", "DPS", "PcaSvc", "DiagTrack", "DusmSvc" };
+        string[] services =
+        {
+            "SysMain", "EventLog", "DPS", "PcaSvc", "DiagTrack", "DusmSvc",
+            "Schedule", "Appinfo", "CDPSvc", "DcomLaunch", "PlugPlay", "wsearch", "WinDefend"
+        };
         DateTimeOffset bootUtc = GetApproximateOsBootUtc();
         DateTimeOffset scanTimeUtc = DateTimeOffset.UtcNow;
+
+        // Check BAM kernel driver registry Start type (Start = 4 means Disabled)
+        try
+        {
+            using var bamKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\bam");
+            if (bamKey?.GetValue("Start") is int bamStart && bamStart == 4)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
+                    DetectionName = "Windows BAM Kernel Driver Disabled (Start = 4)",
+                    FindingTitle = "BAM Driver Disabled (Start = 4)",
+                    Category = FindingCategory.ExecutionArtifacts,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.StrongIndicator,
+                    Severity = Severity.High,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "Registry:Services\\bam",
+                    Interpretation = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\bam\\Start equals 4 (Disabled), suppressing Background Activity Moderator execution history.",
+                    AlternativeLegitimateExplanations = "Aggressive Windows privacy/debloat script.",
+                    WhatIsProven = "BAM driver Start value is set to 4 (Disabled).",
+                    WhatIsNotProven = "Does not independently prove cheat usage."
+                });
+            }
+        }
+        catch { }
 
         IntPtr scm = OpenSCManagerW(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
         if (scm == IntPtr.Zero)
@@ -1391,13 +1533,17 @@ public class AntiForensicScanner
                         if (status.dwCurrentState == 1 /* SERVICE_STOPPED */)
                         {
                             bool isSecondary = svcName.Equals("DiagTrack", StringComparison.OrdinalIgnoreCase) ||
-                                               svcName.Equals("DusmSvc", StringComparison.OrdinalIgnoreCase);
-                            bool criticalEvent = svcName.Equals("EventLog", StringComparison.OrdinalIgnoreCase);
+                                               svcName.Equals("DusmSvc", StringComparison.OrdinalIgnoreCase) ||
+                                               svcName.Equals("wsearch", StringComparison.OrdinalIgnoreCase) ||
+                                               svcName.Equals("CDPSvc", StringComparison.OrdinalIgnoreCase);
+                            bool criticalEvent = svcName.Equals("EventLog", StringComparison.OrdinalIgnoreCase) ||
+                                                 svcName.Equals("DcomLaunch", StringComparison.OrdinalIgnoreCase);
+                            bool isDefender = svcName.Equals("WinDefend", StringComparison.OrdinalIgnoreCase);
                             findings.Add(new FindingRecord
                             {
-                                RuleId = "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
+                                RuleId = isDefender ? "ANTIFORENSIC-DEFENDER-DISABLED" : "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
                                 DetectionName = $"Windows Forensic Telemetry Service Stopped: {svcName}",
-                                FindingTitle = $"Windows Forensic Telemetry Service Stopped: {svcName}",
+                                FindingTitle = $"Windows Service Stopped: {svcName}",
                                 Category = FindingCategory.ExecutionArtifacts,
                                 EvidenceCategory = EvidenceCategory.Historical,
                                 Classification = criticalEvent ? FindingClassification.StrongIndicator : (isSecondary ? FindingClassification.Informational : FindingClassification.NeedsReview),
@@ -1406,11 +1552,13 @@ public class AntiForensicScanner
                                 Confidence = ConfidenceLevel.Certain,
                                 DetectionMethod = DetectionMethod.RuntimeObservation,
                                 EvidenceSource = "ServiceControlManager",
-                                Interpretation = $"Windows service '{svcName}' is currently STOPPED (dwCurrentState=1). Stopped SysMain disables Prefetch recording; stopped PcaSvc/DPS/EventLog limits execution logs.",
-                                AlternativeLegitimateExplanations = "Windows debloat/gaming optimization scripts frequently stop SysMain (Superfetch), DiagTrack, and DPS.",
+                                Interpretation = $"Windows service '{svcName}' is currently STOPPED (dwCurrentState=1). Stopped SysMain/PcaSvc/DPS/EventLog/Schedule/Appinfo/PlugPlay/WinDefend limits execution telemetry or security protections.",
+                                AlternativeLegitimateExplanations = isDefender
+                                    ? "Third-party antivirus software (Bitdefender, Malwarebytes, Kaspersky, etc.) normally disables WinDefend."
+                                    : "Windows debloat/gaming optimization scripts frequently stop SysMain, wsearch, DiagTrack, CDPSvc, or DPS.",
                                 WhatIsProven = $"Service '{svcName}' is in SERVICE_STOPPED state at scan time.",
-                                WhatIsNotProven = "A stopped telemetry service does NOT prove cheat execution or deliberate tampering.",
-                                RecommendedReview = "Check PowerShell history and Startup/Services start type for intentional disabling."
+                                WhatIsNotProven = "A stopped service alone does NOT prove cheat execution or deliberate tampering.",
+                                RecommendedReview = "Check PowerShell history, third-party AV status, and Startup/Services start type."
                             });
                         }
                         else if (status.dwCurrentState == 4 /* SERVICE_RUNNING */ && status.dwProcessId > 0)
@@ -1443,6 +1591,7 @@ public class AntiForensicScanner
         }
     }
 
+    [SupportedOSPlatform("windows")]
     internal static void CheckUrlZonesAndBrowserPolicies(List<FindingRecord> findings)
     {
         // ZoneMap Restricted Domains (Zone = 4) & Enterprise Browser URLBlocklist
@@ -1574,6 +1723,287 @@ public class AntiForensicScanner
         }
         catch { }
     }
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckLoggingAndActivityPolicies(List<FindingRecord> findings)
+    {
+        try
+        {
+            using var sbl = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging");
+            if (sbl?.GetValue("EnableScriptBlockLogging") is int val && val == 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-POLICY-RESTRICTION",
+                    DetectionName = "PowerShell ScriptBlock Logging Explicitly Disabled (0)",
+                    FindingTitle = "PowerShell ScriptBlock Logging Disabled",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "Registry:PowerShellPolicy",
+                    Interpretation = "EnableScriptBlockLogging is explicitly set to 0, suppressing PowerShell Event ID 4104 logs.",
+                    AlternativeLegitimateExplanations = "Default or hardened enterprise/debloat policy configuration.",
+                    WhatIsProven = "HKLM PowerShell ScriptBlockLogging policy value equals 0.",
+                    WhatIsNotProven = "Does not establish cheating or execution of malicious scripts."
+                });
+            }
+        }
+        catch { }
+
+        try
+        {
+            using var af = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\Microsoft\Windows\System");
+            if (af?.GetValue("EnableActivityFeed") is int val && val == 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "ANTIFORENSIC-POLICY-RESTRICTION",
+                    DetectionName = "Windows Activity Feed / Timeline Disabled (EnableActivityFeed = 0)",
+                    FindingTitle = "Windows Activity Feed Disabled",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Informational,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "Registry:SystemPolicy",
+                    Interpretation = "EnableActivityFeed is set to 0, disabling Windows Timeline (ActivitiesCache.db) recording.",
+                    AlternativeLegitimateExplanations = "Common Windows privacy tweak or O&O ShutUp10/debloat setting.",
+                    WhatIsProven = "HKLM System\\EnableActivityFeed equals 0.",
+                    WhatIsNotProven = "Privacy settings alone do not indicate cheating."
+                });
+            }
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckSecureBootAndMeasuredBoot(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            using var sb = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\SecureBoot\State");
+            if (sb?.GetValue("UEFISecureBootEnabled") is int enabled && enabled == 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "KERNEL-SECUREBOOT-DISABLED",
+                    DetectionName = "UEFI Secure Boot Is Disabled",
+                    FindingTitle = "UEFI Secure Boot Disabled",
+                    Category = FindingCategory.ProcessInjection,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "Registry:SecureBoot",
+                    Interpretation = "UEFISecureBootEnabled equals 0. Secure Boot prevents unsigned EFI bootloaders from running before Windows.",
+                    AlternativeLegitimateExplanations = "Linux dual-boot setups, older BIOS/legacy installs, or custom motherboard defaults.",
+                    WhatIsProven = "Windows reports UEFI Secure Boot is currently disabled.",
+                    WhatIsNotProven = "Disabled Secure Boot alone does NOT prove a bootkit or kernel cheat."
+                });
+            }
+        }
+        catch { }
+
+        try
+        {
+            string mbDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), @"Logs\MeasuredBoot");
+            if (!Directory.Exists(mbDir)) return;
+            var latest = Directory.EnumerateFiles(mbDir, "*.log", SearchOption.TopDirectoryOnly)
+                .Select(p => { try { return new FileInfo(p); } catch { return null; } })
+                .Where(fi => fi != null && fi.Length > 0 && fi.Length <= 4 * 1024 * 1024)
+                .OrderByDescending(fi => fi!.LastWriteTimeUtc)
+                .FirstOrDefault();
+            if (latest == null) return;
+
+            byte[] raw = File.ReadAllBytes(latest.FullName);
+            string wide = System.Text.Encoding.Unicode.GetString(raw);
+            bool hasBootMgfw = wide.Contains("bootmgfw.efi", StringComparison.OrdinalIgnoreCase);
+            bool hasCustomEfi = System.Text.RegularExpressions.Regex.IsMatch(
+                wide, @"\\EFI\\(?!Microsoft\\|Boot\\|OEM\\|ubuntu\\|fedora\\|debian\\|arch\\|systemd\\)[A-Za-z0-9_\-]+\\[A-Za-z0-9_\-]+\.efi",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!hasBootMgfw || hasCustomEfi)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "KERNEL-MEASUREDBOOT-ANOMALY",
+                    DetectionName = $"MeasuredBoot Log Shows Non-Standard EFI Boot Entry: {latest.Name}",
+                    FindingTitle = "MeasuredBoot Non-Standard EFI Entry",
+                    Category = FindingCategory.ProcessInjection,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.Medium,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceSource = "FileSystem:MeasuredBoot",
+                    FilePath = latest.FullName,
+                    ObservedTimestamp = latest.LastWriteTimeUtc,
+                    Interpretation = $"Latest MeasuredBoot log '{latest.Name}' references an unexpected EFI path or omits standard bootmgfw.efi.",
+                    AlternativeLegitimateExplanations = "Linux bootloader (GRUB/rEFInd/systemd-boot), OEM diagnostics, or backup recovery loader.",
+                    WhatIsProven = "MeasuredBoot binary log differs from default Microsoft-only boot path.",
+                    WhatIsNotProven = "Does not independently prove an unauthorized UEFI cheat/bootkit."
+                });
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("MeasuredBoot log inspection requires Administrator privileges.");
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void QueryRecentDeviceChangeEvents(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            var query = new EventLogQuery("Microsoft-Windows-Kernel-PnP/Configuration", PathType.LogName, "*[System[(EventID=400)]]") { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            using var rec = reader.ReadEvent();
+            if (rec?.TimeCreated != null)
+            {
+                DateTime utc = rec.TimeCreated.Value.ToUniversalTime();
+                if ((DateTime.UtcNow - utc).TotalHours <= 4.0)
+                {
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "INFO-PNP-RECENT-DEVICE",
+                        DetectionName = "Recent USB / Device Configuration Event (Kernel-PnP Event 400)",
+                        FindingTitle = "Recent Device Configured (Event 400)",
+                        Category = FindingCategory.UsbArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Informational,
+                        Severity = Severity.Low,
+                        EvidenceStrength = EvidenceStrength.Weak,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "EventLog:Kernel-PnP/Configuration",
+                        ObservedTimestamp = new DateTimeOffset(utc, TimeSpan.Zero),
+                        Interpretation = $"Windows Kernel-PnP Event 400 recorded a device configuration change at {ForensicTimeFormatter.FormatIstDateTime(utc)}.",
+                        AlternativeLegitimateExplanations = "Normal mouse, headset, controller, or flash-drive connection.",
+                        WhatIsProven = "A PnP device was configured within the last 4 hours.",
+                        WhatIsNotProven = "Does not prove a cheat USB device was attached."
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    private static void CheckSuspendedServiceThreads(List<FindingRecord> findings, List<string> limitations)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string[] targetServices = { "SysMain", "PcaSvc", "DPS", "EventLog", "DusmSvc", "CDPSvc" };
+        var pidToSvc = new Dictionary<int, List<string>>();
+        try
+        {
+            using var searcher = new System.Management.ManagementObjectSearcher(
+                "SELECT Name, ProcessId FROM Win32_Service WHERE State='Running'");
+            foreach (System.Management.ManagementObject obj in searcher.Get())
+            {
+                string? name = obj["Name"]?.ToString();
+                if (name == null || !targetServices.Any(s => s.Equals(name, StringComparison.OrdinalIgnoreCase))) continue;
+                if (obj["ProcessId"] != null && int.TryParse(obj["ProcessId"].ToString(), out int pid) && pid > 0)
+                {
+                    if (!pidToSvc.TryGetValue(pid, out var list)) pidToSvc[pid] = list = new List<string>();
+                    list.Add(name);
+                }
+            }
+        }
+        catch { return; }
+
+        if (pidToSvc.Count == 0) return;
+
+        int bufSize = 1024 * 1024;
+        IntPtr buf = IntPtr.Zero;
+        try
+        {
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                buf = Marshal.AllocHGlobal(bufSize);
+                int status = NtQuerySystemInformation(5 /* SystemProcessInformation */, buf, bufSize, out int needed);
+                if (status == 0) break;
+                Marshal.FreeHGlobal(buf);
+                buf = IntPtr.Zero;
+                if ((uint)status != 0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */) return;
+                bufSize = Math.Max(bufSize * 2, needed + 65536);
+            }
+            if (buf == IntPtr.Zero) return;
+
+            int procOffset = 0;
+            while (true)
+            {
+                IntPtr p = buf + procOffset;
+                uint nextOffset = (uint)Marshal.ReadInt32(p, 0);
+                uint numThreads = (uint)Marshal.ReadInt32(p, 4);
+                int pid = Marshal.ReadIntPtr(p, 80).ToInt32(); // UniqueProcessId offset on x64
+
+                if (pidToSvc.TryGetValue(pid, out var svcNames) && numThreads > 0 && numThreads < 512)
+                {
+                    int suspendedCount = 0;
+                    // SYSTEM_PROCESS_INFORMATION size on x64 is 256 bytes; SYSTEM_THREAD_INFORMATION is 80 bytes
+                    int threadBase = 256;
+                    for (uint t = 0; t < numThreads; t++)
+                    {
+                        int tOff = threadBase + (int)(t * 80);
+                        uint threadState = (uint)Marshal.ReadInt32(p, tOff + 68);
+                        uint waitReason = (uint)Marshal.ReadInt32(p, tOff + 72);
+                        if (threadState == 5 /* Waiting */ && waitReason == 5 /* Suspended */)
+                            suspendedCount++;
+                    }
+
+                    if (suspendedCount > 0)
+                    {
+                        string joined = string.Join("/", svcNames);
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "ANTIFORENSIC-SERVICE-THREAD-SUSPENDED",
+                            DetectionName = $"Suspended Thread(s) Inside Forensic Service Host: {joined} ({suspendedCount}/{numThreads})",
+                            FindingTitle = $"Suspended Service Threads: {joined} ({suspendedCount})",
+                            Category = FindingCategory.ExecutionArtifacts,
+                            EvidenceCategory = EvidenceCategory.RunningProcess,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.RuntimeObservation,
+                            EvidenceSource = $"NtQuerySystemInformation (PID {pid})",
+                            ProcessId = pid,
+                            ProcessName = joined,
+                            IsInScanWindow = true,
+                            Interpretation = $"Service host PID {pid} ({joined}) currently has {suspendedCount} of {numThreads} thread(s) in WaitReason=Suspended. Suspending worker threads silently freezes logging while SCM still reports 'Running'.",
+                            WhyItMatters = "Thread suspension bypasses Event ID 7036 (service stop) alerts while halting Prefetch, DPS, PcaSvc, or EventLog recording.",
+                            AlternativeLegitimateExplanations = "Active debugger attachment or brief power-transition suspend; verify persistence in System Informer.",
+                            WhatIsProven = $"Kernel process snapshot reports {suspendedCount} suspended thread(s) inside PID {pid} ({joined}).",
+                            WhatIsNotProven = "Does not identify which specific tool suspended the thread without handle/Event correlation."
+                        });
+                    }
+                }
+
+                if (nextOffset == 0) break;
+                procOffset += (int)nextOffset;
+            }
+        }
+        catch (Exception ex)
+        {
+            limitations.Add($"Service thread suspension check skipped: {ex.Message}");
+        }
+        finally
+        {
+            if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySystemInformation(int SystemInformationClass, IntPtr SystemInformation, int SystemInformationLength, out int ReturnLength);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SERVICE_STATUS_PROCESS

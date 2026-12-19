@@ -1311,11 +1311,20 @@ public class FileDiscoveryScanner
             var roots = customMacroRoots?.ToList() ?? new List<string>
             {
                 Path.Combine(localAppData, "LGHUB"),
+                Path.Combine(localAppData, "Logi", "LogiOptionsPlus"),
                 Path.Combine(commonAppData, "Razer", "Synapse3"),
                 Path.Combine(localAppData, "Razer"),
+                Path.Combine(appData, "SteelSeries Engine"),
+                Path.Combine(commonAppData, "SteelSeries"),
+                Path.Combine(appData, "Corsair", "CUE"),
                 Path.Combine(appData, "Wooting"),
                 Path.Combine(commonAppData, "Glorious Core"),
-                Path.Combine(commonAppData, "Bloody7")
+                Path.Combine(commonAppData, "Bloody7"),
+                Path.Combine(appData, "Redragon"),
+                Path.Combine(appData, "TGMacro"),
+                Path.Combine(appData, "MacroGamer"),
+                Path.Combine(appData, "Jitbit"),
+                Path.Combine(appData, "Pulover")
             };
 
             string[] keywords =

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using MinecraftSsForensics.Scanner.KnowledgeBase;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
 using MinecraftSsForensics.Scanner.Process;
@@ -49,6 +50,8 @@ public static class StandaloneHtmlExporter
         AppendFindingsTab(sb, report);
         AppendRuntimeTab(sb, report);
         AppendHistoryAndFilesTab(sb, report);
+        AppendAltAccountsTab(sb, report);
+        AppendKnowledgeBaseTab(sb);
         AppendCorrelationAndDiagnosticsTab(sb, report);
 
         sb.AppendLine("    </main>");
@@ -113,6 +116,14 @@ public static class StandaloneHtmlExporter
         sb.AppendLine("        <button type=\"button\" class=\"nav-btn\" onclick=\"switchTab('tab-history', this)\">");
         sb.AppendLine("          <span>History &amp; Files</span>");
         sb.AppendLine($"          <span class=\"nav-count mono\">{report.ExecutionHistory.Count + report.FileDiscoveries.Count}</span>");
+        sb.AppendLine("        </button>");
+        sb.AppendLine("        <button type=\"button\" class=\"nav-btn\" onclick=\"switchTab('tab-alts', this)\">");
+        sb.AppendLine("          <span>Alt Accounts</span>");
+        sb.AppendLine($"          <span class=\"nav-count mono\">{report.AltAccounts.Count}</span>");
+        sb.AppendLine("        </button>");
+        sb.AppendLine("        <button type=\"button\" class=\"nav-btn\" onclick=\"switchTab('tab-kb', this)\">");
+        sb.AppendLine("          <span>Knowledge Base</span>");
+        sb.AppendLine($"          <span class=\"nav-count mono\">{KnowledgeBaseLoader.Bundle.Bypasses.Entries.Count}</span>");
         sb.AppendLine("        </button>");
         sb.AppendLine("        <button type=\"button\" class=\"nav-btn\" onclick=\"switchTab('tab-diagnostics', this)\">");
         sb.AppendLine("          <span>Correlation &amp; Scope</span>");
@@ -265,11 +276,11 @@ public static class StandaloneHtmlExporter
         int netBrowserFindings = report.Findings.Count(f => f.Category is FindingCategory.BrowserHistory or FindingCategory.NetworkAnomaly || f.RuleId.StartsWith("DRV-", StringComparison.OrdinalIgnoreCase));
 
         sb.AppendLine("        <div class=\"cat-grid\">");
-        AppendCategoryCard(sb, "Instances &amp; Mods", $"{report.MinecraftInstallations.Count} profiles &middot; {report.ModInventory.Count} mods", $"{modFindings} mod/policy finding(s), {report.SummaryCounts.UnverifiedMods} unverified", modFindings > 0 || report.SummaryCounts.ProhibitedMods > 0, "tab-mods");
-        AppendCategoryCard(sb, "Processes &amp; Runtime", $"{report.RunningProcesses.Count} active process(es) &middot; {report.LoadedModules.Count} DLLs", $"{procFindings} runtime / hook / thread finding(s)", procFindings > 0, "tab-runtime");
+        AppendCategoryCard(sb, "Instances &amp; Mods", $"{report.MinecraftInstallations.Count} profiles · {report.ModInventory.Count} mods", $"{modFindings} mod/policy finding(s), {report.SummaryCounts.UnverifiedMods} unverified", modFindings > 0 || report.SummaryCounts.ProhibitedMods > 0, "tab-mods");
+        AppendCategoryCard(sb, "Processes &amp; Runtime", $"{report.RunningProcesses.Count} active process(es) · {report.LoadedModules.Count} DLLs", $"{procFindings} runtime / hook / thread finding(s)", procFindings > 0, "tab-runtime");
         AppendCategoryCard(sb, "Staged Files, Macros &amp; Bin", $"{report.FileDiscoveries.Count} staged or deleted item(s)", $"{fileMacroFindings} disk / disguised / macro finding(s)", fileMacroFindings > 0, "tab-history");
         AppendCategoryCard(sb, "Execution &amp; Registry", $"{report.ExecutionHistory.Count} history record(s)", $"{historyFindings} Prefetch, BAM, PowerShell or anti-forensic hit(s)", historyFindings > 0, "tab-history");
-        AppendCategoryCard(sb, "Browser, DNS &amp; Drivers", $"{report.BrowserEvidence.Count} browser match(es) &middot; {report.ServicesAndDrivers.Count} drivers", $"{netBrowserFindings} domain, host or driver flag(s)", netBrowserFindings > 0, "tab-history");
+        AppendCategoryCard(sb, "Browser, DNS &amp; Drivers", $"{report.BrowserEvidence.Count} browser match(es) · {report.ServicesAndDrivers.Count} drivers", $"{netBrowserFindings} domain, host or driver flag(s)", netBrowserFindings > 0, "tab-history");
         AppendCategoryCard(sb, "Forensic Correlation", $"{report.CorrelatedAssessments.Count} software state(s)", $"{report.CollectionOutcomes.Count} collector status report(s)", incompleteCoverage, "tab-diagnostics");
         sb.AppendLine("        </div>");
 
@@ -511,6 +522,26 @@ public static class StandaloneHtmlExporter
                 {
                     sb.AppendLine($"          <div class=\"finding-foot\"><strong>Alt Explanation:</strong> {E(f.AlternativeLegitimateExplanations)} &middot; <strong>Review:</strong> {E(f.RecommendedReview)}</div>");
                 }
+                var kb = KnowledgeBaseLoader.ResolveForRule(f.RuleId);
+                if (kb != null)
+                {
+                    sb.AppendLine("          <details class=\"kb-drawer\">");
+                    sb.AppendLine($"            <summary>How This Works &amp; Manual Verification <span class=\"mono text-muted\">({E(kb.Id)} · {E(kb.Category)})</span></summary>");
+                    sb.AppendLine("            <div class=\"kb-drawer-body\">");
+                    if (!string.IsNullOrWhiteSpace(kb.HowItWorks))
+                        sb.AppendLine($"              <p><strong>Technique:</strong> {E(kb.HowItWorks)}</p>");
+                    if (kb.ManualVerification.Count > 0)
+                    {
+                        sb.AppendLine("              <div><strong>Manual Verification Steps:</strong><ul class=\"kb-steps\">");
+                        foreach (var step in kb.ManualVerification)
+                            sb.AppendLine($"                <li>{E(step)}</li>");
+                        sb.AppendLine("              </ul></div>");
+                    }
+                    if (!string.IsNullOrWhiteSpace(kb.FalsePositiveNotes))
+                        sb.AppendLine($"              <p class=\"text-muted\"><strong>False-Positive Notes:</strong> {E(kb.FalsePositiveNotes)}</p>");
+                    sb.AppendLine("            </div>");
+                    sb.AppendLine("          </details>");
+                }
                 sb.AppendLine("        </article>");
             }
         }
@@ -652,6 +683,130 @@ public static class StandaloneHtmlExporter
         }
         sb.AppendLine("          </div>");
         sb.AppendLine("        </div>");
+
+        sb.AppendLine("      </section>");
+    }
+
+    private static void AppendAltAccountsTab(StringBuilder sb, StandaloneReport report)
+    {
+        sb.AppendLine("      <section id=\"tab-alts\" class=\"tab-pane\">");
+        sb.AppendLine("        <div class=\"panel\">");
+        sb.AppendLine("          <div class=\"panel-head\">");
+        sb.AppendLine($"            <div><h2 class=\"panel-title\">Discovered Minecraft Accounts ({report.AltAccounts.Count})</h2><p class=\"panel-sub\">Reads usernames, UUIDs, account types, launcher names, and last-used timestamps only. OAuth, access, and refresh tokens are never accessed or stored.</p></div>");
+        sb.AppendLine("          </div>");
+        if (report.AltAccounts.Count == 0)
+        {
+            sb.AppendLine("          <div class=\"empty-state\">No launcher account metadata or usercache records found.</div>");
+        }
+        else
+        {
+            sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\">");
+            sb.AppendLine("            <thead><tr><th>Username</th><th>UUID</th><th>Account Type</th><th>Launcher</th><th>Last Used (IST)</th><th>Source</th></tr></thead>");
+            sb.AppendLine("            <tbody>");
+            foreach (var acc in report.AltAccounts)
+            {
+                sb.AppendLine("              <tr>");
+                sb.AppendLine($"                <td><strong>{E(acc.Username)}</strong></td>");
+                sb.AppendLine($"                <td><code class=\"mono\">{E(string.IsNullOrWhiteSpace(acc.Uuid) ? "—" : acc.Uuid)}</code></td>");
+                sb.AppendLine($"                <td><span class=\"pill pill-muted\">{E(acc.AccountType)}</span></td>");
+                sb.AppendLine($"                <td>{E(acc.LauncherSource)}</td>");
+                sb.AppendLine($"                <td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(acc.LastUsedUtc, "Unknown"))}</td>");
+                sb.AppendLine($"                <td class=\"mono text-muted\">{E(acc.SourceFileName)}</td>");
+                sb.AppendLine("              </tr>");
+            }
+            sb.AppendLine("            </tbody></table></div>");
+        }
+        sb.AppendLine("        </div>");
+        sb.AppendLine("      </section>");
+    }
+
+    private static void AppendKnowledgeBaseTab(StringBuilder sb)
+    {
+        var bundle = KnowledgeBaseLoader.Bundle;
+        sb.AppendLine("      <section id=\"tab-kb\" class=\"tab-pane\">");
+        sb.AppendLine("        <div class=\"toolbar no-print\">");
+        sb.AppendLine("          <div class=\"filter-row\">");
+        sb.AppendLine($"            <button type=\"button\" class=\"filter-btn active\" onclick=\"filterKb('all', this)\">All ({bundle.Bypasses.Entries.Count + bundle.Cheats.Families.Count + bundle.OsGuides.Guides.Count + bundle.Tools.Tools.Count})</button>");
+        sb.AppendLine($"            <button type=\"button\" class=\"filter-btn\" onclick=\"filterKb('bypass', this)\">Bypasses ({bundle.Bypasses.Entries.Count})</button>");
+        sb.AppendLine($"            <button type=\"button\" class=\"filter-btn\" onclick=\"filterKb('cheat', this)\">Cheat Families ({bundle.Cheats.Families.Count})</button>");
+        sb.AppendLine($"            <button type=\"button\" class=\"filter-btn\" onclick=\"filterKb('guide', this)\">OS Guides ({bundle.OsGuides.Guides.Count})</button>");
+        sb.AppendLine($"            <button type=\"button\" class=\"filter-btn\" onclick=\"filterKb('tool', this)\">Read-Only Tools ({bundle.Tools.Tools.Count})</button>");
+        sb.AppendLine("          </div>");
+        sb.AppendLine("          <input type=\"text\" id=\"kbSearch\" class=\"search-box\" placeholder=\"Search techniques, OS, rule IDs, tools...\" oninput=\"searchKb()\" />");
+        sb.AppendLine("        </div>");
+
+        foreach (var b in bundle.Bypasses.Entries)
+        {
+            string osText = string.Join(" · ", b.Os);
+            sb.AppendLine("        <details class=\"panel kb-card\" data-kb-kind=\"bypass\">");
+            sb.AppendLine($"          <summary class=\"instance-summary\"><div class=\"inst-title-group\"><span class=\"pill pill-muted\">{E(b.Category)}</span><strong>{E(b.Title)}</strong></div><div class=\"inst-badges\"><span class=\"pill pill-muted mono\">{E(osText)}</span><span class=\"pill pill-warn\">{E(b.RiskLevel)}</span></div></summary>");
+            sb.AppendLine("          <div class=\"kb-drawer-body\">");
+            sb.AppendLine($"            <p>{E(b.Summary)}</p>");
+            sb.AppendLine($"            <p><strong>How It Works:</strong> {E(b.HowItWorks)}</p>");
+            if (b.ManualVerification.Count > 0)
+            {
+                sb.AppendLine("            <div><strong>Manual Verification:</strong><ul class=\"kb-steps\">");
+                foreach (var s in b.ManualVerification) sb.AppendLine($"              <li>{E(s)}</li>");
+                sb.AppendLine("            </ul></div>");
+            }
+            if (!string.IsNullOrWhiteSpace(b.FalsePositiveNotes))
+                sb.AppendLine($"            <p class=\"text-muted\"><strong>False-Positive Notes:</strong> {E(b.FalsePositiveNotes)}</p>");
+            if (b.RelatedRuleIds.Count > 0)
+                sb.AppendLine($"            <div class=\"mono text-muted\">Rules: {E(string.Join(", ", b.RelatedRuleIds))}</div>");
+            sb.AppendLine("          </div>");
+            sb.AppendLine("        </details>");
+        }
+
+        foreach (var c in bundle.Cheats.Families)
+        {
+            sb.AppendLine("        <details class=\"panel kb-card\" data-kb-kind=\"cheat\">");
+            sb.AppendLine($"          <summary class=\"instance-summary\"><div class=\"inst-title-group\"><span class=\"pill pill-danger\">Cheat Family</span><strong>{E(c.Name)}</strong></div><div class=\"inst-badges\"><span class=\"pill pill-muted mono\">{E(c.Vector)}</span><span class=\"pill pill-muted mono\">{E(string.Join(" · ", c.Os))}</span></div></summary>");
+            sb.AppendLine("          <div class=\"kb-drawer-body\">");
+            sb.AppendLine($"            <p>{E(c.Summary)}</p>");
+            if (c.BehavioralSignals.Count > 0)
+            {
+                sb.AppendLine("            <div><strong>Behavioral Signals:</strong><ul class=\"kb-steps\">");
+                foreach (var sig in c.BehavioralSignals) sb.AppendLine($"              <li>{E(sig)}</li>");
+                sb.AppendLine("            </ul></div>");
+            }
+            if (c.ArtifactsLeft.Count > 0)
+            {
+                sb.AppendLine("            <div><strong>Artifacts Left:</strong><ul class=\"kb-steps\">");
+                foreach (var a in c.ArtifactsLeft) sb.AppendLine($"              <li>{E(a)}</li>");
+                sb.AppendLine("            </ul></div>");
+            }
+            sb.AppendLine("          </div>");
+            sb.AppendLine("        </details>");
+        }
+
+        foreach (var g in bundle.OsGuides.Guides)
+        {
+            sb.AppendLine("        <details class=\"panel kb-card\" data-kb-kind=\"guide\">");
+            sb.AppendLine($"          <summary class=\"instance-summary\"><div class=\"inst-title-group\"><span class=\"pill pill-ok\">OS Guide</span><strong>{E(g.Title)}</strong></div><span class=\"pill pill-muted mono\">{E(g.Platform)}</span></summary>");
+            sb.AppendLine("          <div class=\"kb-drawer-body\">");
+            sb.AppendLine($"            <p>{E(g.Summary)}</p>");
+            foreach (var st in g.Steps)
+            {
+                sb.AppendLine($"            <div><strong>Phase {st.Phase}: {E(st.Title)}</strong><br/><span class=\"text-muted\">{E(st.Details)}</span>");
+                foreach (var cmd in st.Commands)
+                    sb.AppendLine($"              <div class=\"kb-cmd mono\">{E(cmd)}</div>");
+                sb.AppendLine("            </div>");
+            }
+            sb.AppendLine("          </div>");
+            sb.AppendLine("        </details>");
+        }
+
+        foreach (var t in bundle.Tools.Tools)
+        {
+            bool safeUrl = !string.IsNullOrWhiteSpace(t.Url) && t.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+            sb.AppendLine("        <article class=\"panel kb-card\" data-kb-kind=\"tool\">");
+            sb.AppendLine($"          <div class=\"inst-title-group\"><span class=\"pill pill-muted\">{E(t.Category)}</span><strong>{E(t.Name)}</strong><span class=\"pill pill-muted mono\">{E(string.Join(" · ", t.Os))}</span></div>");
+            sb.AppendLine($"          <p class=\"finding-body\" style=\"margin:6px 0\">{E(t.Purpose)}</p>");
+            sb.AppendLine($"          <div class=\"text-muted\">Author: {E(t.Author)} · {E(t.UsageNotes)}" +
+                (safeUrl ? $" · <a class=\"kb-link\" href=\"{E(t.Url)}\" target=\"_blank\" rel=\"noopener noreferrer\">Official Link</a>" : string.Empty) +
+                "</div>");
+            sb.AppendLine("        </article>");
+        }
 
         sb.AppendLine("      </section>");
     }
@@ -942,6 +1097,14 @@ body {
 .ev-limit { border-color: rgba(245,158,11,0.3); }
 .ev-lbl { font-size: 11px; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
 .finding-foot { margin-top: 10px; font-size: 12px; color: var(--muted); }
+.kb-drawer { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
+.kb-drawer summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--accent); }
+.kb-drawer-body { margin-top: 8px; font-size: 12px; color: #d5dfec; display: flex; flex-direction: column; gap: 6px; }
+.kb-steps { padding-left: 18px; display: flex; flex-direction: column; gap: 3px; }
+.kb-card { padding: 14px 16px; margin-bottom: 10px; }
+.kb-cmd { background: #0a0e14; border: 1px solid var(--border); border-radius: 5px; padding: 6px 9px; margin-top: 4px; font-size: 11px; color: #93c5fd; word-break: break-all; }
+.kb-link { color: var(--accent); text-decoration: none; }
+.kb-link:hover { text-decoration: underline; }
 
 .table-scroll { overflow-x: auto; margin-top: 8px; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
@@ -1034,6 +1197,24 @@ function searchModules() {
   document.querySelectorAll('.module-row').forEach(r => {
     r.style.display = (!q || r.innerText.toLowerCase().includes(q)) ? '' : 'none';
   });
+}
+
+function filterKb(kind, btnEl) {
+  const row = btnEl ? btnEl.closest('.filter-row') : null;
+  if (row) row.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+  if (btnEl) btnEl.classList.add('active');
+  const q = (document.getElementById('kbSearch')?.value || '').toLowerCase();
+  document.querySelectorAll('.kb-card').forEach(c => {
+    const matchKind = kind === 'all' || c.getAttribute('data-kb-kind') === kind;
+    const matchText = !q || c.innerText.toLowerCase().includes(q);
+    c.style.display = (matchKind && matchText) ? '' : 'none';
+  });
+}
+
+function searchKb() {
+  const activeBtn = document.querySelector('#tab-kb .filter-btn.active');
+  const m = activeBtn?.getAttribute('onclick')?.match(/filterKb\('([^']+)'/);
+  filterKb(m ? m[1] : 'all', activeBtn);
 }
 ";
     }

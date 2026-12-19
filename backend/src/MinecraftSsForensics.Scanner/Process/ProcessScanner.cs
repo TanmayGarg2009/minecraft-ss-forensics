@@ -1360,6 +1360,67 @@ public class ProcessScanner : IProcessScanner
         }
     }
 
+    public static bool IsTrustedWindowsSystemOrDriverPath(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+            return false;
+
+        string normalized = filePath.Replace('/', '\\').Trim();
+        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+            normalized = normalized[4..];
+
+        // Reject relative traversal tricks before prefix checks
+        if (normalized.Contains(@"\..\", StringComparison.Ordinal) ||
+            normalized.EndsWith(@"\..", StringComparison.Ordinal))
+            return false;
+
+        string? winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        if (!string.IsNullOrWhiteSpace(winDir))
+        {
+            string normWin = winDir.Replace('/', '\\').TrimEnd('\\');
+            if (normalized.StartsWith(normWin + @"\System32\", StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith(normWin + @"\SysWOW64\", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // Also recognize standard <Drive>:\Windows\System32\ (including DriverStore\FileRepository\) and SysWOW64\
+        if (normalized.Length > 14 && char.IsLetter(normalized[0]) && normalized[1] == ':' && normalized[2] == '\\')
+        {
+            string tail = normalized[2..];
+            if (tail.StartsWith(@"\Windows\System32\", StringComparison.OrdinalIgnoreCase) ||
+                tail.StartsWith(@"\Windows\SysWOW64\", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Suppresses false-positive PEB-unlinked MEM_IMAGE alerts strictly for validly Authenticode-signed DLLs
+    /// residing inside trusted Windows system/driver directories (e.g., System32, SysWOW64, DriverStore\FileRepository
+    /// GPU drivers from Microsoft, NVIDIA, Intel, and AMD). Unsigned, invalid, or external DLLs are never suppressed.
+    /// </summary>
+    public static bool ShouldSuppressPebUnlinkedImage(
+        string? imagePath,
+        bool isAuthenticodeSignedAndTrusted,
+        string? signerSubject = null)
+    {
+        if (!isAuthenticodeSignedAndTrusted)
+            return false;
+
+        if (!IsTrustedWindowsSystemOrDriverPath(imagePath))
+            return false;
+
+        // If a signer subject is absent on a DriverStore/System32 file, WinVerifyTrust catalog verification
+        // still established trust via isAuthenticodeSignedAndTrusted == true.
+        _ = signerSubject;
+        return true;
+    }
+
     /// <summary>
     /// Isolated, safe, read-only memory scan looking for unbacked executable regions containing an MZ header.
     /// Distinguishes reflective manual PE mapping from HotSpot JVM JIT code cache pages (which do not start with MZ).
@@ -1388,12 +1449,12 @@ public class ProcessScanner : IProcessScanner
 
             while (VirtualQueryEx(hProcess, currentAddr, out var mbi, mbiSize) != 0 &&
                    sw.ElapsedMilliseconds < 2000 &&
-                   (injectionCount < 10 || item.PebUnlinkedImagePaths.Count < 10))
+                   (injectionCount < 10 || item.PebUnlinkedImagePaths.Count < 64))
             {
                 ulong regionBase = (ulong)mbi.BaseAddress;
                 long regionSize = (long)mbi.RegionSize;
 
-                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE && item.PebUnlinkedImagePaths.Count < 10)
+                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE && item.PebUnlinkedImagePaths.Count < 64)
                 {
                     ulong allocBase = (ulong)mbi.AllocationBase;
                     if (allocBase > 0 && seenImageBases.Add(allocBase) && !loadedBases.Contains(allocBase))
@@ -1406,7 +1467,16 @@ public class ProcessScanner : IProcessScanner
                                 !loadedPaths.Contains(resolvedImg) &&
                                 !item.PebUnlinkedImagePaths.Contains(resolvedImg, StringComparer.OrdinalIgnoreCase))
                             {
-                                item.PebUnlinkedImagePaths.Add(resolvedImg);
+                                bool suppressSignedSystem = false;
+                                if (IsTrustedWindowsSystemOrDriverPath(resolvedImg) && File.Exists(resolvedImg))
+                                {
+                                    var trust = AuthenticodeTrustValidator.VerifyFileTrust(resolvedImg);
+                                    suppressSignedSystem = ShouldSuppressPebUnlinkedImage(
+                                        resolvedImg, trust.IsSigned && trust.IsTrusted, trust.SignerSubject);
+                                }
+
+                                if (!suppressSignedSystem)
+                                    item.PebUnlinkedImagePaths.Add(resolvedImg);
                             }
                         }
                     }

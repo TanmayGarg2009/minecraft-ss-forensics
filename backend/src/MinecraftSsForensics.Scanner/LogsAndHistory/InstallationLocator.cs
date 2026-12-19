@@ -106,7 +106,99 @@ public class InstallationLocator
         if (Directory.Exists(labymod))
             candidates.Add(CreateInstance("LabyMod", "LabyMod", labymod, "LabyModDefaultDirectory", "Medium"));
 
+        // Cross-platform macOS & Linux launcher roots (discovered dynamically from user profile / XDG)
+        AddCrossPlatformInstallations(candidates);
+
         return DeduplicateAndRefresh(candidates);
+    }
+
+    private void AddCrossPlatformInstallations(List<DiscoveredInstallation> candidates)
+    {
+        if (string.IsNullOrWhiteSpace(_userProfile))
+            return;
+
+        // macOS ~/Library/Application Support/...
+        string macAppSupport = Path.Combine(_userProfile, "Library", "Application Support");
+        if (Directory.Exists(macAppSupport))
+        {
+            string macMc = Path.Combine(macAppSupport, "minecraft");
+            if (Directory.Exists(macMc))
+            {
+                candidates.Add(CreateInstance("Default Minecraft (macOS)", "Official Launcher", macMc,
+                    "MacOsDefaultDirectory", "High"));
+                ReadOfficialLauncherProfiles(macMc, candidates);
+            }
+            AddPrismInstances(Path.Combine(macAppSupport, "PrismLauncher", "instances"), "Prism Launcher", candidates);
+            AddPrismInstances(Path.Combine(macAppSupport, "MultiMC", "instances"), "MultiMC", candidates);
+            AddModrinthProfiles(Path.Combine(macAppSupport, "ModrinthApp", "profiles"), candidates);
+            AddModrinthProfiles(Path.Combine(macAppSupport, "com.modrinth.theseus", "profiles"), candidates);
+            AddDirectoryInstances(Path.Combine(macAppSupport, "atlauncher", "instances"), "ATLauncher", candidates,
+                "AtLauncherInstancesDirectory", "High");
+            AddDirectoryInstances(Path.Combine(macAppSupport, "gdlauncher_next", "instances"), "GDLauncher", candidates,
+                "GdLauncherInstancesDirectory", "Medium");
+            string macSk = Path.Combine(macAppSupport, "sklauncher", "instances");
+            AddDirectoryInstances(macSk, "SKlauncher", candidates, "SkLauncherInstancesDirectory", "High");
+            string macFeather = Path.Combine(macAppSupport, "feather");
+            if (Directory.Exists(macFeather))
+            {
+                var inst = CreateInstance("Feather Client (macOS)", "Feather", macFeather, "FeatherDefaultDirectory", "Medium");
+                inst.ModsPath = Path.Combine(macFeather, "user-mods");
+                candidates.Add(inst);
+            }
+        }
+
+        // Linux standard ~/.minecraft, XDG, Flatpak, Snap, and launcher roots
+        string linuxMc = Path.Combine(_userProfile, ".minecraft");
+        if (Directory.Exists(linuxMc))
+        {
+            candidates.Add(CreateInstance("Default Minecraft (.minecraft)", "Official Launcher", linuxMc,
+                "LinuxDefaultDirectory", "High"));
+            ReadOfficialLauncherProfiles(linuxMc, candidates);
+        }
+
+        string xdgData = Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } xd
+            ? xd
+            : Path.Combine(_userProfile, ".local", "share");
+        AddPrismInstances(Path.Combine(xdgData, "PrismLauncher", "instances"), "Prism Launcher", candidates);
+        AddPrismInstances(Path.Combine(xdgData, "MultiMC", "instances"), "MultiMC", candidates);
+        AddModrinthProfiles(Path.Combine(xdgData, "ModrinthApp", "profiles"), candidates);
+        AddModrinthProfiles(Path.Combine(xdgData, "com.modrinth.theseus", "profiles"), candidates);
+        AddDirectoryInstances(Path.Combine(xdgData, "ATLauncher", "instances"), "ATLauncher", candidates,
+            "AtLauncherInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_userProfile, ".sklauncher", "instances"), "SKlauncher", candidates,
+            "SkLauncherInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_userProfile, ".atlauncher", "instances"), "ATLauncher", candidates,
+            "AtLauncherInstancesDirectory", "High");
+
+        // Flatpak launchers
+        string flatpakRoot = Path.Combine(_userProfile, ".var", "app");
+        if (Directory.Exists(flatpakRoot))
+        {
+            string flatpakMc = Path.Combine(flatpakRoot, "com.mojang.Minecraft", ".minecraft");
+            if (Directory.Exists(flatpakMc))
+            {
+                candidates.Add(CreateInstance("Minecraft (Flatpak)", "Official Launcher (Flatpak)", flatpakMc,
+                    "FlatpakDefaultDirectory", "High"));
+                ReadOfficialLauncherProfiles(flatpakMc, candidates);
+            }
+            AddPrismInstances(Path.Combine(flatpakRoot, "org.prismlauncher.PrismLauncher", "data", "PrismLauncher", "instances"),
+                "Prism Launcher (Flatpak)", candidates);
+            AddModrinthProfiles(Path.Combine(flatpakRoot, "com.modrinth.ModrinthApp", "data", "ModrinthApp", "profiles"),
+                candidates);
+            AddDirectoryInstances(Path.Combine(flatpakRoot, "com.atlauncher.ATLauncher", "data", "instances"),
+                "ATLauncher (Flatpak)", candidates, "FlatpakAtLauncherDirectory", "High");
+        }
+
+        // Snap Prism/MultiMC/Minecraft
+        string snapRoot = Path.Combine(_userProfile, "snap");
+        if (Directory.Exists(snapRoot))
+        {
+            string snapMc = Path.Combine(snapRoot, "mc-installer", "current", ".minecraft");
+            if (Directory.Exists(snapMc))
+                candidates.Add(CreateInstance("Minecraft (Snap)", "Official Launcher (Snap)", snapMc, "SnapDefaultDirectory", "Medium"));
+            AddPrismInstances(Path.Combine(snapRoot, "prismlauncher", "current", ".local", "share", "PrismLauncher", "instances"),
+                "Prism Launcher (Snap)", candidates);
+        }
     }
 
     public DiscoveredInstallation CreateRuntimeDiscoveredInstance(string gameDirectory, string? launcherHint = null)

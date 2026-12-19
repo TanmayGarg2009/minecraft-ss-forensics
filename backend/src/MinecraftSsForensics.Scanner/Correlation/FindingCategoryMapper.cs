@@ -23,7 +23,10 @@ public static class FindingCategoryMapper
         if (rule is "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "PROC-MANUAL-MAPPED-PE" or
                 "PROC-ZEROED-PE-HEADER" or "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or
                 "PROC-INJECTED-JNI-DLL" or "PROC-OPENGL-RENDER-HOOK" or "PROC-JVM-ATTACH-ACTIVE" or
-                "PROC-CHEAT-PROCESS-RUNNING" or "PROC-SPOOFED-SYSTEM-HANDLE" ||
+                "PROC-CHEAT-PROCESS-RUNNING" or "PROC-SPOOFED-SYSTEM-HANDLE" or
+                "MAC-DYLD-INJECT" or "LINUX-MEMFD-EXEC" or "LINUX-LD-PRELOAD" or
+                "LINUX-DELETED-SO-MAPPED" or "LINUX-DELETED-EXE-RUNNING" or
+                "SYSMON-REMOTE-THREAD" or "SYSMON-DRIVER-LOAD" ||
             (rule == "PROC-EXTERNAL-PROCESS-HANDLE" && finding.Severity >= Severity.High) ||
             (finding.EvidenceCategory == EvidenceCategory.Injected && finding.Severity >= Severity.High))
         {
@@ -38,9 +41,11 @@ public static class FindingCategoryMapper
             rule.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
             rule is "EXEC-POWERSHELL-TAMPER" or "EXEC-PS-SCRIPTBLOCK-EVASION" or
                 "EXEC-ANTIFORENSIC-TOOL-RUN" or "EXEC-SESSION-SELF-DESTRUCT" or
-                "HIST-USN-SCOPED-DELETION" or "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED")
+                "HIST-USN-SCOPED-DELETION" or "FILE-NTFS-MFT-TIMESTOMP" or
+                "FILE-UNICODE-SPOOFING" or "MAC-SIP-DISABLED" or "MAC-GATEKEEPER-DISABLED")
         {
-            if (rule is "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" or "ANTIFORENSIC-TEMP-CLEARED")
+            if (rule is "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" or "ANTIFORENSIC-TEMP-CLEARED" ||
+                (rule == "FILE-NTFS-MFT-TIMESTOMP" && finding.Severity < Severity.High))
                 return SuspiciousNeedsReview;
             return AntiForensicTampering;
         }
@@ -51,12 +56,12 @@ public static class FindingCategoryMapper
                 "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "FILE-STAGED-CHEAT-JAR" or
                 "FILE-PE-CHEAT-STRINGS" or "EXEC-PREFETCH-CHEAT" or "EXEC-BAM-CHEAT" or
                 "EXEC-PCA-LOG-CHEAT" or "EXEC-AMCACHE-CHEAT" or "HIST-CRASHDUMP-CHEAT" or
-                "MOD-ACTIVE-XRAY-RESOURCEPACK")
+                "MOD-ACTIVE-XRAY-RESOURCEPACK" or "EXEC-PREFETCH-SPOOFED-JAR")
         {
             return ConfirmedCheat;
         }
 
-        // 4. Everything else (low-confidence heuristics, uncorroborated temp DLLs, metadata warnings, informational notes)
+        // 4. Everything else (low-confidence heuristics, uncorroborated temp DLLs, metadata warnings, FAT32/exFAT, cloud sync, info notes)
         return SuspiciousNeedsReview;
     }
 

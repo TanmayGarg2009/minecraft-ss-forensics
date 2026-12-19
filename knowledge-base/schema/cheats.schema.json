@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://minecraft-ss-forensics.local/schema/cheats.schema.json",
+  "title": "SS Forensics Cheat Families & Vectors",
+  "type": "object",
+  "required": ["schemaVersion", "updatedAt", "families"],
+  "properties": {
+    "schemaVersion": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "families": {
+      "type": "array",
+      "minItems": 6,
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "vector", "os", "riskLevel", "summary", "behavioralSignals", "artifactsLeft", "relatedKbIds"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "vector": { "type": "string" },
+          "os": { "type": "array", "items": { "type": "string", "enum": ["windows", "macos", "linux"] } },
+          "riskLevel": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+          "summary": { "type": "string" },
+          "behavioralSignals": { "type": "array", "items": { "type": "string" } },
+          "artifactsLeft": { "type": "array", "items": { "type": "string" } },
+          "relatedKbIds": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

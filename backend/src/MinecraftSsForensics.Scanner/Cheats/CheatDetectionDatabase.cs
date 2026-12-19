@@ -639,6 +639,14 @@ public static class CheatDetectionDatabase
         ("dbutil_2_3", "Dell BIOS Utility driver (CVE-2021-21551 vulnerable BYOVD driver)", true),
         ("gdrv", "Gigabyte GDRV driver (CVE-2018-19320 vulnerable BYOVD driver)", true),
         ("asrdrv", "ASRock hardware driver (CVE-2020-15368 vulnerable BYOVD driver)", true),
+        ("capcom", "Capcom.sys driver (CVE/kernel arbitrary execution BYOVD driver)", true),
+        ("eneio64", "ENE Technology I/O driver (BYOVD-abused RGB/hardware driver)", true),
+        ("kprocesshacker", "KProcessHacker kernel driver (abused for PPL/memory read/write)", true),
+        ("mhyprot", "mhyprot vulnerable kernel driver (commonly abused for kernel R/W)", true),
+        ("procexp152", "Legacy Process Explorer driver (CVE-2023-42750 BYOVD-abused driver)", true),
+        ("physmem", "Direct physical memory access driver (BYOVD risk)", true),
+        ("speedfan", "SpeedFan legacy hardware driver (CVE-2017-9902 BYOVD risk)", true),
+        ("asio", "ASUS AsIO hardware I/O driver (dual-use or BYOVD risk)", true),
         ("kdmapper", "KDMapper vulnerable-driver exploitation tool artifact", true)
     };
 }

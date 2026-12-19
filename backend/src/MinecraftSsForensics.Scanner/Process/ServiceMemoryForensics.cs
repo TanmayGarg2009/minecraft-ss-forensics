@@ -59,11 +59,11 @@ public static class ServiceMemoryForensics
         var totalTimer = Stopwatch.StartNew();
         var targets = new List<(string Label, int Pid)>();
 
-        // 1. Resolve exact svchost PIDs hosting DPS and PcaSvc
+        // 1. Resolve exact svchost PIDs hosting DPS, PcaSvc, and DcomLaunch
         try
         {
             using var searcher = new ManagementObjectSearcher(
-                "SELECT Name, ProcessId FROM Win32_Service WHERE Name = 'DPS' OR Name = 'PcaSvc'");
+                "SELECT Name, ProcessId FROM Win32_Service WHERE Name = 'DPS' OR Name = 'PcaSvc' OR Name = 'DcomLaunch'");
             using var results = searcher.Get();
             foreach (ManagementObject obj in results)
             {
@@ -77,13 +77,18 @@ public static class ServiceMemoryForensics
         }
         catch (Exception ex)
         {
-            limitations.Add($"Unable to resolve DPS/PcaSvc service host PIDs: {ex.Message}");
+            limitations.Add($"Unable to resolve DPS/PcaSvc/DcomLaunch service host PIDs: {ex.Message}");
         }
 
-        // 2. Add explorer.exe
+        // 2. Add explorer.exe and dwm.exe
         foreach (var p in System.Diagnostics.Process.GetProcessesByName("explorer"))
         {
             targets.Add(("Explorer", p.Id));
+            break;
+        }
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName("dwm"))
+        {
+            targets.Add(("DWM", p.Id));
             break;
         }
 
@@ -116,23 +121,26 @@ public static class ServiceMemoryForensics
 
                 string ruleId = hit.ServiceLabel.ToUpperInvariant() switch
                 {
-                    "DPS" => "MEM-DPS-CHEAT-TRACE",
+                    "DPS" => hit.MatchedClient.StartsWith("Localhost MUP:", StringComparison.OrdinalIgnoreCase) ? "MEM-DPS-LOCALHOST-TRACE" : "MEM-DPS-CHEAT-TRACE",
                     "PCASVC" => "MEM-PCASVC-CHEAT-TRACE",
                     "EXPLORER" => "MEM-EXPLORER-CHEAT-TRACE",
                     "CSRSS" => "MEM-CSRSS-CHEAT-TRACE",
+                    "DCOMLAUNCH" => "MEM-DCOMLAUNCH-JAR-TRACE",
+                    "DWM" => hit.MatchedClient.StartsWith("Memory Clear:", StringComparison.OrdinalIgnoreCase) ? "MEM-DWM-CLEAR-TRACE" : "MEM-DWM-MACRO-TRACE",
                     _ => "MEM-SERVICE-CHEAT-TRACE"
                 };
 
-                bool isHighRisk = !hit.IsWiperTool;
+                bool isReviewOnly = hit.IsWiperTool || ruleId is "MEM-DWM-CLEAR-TRACE" or "MEM-DWM-MACRO-TRACE" or "MEM-DCOMLAUNCH-JAR-TRACE" or "MEM-DPS-LOCALHOST-TRACE";
+                bool isHighRisk = !isReviewOnly;
                 findings.Add(new FindingRecord
                 {
                     RuleId = ruleId,
-                    DetectionName = $"Live {hit.ServiceLabel} Memory Retains {(hit.IsWiperTool ? "Evasion/Macro Tool" : "Cheat Client")}: {hit.MatchedClient}",
+                    DetectionName = $"Live {hit.ServiceLabel} Memory Retains {(isReviewOnly ? "Forensic Trace" : "Cheat Client")}: {hit.MatchedClient}",
                     FindingTitle = $"{hit.ServiceLabel} Memory Trace: {hit.MatchedClient}",
-                    Category = hit.IsWiperTool ? FindingCategory.ExecutionArtifacts : FindingCategory.CheatArtifact,
+                    Category = isReviewOnly ? FindingCategory.ExecutionArtifacts : FindingCategory.CheatArtifact,
                     EvidenceCategory = EvidenceCategory.Historical,
                     Classification = isHighRisk ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
-                    Severity = isHighRisk ? Severity.Critical : Severity.High,
+                    Severity = isHighRisk ? Severity.Critical : (ruleId is "MEM-DWM-CLEAR-TRACE" ? Severity.High : Severity.Medium),
                     EvidenceStrength = EvidenceStrength.Strong,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.RuntimeObservation,
@@ -253,10 +261,67 @@ public static class ServiceMemoryForensics
         bool isDps = serviceLabel.Equals("DPS", StringComparison.OrdinalIgnoreCase);
         bool isPca = serviceLabel.Equals("PcaSvc", StringComparison.OrdinalIgnoreCase);
         bool isExplorer = serviceLabel.Equals("Explorer", StringComparison.OrdinalIgnoreCase);
+        bool isDcom = serviceLabel.Equals("DcomLaunch", StringComparison.OrdinalIgnoreCase);
+        bool isDwm = serviceLabel.Equals("DWM", StringComparison.OrdinalIgnoreCase);
+
+        string[] benignDwmMacroTokens =
+        {
+            "configmacro", "crmacros", "altmacro", "endmacro", "noaltmacro",
+            "macrodefinition", "macroblock", "macrodef", "hlsl"
+        };
 
         foreach (string s in tokens)
         {
             if (s.Length < 8 || results.Count >= 10) continue;
+
+            // DcomLaunch external "-jar <path>.jar" execution trace
+            if (isDcom && s.Contains("-jar", StringComparison.OrdinalIgnoreCase))
+            {
+                var jm = Regex.Match(s, @"-jar\s+""?([A-Za-z]:\\[^""\r\n]{3,180}\.jar)""?", RegexOptions.IgnoreCase);
+                if (jm.Success)
+                {
+                    string jarPath = jm.Groups[1].Value.Trim();
+                    string key = $"DCOM:{jarPath}";
+                    if (seen.Add(key))
+                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, jarPath, $"External JAR: {Path.GetFileName(jarPath)}", Clip(s), IsWiperTool: false));
+                }
+                continue;
+            }
+
+            // DWM memory-clearing residual ") (0x..." and unusual Macro software titles
+            if (isDwm)
+            {
+                var clearMatch = Regex.Match(s, @"([A-Za-z0-9_\-\.]+\.exe)\s*\(\d{2,7}\)\s*\(0x[0-9a-fA-F]{6,}\s*-\s*0x[0-9a-fA-F]{6,}\)");
+                if (clearMatch.Success)
+                {
+                    string key = $"Memory Clear: {clearMatch.Groups[1].Value}";
+                    if (seen.Add(key))
+                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, clearMatch.Value, key, Clip(s), IsWiperTool: false));
+                    continue;
+                }
+
+                if (s.Contains("macro", StringComparison.OrdinalIgnoreCase) && s.Length <= 80 &&
+                    !benignDwmMacroTokens.Any(b => s.Contains(b, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var macroMatch = Regex.Match(s, @"\b([A-Za-z0-9_]{2,24}\s*Macros?|Macros?\s*[A-Za-z0-9_]{2,24})\b", RegexOptions.IgnoreCase);
+                    if (macroMatch.Success)
+                    {
+                        string lbl = $"DWM Macro: {macroMatch.Value.Trim()}";
+                        if (seen.Add(lbl))
+                            results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, macroMatch.Value.Trim(), lbl, Clip(s), IsWiperTool: false));
+                    }
+                }
+                continue;
+            }
+
+            // DPS localhost/MUP execution trace
+            if (isDps && s.Contains(@"\device\mup\localhost\", StringComparison.OrdinalIgnoreCase))
+            {
+                string key = "Localhost MUP: " + Path.GetFileName(s.TrimEnd('!'));
+                if (seen.Add(key))
+                    results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, s, key, Clip(s), IsWiperTool: false));
+                continue;
+            }
 
             // Skip unrelated web/UI noise unless line resembles an execution trace or drive path
             bool looksLikeTrace =

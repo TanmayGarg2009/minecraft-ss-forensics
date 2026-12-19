@@ -1,4 +1,4 @@
-name: Release Standalone Windows Scanner
+name: Release Cross-Platform Forensic Scanner
 
 on:
   push:
@@ -10,58 +10,108 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
-    name: Build & Package Standalone Windows Scanner
+  build-win:
+    name: Build Windows x64 + Launcher
     runs-on: windows-latest
-
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Setup .NET SDK
-        uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-
-      - name: Restore Dependencies
-        run: dotnet restore backend/MinecraftSsForensics.sln
-
-      - name: Run Forensic Test Suite
-        run: dotnet test backend/MinecraftSsForensics.sln --configuration Release --verbosity normal
-
-      - name: Publish CMD Scanner Standalone Executable
-        run: >
-          dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj
-          --configuration Release
-          --runtime win-x64
-          --self-contained true
-          -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true
-          --output dist
-
-      - name: Generate SHA-256 Checksums
+      - name: Test Solution
+        run: dotnet test backend/MinecraftSsForensics.sln -c Release
+      - name: Publish Scanner & Launcher
         shell: pwsh
         run: |
-          if (Test-Path "dist/MinecraftSsForensics.Scanner.App.exe") {
-            Move-Item "dist/MinecraftSsForensics.Scanner.App.exe" "dist/MinecraftSsForensics.exe" -Force
-          }
-          $hashScanner = (Get-FileHash dist/MinecraftSsForensics.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hashScanner  MinecraftSsForensics.exe" | Out-File -FilePath dist/MinecraftSsForensics.exe.sha256 -Encoding utf8
-          "$hashScanner  MinecraftSsForensics.exe" | Out-File -FilePath dist/checksums.sha256 -Encoding utf8
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "4.0.0" }
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o dist-win
+          Copy-Item dist-win/MinecraftSsForensics.exe artifacts/MinecraftSsForensics.exe -Force
+          Copy-Item dist-win/MinecraftSsForensics.exe "artifacts/MinecraftSsForensics-v$ver-win-x64.exe" -Force
 
-          Write-Host "Published Scanner SHA-256: $hashScanner"
+          dotnet publish backend/src/MinecraftSsLauncher/MinecraftSsLauncher.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true `
+            -o dist-launcher
+          Copy-Item dist-launcher/MinecraftSsLauncher.exe artifacts/MinecraftSsLauncher.exe -Force
 
+          & artifacts/MinecraftSsForensics.exe export-kb artifacts/knowledge-base-bundle.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-win
+          path: artifacts/*
+
+  build-unix:
+    name: Build ${{ matrix.rid }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            rid: osx-arm64
+          - os: macos-latest
+            rid: osx-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Test Cross-Platform Solution (WPF Viewer excluded)
+        run: dotnet test backend/MinecraftSsForensics.sln -c Release
+      - name: Publish Single-File Binary
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          [ "$VER" = "$GITHUB_REF_NAME" ] && VER="4.0.0"
+          mkdir -p artifacts
+          dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj \
+            -c Release -r ${{ matrix.rid }} --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+            -o dist-${{ matrix.rid }}
+          cp "dist-${{ matrix.rid }}/MinecraftSsForensics" "artifacts/MinecraftSsForensics-v${VER}-${{ matrix.rid }}"
+          chmod +x "artifacts/MinecraftSsForensics-v${VER}-${{ matrix.rid }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.rid }}
+          path: artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-win, build-unix ]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate Checksums
+        run: |
+          cd dist
+          sha256sum MinecraftSsForensics* MinecraftSsLauncher.exe > checksums.txt
+          cp checksums.txt checksums.sha256
+          sha256sum MinecraftSsForensics.exe > MinecraftSsForensics.exe.sha256
+          cat checksums.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
-            dist/MinecraftSsForensics.exe
-            dist/MinecraftSsForensics.exe.sha256
-            dist/checksums.sha256
+            dist/*
             launch.ps1
+            MinecraftSsLauncher.command
+            install-mac.sh
+            minecraft-ss-launcher.sh
           generate_release_notes: true
           draft: false
           prerelease: false

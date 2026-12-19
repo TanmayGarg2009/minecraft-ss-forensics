@@ -339,10 +339,13 @@ public static class CheatingLikelihoodCalculator
 
     private static bool IsInformationalNonCheat(FindingRecord f) =>
         f.Classification == FindingClassification.Informational ||
-        f.RuleId is "INFO-RENAMED-MOD" or "MOD-LOOKALIKE-BENIGN-RENAMED" or "FILE-STAGED-ANTICHEAT-PLUGIN";
+        f.RuleId is "INFO-RENAMED-MOD" or "MOD-LOOKALIKE-BENIGN-RENAMED" or "FILE-STAGED-ANTICHEAT-PLUGIN" or
+            "INFO-CLOUD-SYNC-FOLDERS" or "INFO-PNP-RECENT-DEVICE" or "ALT-ACCOUNT-RECORD";
 
     private static bool IsBenignUnknownOrNoiseRule(string ruleId) =>
-        ruleId.Equals("POLICY-UNLISTED-MOD", StringComparison.OrdinalIgnoreCase);
+        ruleId.Equals("POLICY-UNLISTED-MOD", StringComparison.OrdinalIgnoreCase) ||
+        ruleId.Equals("USB-NONJOURNALED-VOLUME", StringComparison.OrdinalIgnoreCase) ||
+        ruleId.Equals("ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsDirectMinecraftRuntimeCheat(FindingRecord f)
     {
@@ -357,7 +360,11 @@ public static class CheatingLikelihoodCalculator
         return active &&
                (f.Classification == FindingClassification.ConfirmedCheatArtifact ||
                 f.Severity == Severity.Critical ||
-                f.RuleId is "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "PROC-OPENGL-RENDER-HOOK" or "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or "PROC-MANUAL-MAPPED-PE" or "PROC-INJECTED-JNI-DLL" or "PROC-ZEROED-PE-HEADER");
+                f.RuleId is "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "PROC-OPENGL-RENDER-HOOK" or
+                    "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or "PROC-MANUAL-MAPPED-PE" or
+                    "PROC-INJECTED-JNI-DLL" or "PROC-ZEROED-PE-HEADER" or
+                    "MAC-DYLD-INJECT" or "LINUX-MEMFD-EXEC" or "LINUX-LD-PRELOAD" or
+                    "LINUX-DELETED-SO-MAPPED" or "LINUX-DELETED-EXE-RUNNING");
     }
 
     private static bool IsConfirmedCheatArtifactOrDisallowedMod(FindingRecord f)
@@ -383,7 +390,9 @@ public static class CheatingLikelihoodCalculator
         f.RuleId is "MOD-CONCEALED-IN-MODS" or "MOD-CONCEALED-PAYLOAD" or "FILE-DISGUISED-PAYLOAD" or
             "MOD-DISGUISED-OR-POLYGLOT-ARCHIVE" or "MOD-JAVA-AGENT-ENTRYPOINT" or "MOD-MANIFEST-AGENT" or
             "FILE-HIDDEN-NTFS-ADS" or "FILE-CONCEALED-ATTRIBUTE" or "MOD-PACK-CLOAKED-PAYLOAD" or
-            "MOD-RESOURCEPACK-XRAY" or "MOD-SHADERPACK-XRAY" or "MOD-SYMLINK-REDIRECT" or "FILE-TIMESTOMP-ANOMALY";
+            "MOD-RESOURCEPACK-XRAY" or "MOD-SHADERPACK-XRAY" or "MOD-SYMLINK-REDIRECT" or "FILE-TIMESTOMP-ANOMALY" or
+            "FILE-NTFS-MFT-TIMESTOMP" or "FILE-UNICODE-SPOOFING" or "FILE-OBSCURE-CACHE-ARTIFACT" or
+            "EXEC-PREFETCH-SPOOFED-JAR";
 
     private static bool IsExecutionOrMacroCheatSignal(FindingRecord f) =>
         f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) ||
@@ -391,6 +400,9 @@ public static class CheatingLikelihoodCalculator
         f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MEM-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.StartsWith("SYSMON-", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.StartsWith("MAC-", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.StartsWith("LINUX-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId is "REG-DIALOG-MRU-CHEAT" or "FILE-RECENT-LNK-CHEAT" or "REG-USERASSIST-CHEAT" or "REG-PCA-CHEAT" or
             "REG-RECENTDOCS-CHEAT" or "REG-RUNMRU-CHEAT" or "REG-MUICACHE-CHEAT" or "REG-SHIMCACHE-CHEAT" or
             "REG-ARCHIVE-HISTORY-CHEAT" or "REG-SHELLBAG-CHEAT" or "REG-TYPEDPATHS-CHEAT" or

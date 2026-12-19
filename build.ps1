@@ -1,29 +1,27 @@
 <#
 .SYNOPSIS
-    Automated build, test, and single-file CMD publishing script for Minecraft SS Forensics.
+    Automated build, test, and single-file publishing script for Minecraft SS Forensics v4.0.0.
 .DESCRIPTION
     1. Verifies .NET 8.0 SDK availability.
     2. Restores all NuGet package dependencies.
-    3. Compiles the master solution in Release mode.
+    3. Compiles the master solution in Release mode (zero warnings target).
     4. Executes the automated test suite.
-    5. Publishes the standalone, self-contained single-file win-x64 CMD scanner (MinecraftSsForensics.exe).
-    6. Generates SHA-256 checksum manifests.
-.PARAMETER OutputDirectory
-    Directory where release binaries and checksums are placed. Defaults to 'release/win-x64'.
-.PARAMETER SkipTests
-    Skips test execution if set.
+    5. Publishes the standalone self-contained single-file win-x64 scanner and zero-prerequisite launcher.
+    6. Exports knowledge-base-bundle.json and generates SHA-256 checksum manifests (checksums.txt + checksums.sha256).
 #>
 
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = "release/win-x64",
-    [switch]$SkipTests
+    [string]$Version = "4.0.0",
+    [switch]$SkipTests,
+    [switch]$CrossPlatform
 )
 
 $ErrorActionPreference = 'Stop'
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host " Minecraft SS Forensics - Reproducible Build Pipeline" -ForegroundColor Cyan
+Write-Host " Minecraft SS Forensics v$Version - Reproducible Build" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 # 1. Check or locate .NET 8.0 SDK
@@ -47,13 +45,16 @@ try {
     exit 1
 }
 
-# Resolve paths relative to script root
 $scriptRoot = $PSScriptRoot
 if (-not $scriptRoot) { $scriptRoot = Get-Location }
 $solutionPath = Join-Path $scriptRoot "backend\MinecraftSsForensics.sln"
 $scannerAppProj = Join-Path $scriptRoot "backend\src\MinecraftSsForensics.Scanner.App\MinecraftSsForensics.Scanner.App.csproj"
+$launcherProj = Join-Path $scriptRoot "backend\src\MinecraftSsLauncher\MinecraftSsLauncher.csproj"
 
 $resolvedOutputDir = [System.IO.Path]::GetFullPath((Join-Path $scriptRoot $OutputDirectory))
+if (-not (Test-Path $resolvedOutputDir)) {
+    New-Item -ItemType Directory -Path $resolvedOutputDir -Force | Out-Null
+}
 
 # 2. Restore NuGet Packages
 Write-Host "[2/6] Restoring package dependencies..." -ForegroundColor Yellow
@@ -76,35 +77,64 @@ if (-not $SkipTests) {
 }
 
 # 5. Publish Self-Contained Standalone Executables
-Write-Host "[5/6] Publishing self-contained single-file win-x64 CMD executable..." -ForegroundColor Yellow
-
-if (-not (Test-Path $resolvedOutputDir)) {
-    New-Item -ItemType Directory -Path $resolvedOutputDir -Force | Out-Null
-}
-
-Write-Host "      Publishing CMD Scanner (MinecraftSsForensics.exe)..." -ForegroundColor Gray
+Write-Host "[5/6] Publishing self-contained single-file win-x64 binaries..." -ForegroundColor Yellow
 dotnet publish "$scannerAppProj" `
   -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o "$resolvedOutputDir"
 if ($LASTEXITCODE -ne 0) { Write-Error "Scanner publish failed!"; exit $LASTEXITCODE }
 
-# 6. Generate Cryptographic SHA-256 Checksum Manifest
-Write-Host "[6/6] Generating cryptographic SHA-256 checksums..." -ForegroundColor Yellow
-$manifestPath = Join-Path $resolvedOutputDir "checksums.sha256"
-$checksumLines = @()
+$versionedWin = Join-Path $resolvedOutputDir "MinecraftSsForensics-v$Version-win-x64.exe"
+$plainWin = Join-Path $resolvedOutputDir "MinecraftSsForensics.exe"
+Copy-Item $plainWin $versionedWin -Force
 
-Get-ChildItem -Path $resolvedOutputDir -Filter "MinecraftSsForensics.exe" | ForEach-Object {
-    $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $name = $_.Name
-    $line = "$hash  $name"
-    $checksumLines += $line
-    Set-Content -Path (Join-Path $resolvedOutputDir "$name.sha256") -Value $line -Encoding utf8
-    Write-Host "      $name -> $hash" -ForegroundColor White
+Write-Host "      Publishing zero-prerequisite launcher (MinecraftSsLauncher.exe)..." -ForegroundColor Gray
+dotnet publish "$launcherProj" `
+  -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true -p:PublishTrimmed=true -p:EnableCompressionInSingleFile=true `
+  -o "$resolvedOutputDir"
+if ($LASTEXITCODE -ne 0) { Write-Error "Launcher publish failed!"; exit $LASTEXITCODE }
+
+if ($CrossPlatform) {
+    foreach ($rid in @("osx-arm64", "osx-x64", "linux-x64")) {
+        $ridOut = Join-Path (Split-Path $resolvedOutputDir -Parent) $rid
+        New-Item -ItemType Directory -Path $ridOut -Force | Out-Null
+        Write-Host "      Publishing $rid..." -ForegroundColor Gray
+        dotnet publish "$scannerAppProj" `
+          -c Release -r $rid --self-contained true `
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+          -o "$ridOut"
+        if ($LASTEXITCODE -ne 0) { Write-Error "Publish failed for $rid!"; exit $LASTEXITCODE }
+        Copy-Item (Join-Path $ridOut "MinecraftSsForensics") (Join-Path $resolvedOutputDir "MinecraftSsForensics-v$Version-$rid") -Force
+    }
 }
 
-$checksumLines | Out-File -FilePath $manifestPath -Encoding utf8
-Write-Host "      Checksum manifest saved to: $manifestPath" -ForegroundColor Green
+# Export Knowledge Base bundle directly from the compiled binary
+$kbBundlePath = Join-Path $resolvedOutputDir "knowledge-base-bundle.json"
+& $plainWin export-kb "$kbBundlePath" | Out-Null
+if ($LASTEXITCODE -ne 0) { Write-Error "Knowledge base export failed!"; exit $LASTEXITCODE }
+
+# 6. Generate Cryptographic SHA-256 Checksum Manifests
+Write-Host "[6/6] Generating cryptographic SHA-256 checksums..." -ForegroundColor Yellow
+$checksumLines = @()
+$targets = Get-ChildItem -Path $resolvedOutputDir -File | Where-Object {
+    $_.Extension -ne ".sha256" -and (
+        $_.Name -eq "MinecraftSsForensics.exe" -or
+        $_.Name -eq "MinecraftSsLauncher.exe" -or
+        $_.Name -like "MinecraftSsForensics-v$Version-*"
+    )
+} | Sort-Object Name
+
+foreach ($file in $targets) {
+    $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    $line = "$hash  $($file.Name)"
+    $checksumLines += $line
+    Set-Content -Path (Join-Path $resolvedOutputDir "$($file.Name).sha256") -Value $line -Encoding utf8
+    Write-Host "      $($file.Name) -> $hash" -ForegroundColor White
+}
+
+$checksumLines | Out-File -FilePath (Join-Path $resolvedOutputDir "checksums.sha256") -Encoding utf8
+$checksumLines | Out-File -FilePath (Join-Path $resolvedOutputDir "checksums.txt") -Encoding utf8
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Build and Publishing Completed Successfully!" -ForegroundColor Green

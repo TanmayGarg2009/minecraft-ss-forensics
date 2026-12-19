@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://minecraft-ss-forensics.local/schema/os-guides.schema.json",
+  "title": "SS Forensics OS Verification Checklists",
+  "type": "object",
+  "required": ["schemaVersion", "updatedAt", "guides"],
+  "properties": {
+    "schemaVersion": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "guides": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "platform", "summary", "limitations", "steps"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "platform": { "type": "string", "enum": ["windows", "macos", "linux", "all"] },
+          "summary": { "type": "string" },
+          "limitations": { "type": "array", "items": { "type": "string" } },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["phase", "title", "details", "commands"],
+              "properties": {
+                "phase": { "type": "integer" },
+                "title": { "type": "string" },
+                "details": { "type": "string" },
+                "commands": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

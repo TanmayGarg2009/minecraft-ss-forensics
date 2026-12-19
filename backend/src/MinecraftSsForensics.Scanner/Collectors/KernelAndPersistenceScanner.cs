@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -84,6 +85,8 @@ public static class KernelAndPersistenceScanner
         CheckSystemStartOptions(findings);
         CheckCodeIntegrityEventLogs(findings, limitations);
         CheckPowerShellScriptBlockLogs(findings, limitations);
+        CheckPowerShellExtendedEventLogs(findings, limitations);
+        CheckSysmonOperationalEvents(findings, limitations);
         CheckServiceDllHijacking(findings, limitations);
         CheckComHijacking(findings);
         CheckAppInitAndWinlogon(findings);
@@ -245,6 +248,7 @@ public static class KernelAndPersistenceScanner
         }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckSystemStartOptions(List<FindingRecord> findings)
     {
         try
@@ -286,6 +290,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckCodeIntegrityEventLogs(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -414,6 +419,74 @@ public static class KernelAndPersistenceScanner
         return false;
     }
 
+    private static readonly Regex ScriptExecOrDownloadRegex = new(
+        @"(Invoke-WebRequest|\biwr\b|Invoke-RestMethod|\birm\b|Invoke-Expression|\biex\b|DownloadFile|DownloadData|Net\.WebClient|FromBase64String|\[System\.Reflection\.Assembly\]::Load\(|WriteAllBytes|\bjava\s+-jar\b|Start-Process)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ScriptReadOnlySearchRegex = new(
+        @"(\bSelect-String\b|\bGet-Content\b|\bfindstr\b|\bgrep\b|\brg\b|\bsls\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Extracts the exact matching line from a PowerShell 4104 script block and classifies whether
+    /// it looks like a download/execution loader or a read-only local text search, so reviewers can
+    /// immediately distinguish real cheat loaders from benign log/code greps.
+    /// </summary>
+    public static (string MatchingLine, string ContextLabel, bool IsReadOnlySearch) ExtractMatchingScriptLineAndContext(
+        string scriptText,
+        string reason)
+    {
+        if (string.IsNullOrWhiteSpace(scriptText))
+            return (string.Empty, "Script Block Match", false);
+
+        string needle = reason;
+        const string prefix = "cheat indicator '";
+        if (reason.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && reason.EndsWith("'"))
+            needle = reason[prefix.Length..^1];
+
+        string[] lines = scriptText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        string chosen = string.Empty;
+        int matchIdx = -1;
+
+        foreach (string rawLine in lines)
+        {
+            string trimmed = rawLine.Trim();
+            if (trimmed.Length == 0) continue;
+            int idx = trimmed.IndexOf(needle, StringComparison.OrdinalIgnoreCase);
+            if (idx >= 0)
+            {
+                chosen = trimmed;
+                matchIdx = idx;
+                break;
+            }
+        }
+
+        if (chosen.Length == 0)
+        {
+            chosen = lines.Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? string.Empty;
+        }
+
+        if (chosen.Length > 220)
+        {
+            int start = matchIdx > 60 ? matchIdx - 60 : 0;
+            if (start + 220 > chosen.Length) start = Math.Max(0, chosen.Length - 220);
+            chosen = (start > 0 ? "..." : string.Empty) + chosen.Substring(start, Math.Min(220, chosen.Length - start)) +
+                     (start + 220 < chosen.Length ? "..." : string.Empty);
+        }
+
+        bool isExecOrDownload = ScriptExecOrDownloadRegex.IsMatch(chosen) || ScriptExecOrDownloadRegex.IsMatch(scriptText);
+        bool isReadOnlySearch = !isExecOrDownload && ScriptReadOnlySearchRegex.IsMatch(chosen);
+
+        string context = isExecOrDownload
+            ? "Execution/Download Context"
+            : isReadOnlySearch
+                ? "Read-Only Text Search"
+                : "Script Block Match";
+
+        return (CommandLineRedactor.Redact(chosen), context, isReadOnlySearch);
+    }
+
+    [SupportedOSPlatform("windows")]
     private static void CheckPowerShellScriptBlockLogs(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -446,8 +519,7 @@ public static class KernelAndPersistenceScanner
                     string sigKey = reason.ToLowerInvariant();
                     if (!seenSnippets.Add(sigKey)) continue;
 
-                    string snippet = CommandLineRedactor.Redact(text.Replace('\r', ' ').Replace('\n', ' ').Trim());
-                    if (snippet.Length > 220) snippet = snippet[..220] + "...";
+                    var (matchedLine, contextLabel, isReadOnlySearch) = ExtractMatchingScriptLineAndContext(text, reason);
                     bool hasCheatToken = reason.StartsWith("cheat indicator", StringComparison.OrdinalIgnoreCase);
 
                     emitted++;
@@ -460,17 +532,25 @@ public static class KernelAndPersistenceScanner
                             : $"PowerShell Script Block Ran Evasion/Wiper Command ({reason})",
                         Category = FindingCategory.ExecutionArtifacts,
                         EvidenceCategory = EvidenceCategory.Historical,
-                        Classification = hasCheatToken ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                        Severity = hasCheatToken ? Severity.Critical : Severity.High,
-                        EvidenceStrength = EvidenceStrength.Strong,
+                        Classification = hasCheatToken && !isReadOnlySearch
+                            ? FindingClassification.ConfirmedCheatArtifact
+                            : isReadOnlySearch
+                                ? FindingClassification.NeedsReview
+                                : FindingClassification.StrongIndicator,
+                        Severity = isReadOnlySearch
+                            ? Severity.Medium
+                            : hasCheatToken ? Severity.Critical : Severity.High,
+                        EvidenceStrength = isReadOnlySearch ? EvidenceStrength.Moderate : EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.Certain,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
                         EvidenceSource = "EventLog:PowerShell/Operational (4104)",
                         ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
-                        Interpretation = $"PowerShell Script Block 4104 recorded '{reason}'" +
+                        Interpretation = $"PowerShell Script Block 4104 [{contextLabel}] recorded '{reason}'" +
                             (tc.HasValue ? $" at {ForensicTimeFormatter.FormatIstDateTime(tc.Value)}" : string.Empty) +
-                            $" (persists even if ConsoleHost_history.txt is cleared). Snippet: {snippet}",
-                        AlternativeLegitimateExplanations = "Administrative maintenance or security testing script run inside PowerShell.",
+                            $" (persists even if ConsoleHost_history.txt is cleared). Line: {matchedLine}",
+                        AlternativeLegitimateExplanations = isReadOnlySearch
+                            ? "Read-only local text search (Select-String / Get-Content / rg / grep) scanning logs or source code rather than downloading or executing a cheat."
+                            : "Administrative maintenance or security testing script run inside PowerShell.",
                         WhatIsProven = "Windows PowerShell Script Block Logging recorded execution of the matched script fragment.",
                         WhatIsNotProven = "Script block logging alone does not confirm whether the script succeeded against Minecraft.",
                         RecommendedReview = "Correlate timestamp with USN deletions, Event 104/1102, and Defender exclusions."
@@ -489,6 +569,197 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    private static readonly Regex ExtendedPsAlertRegex = new(
+        @"(Invoke-Expression|\bIEX\b|Invoke-RestMethod|\bIRM\b|\[System\.Reflection\.Assembly\]::Load\(|Net\.WebClient|DownloadData|WriteAllBytes|DownloadFile|\bjava\s+-jar\b|[A-Za-z0-9+/]{120,}={0,2})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckPowerShellExtendedEventLogs(List<FindingRecord> findings, List<string> limitations)
+    {
+        var channels = new[]
+        {
+            ("Microsoft-Windows-PowerShell/Operational", "*[System[(EventID=4103 or EventID=4100)]]"),
+            ("Windows PowerShell", "*[System[(EventID=403 or EventID=600 or EventID=800)]]")
+        };
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        DateTime cutoffUtc = DateTime.UtcNow.AddDays(-10);
+        int emitted = 0;
+
+        foreach (var (channel, xpath) in channels)
+        {
+            if (emitted >= 8) break;
+            try
+            {
+                var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
+                using var reader = new EventLogReader(query);
+                int inspected = 0;
+                EventRecord? rec;
+                while ((rec = reader.ReadEvent()) != null && inspected < 120 && emitted < 8)
+                {
+                    using (rec)
+                    {
+                        inspected++;
+                        DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                        if (tc.HasValue && tc.Value < cutoffUtc) break;
+
+                        string msg = string.Empty;
+                        try { msg = rec.FormatDescription() ?? string.Empty; } catch { continue; }
+                        if (string.IsNullOrWhiteSpace(msg) || msg.Contains("Provider \"", StringComparison.OrdinalIgnoreCase) && msg.Contains("is Started", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (BenignOwnToolRegex.IsMatch(msg) || IsScreenshareAnalyzerScriptBlock(msg))
+                            continue;
+
+                        var m = ExtendedPsAlertRegex.Match(msg);
+                        if (!m.Success) continue;
+
+                        string token = m.Value.Length > 48 ? m.Value[..48] + "..." : m.Value;
+                        string key = $"{rec.Id}|{token.ToLowerInvariant()}";
+                        if (!seen.Add(key)) continue;
+
+                        string snippet = CommandLineRedactor.Redact(msg.Replace('\r', ' ').Replace('\n', ' ').Trim());
+                        if (snippet.Length > 200) snippet = snippet[..200] + "...";
+
+                        emitted++;
+                        findings.Add(new FindingRecord
+                        {
+                            RuleId = "EXEC-POWERSHELL-EXTENDED",
+                            DetectionName = $"PowerShell Event {rec.Id} Fileless/Loader Signal ({token})",
+                            FindingTitle = $"PowerShell Event {rec.Id}: {token}",
+                            Category = FindingCategory.ExecutionArtifacts,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.NeedsReview,
+                            Severity = token.Contains("Assembly", StringComparison.OrdinalIgnoreCase) || token.Contains("java", StringComparison.OrdinalIgnoreCase)
+                                ? Severity.High : Severity.Medium,
+                            EvidenceStrength = EvidenceStrength.Moderate,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            EvidenceSource = $"EventLog:{channel} ({rec.Id})",
+                            ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
+                            Interpretation = $"PowerShell operational event {rec.Id} matched '{token}': {snippet}",
+                            AlternativeLegitimateExplanations = "Software installer, package manager, or admin script using web requests or base64 parameters.",
+                            WhatIsProven = $"Windows Event Log '{channel}' retained Event ID {rec.Id} containing '{token}'.",
+                            WhatIsNotProven = "Does not independently prove a Minecraft cheat was executed."
+                        });
+                    }
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                limitations.Add($"Event Log '{channel}' access denied without elevation.");
+            }
+            catch (EventLogNotFoundException) { }
+            catch { }
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckSysmonOperationalEvents(List<FindingRecord> findings, List<string> limitations)
+    {
+        const string channel = "Microsoft-Windows-Sysmon/Operational";
+        try
+        {
+            const string xpath = "*[System[(EventID=6 or EventID=7 or EventID=8 or EventID=10 or EventID=11)]]";
+            var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            DateTime cutoffUtc = DateTime.UtcNow.AddDays(-10);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int inspected = 0, emitted = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 200 && emitted < 15)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                    if (tc.HasValue && tc.Value < cutoffUtc) break;
+
+                    string xml = string.Empty;
+                    try { xml = rec.ToXml(); } catch { continue; }
+                    string image = ExtractXmlDataField(xml, "Image") ?? string.Empty;
+                    string srcImage = ExtractXmlDataField(xml, "SourceImage") ?? string.Empty;
+                    string tgtImage = ExtractXmlDataField(xml, "TargetImage") ?? string.Empty;
+                    string imgLoaded = ExtractXmlDataField(xml, "ImageLoaded") ?? string.Empty;
+                    string targetFile = ExtractXmlDataField(xml, "TargetFilename") ?? string.Empty;
+
+                    string? ruleId = null;
+                    string? title = null;
+                    string? filePath = null;
+                    Severity sev = Severity.Medium;
+
+                    if (rec.Id == 6 && (IsSuspiciousUserPath(imgLoaded) || CheatDetectionDatabase.KnownReviewDrivers.Any(d => imgLoaded.Contains(d.Token, StringComparison.OrdinalIgnoreCase))))
+                    {
+                        ruleId = "SYSMON-DRIVER-LOAD";
+                        title = $"Sysmon Driver Load (EID 6): {Path.GetFileName(imgLoaded)}";
+                        filePath = imgLoaded;
+                        sev = Severity.High;
+                    }
+                    else if (rec.Id == 7 && image.EndsWith("javaw.exe", StringComparison.OrdinalIgnoreCase) && IsSuspiciousUserPath(imgLoaded))
+                    {
+                        ruleId = "SYSMON-REMOTE-THREAD";
+                        title = $"Sysmon DLL Load into javaw.exe (EID 7): {Path.GetFileName(imgLoaded)}";
+                        filePath = imgLoaded;
+                        sev = Severity.Medium;
+                    }
+                    else if (rec.Id == 8 && tgtImage.EndsWith("javaw.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ruleId = "SYSMON-REMOTE-THREAD";
+                        title = $"Sysmon CreateRemoteThread -> javaw.exe (EID 8): {Path.GetFileName(srcImage)}";
+                        filePath = srcImage;
+                        sev = Severity.High;
+                    }
+                    else if (rec.Id == 10 && tgtImage.EndsWith("javaw.exe", StringComparison.OrdinalIgnoreCase) && IsSuspiciousUserPath(srcImage))
+                    {
+                        ruleId = "SYSMON-PROCESS-ACCESS";
+                        title = $"Sysmon Suspicious ProcessAccess -> javaw.exe (EID 10): {Path.GetFileName(srcImage)}";
+                        filePath = srcImage;
+                        sev = Severity.High;
+                    }
+                    else if (rec.Id == 11 && targetFile.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) && targetFile.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ruleId = "SYSMON-MOD-FILE-CREATE";
+                        title = $"Sysmon Mod JAR Created (EID 11): {Path.GetFileName(targetFile)}";
+                        filePath = targetFile;
+                        sev = Severity.Low;
+                    }
+
+                    if (ruleId == null || !seen.Add($"{ruleId}|{filePath}")) continue;
+                    emitted++;
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = ruleId,
+                        DetectionName = title!,
+                        FindingTitle = title!,
+                        Category = FindingCategory.ProcessInjection,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = sev >= Severity.High ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                        Severity = sev,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = $"EventLog:{channel} (EID {rec.Id})",
+                        FilePath = filePath,
+                        ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
+                        Interpretation = $"Sysmon recorded Event ID {rec.Id} referencing '{filePath}'.",
+                        AlternativeLegitimateExplanations = "Signed overlay, antivirus scanner, or launcher utility interacting with javaw.exe.",
+                        WhatIsProven = $"Sysmon kernel telemetry logged Event ID {rec.Id}.",
+                        WhatIsNotProven = "Verify source binary digital signature before concluding injection."
+                    });
+                }
+            }
+        }
+        catch (EventLogNotFoundException)
+        {
+            // Normal on standard home PCs without Sysmon installed.
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("Sysmon Operational event log requires Administrator privileges.");
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
     private static void CheckServiceDllHijacking(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -548,6 +819,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckComHijacking(List<FindingRecord> findings)
     {
         try
@@ -605,6 +877,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckAppInitAndWinlogon(List<FindingRecord> findings)
     {
         string[] appInitKeys =
@@ -708,6 +981,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckWmiEventConsumers(List<FindingRecord> findings, List<string> limitations)
     {
         try
@@ -900,6 +1174,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckDefenderRealTimeStatus(List<FindingRecord> findings)
     {
         try
@@ -934,6 +1209,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void CheckArchiveMountAndShellBags(List<FindingRecord> findings)
     {
         // 7-Zip FolderHistory / PathHistory
@@ -995,6 +1271,7 @@ public static class KernelAndPersistenceScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void ScanBagMruRecursive(
         RegistryKey key,
         int depth,

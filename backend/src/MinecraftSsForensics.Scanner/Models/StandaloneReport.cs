@@ -81,6 +81,9 @@ public class StandaloneReport
     // 18b. Services and drivers
     public List<ServiceOrDriverRecord> ServicesAndDrivers { get; set; } = new();
 
+    // 18b2. Discovered Minecraft accounts (usernames/UUIDs/types/launchers only; zero tokens)
+    public List<AltAccountRecord> AltAccounts { get; set; } = new();
+
     // 18c. Correlated software assessments
     public List<CorrelatedSoftwareAssessment> CorrelatedAssessments { get; set; } = new();
 

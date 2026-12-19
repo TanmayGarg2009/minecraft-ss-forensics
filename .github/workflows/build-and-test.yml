@@ -9,8 +9,12 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Verify (Windows x64)
-    runs-on: windows-latest
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ windows-latest, ubuntu-latest, macos-latest ]
 
     steps:
       - name: Checkout Code
@@ -21,26 +25,15 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Restore Dependencies
+      - name: Restore Solution
         run: dotnet restore backend/MinecraftSsForensics.sln
 
       - name: Build Solution (Release)
         run: dotnet build backend/MinecraftSsForensics.sln -c Release --no-restore
 
-      - name: Run Complete Automated Test Suite
+      - name: Run Automated Test Suite
         run: dotnet test backend/MinecraftSsForensics.sln -c Release --no-build --logger "console;verbosity=normal"
 
-      - name: Publish CMD Scanner App (Self-Contained)
-        run: >
-          dotnet publish backend/src/MinecraftSsForensics.Scanner.App/MinecraftSsForensics.Scanner.App.csproj
-          -c Release -r win-x64 --self-contained true
-          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
-          -o dist/ci-test
-
-      - name: Verify Binary Checksums
-        shell: pwsh
-        run: |
-          Get-FileHash dist/ci-test/*.exe -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $([System.IO.Path]::GetFileName($_.Path))" } |
-            Out-File -FilePath dist/ci-test/checksums.sha256 -Encoding utf8
-          Get-Content dist/ci-test/checksums.sha256
+      - name: Build Zero-Prerequisite Windows Launcher
+        if: runner.os == 'Windows'
+        run: dotnet build backend/src/MinecraftSsLauncher/MinecraftSsLauncher.csproj -c Release

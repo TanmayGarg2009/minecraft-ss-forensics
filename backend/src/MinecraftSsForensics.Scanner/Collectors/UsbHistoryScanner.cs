@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.Eventing.Reader;
 using System.IO;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
@@ -107,10 +108,94 @@ public class UsbHistoryScanner
         catch { /* Fallback */ }
 
         ScanVirtualDiskAndVhdHistory(devices, findings);
+        ScanNonJournaledRemovableVolumes(findings);
+        ScanCloudSyncFolderContext(findings);
 
         return devices;
     }
 
+    private static void ScanNonJournaledRemovableVolumes(List<FindingRecord> findings)
+    {
+        try
+        {
+            var nonJournaled = new List<string>();
+            foreach (var d in DriveInfo.GetDrives())
+            {
+                if (!d.IsReady || d.DriveType != DriveType.Removable) continue;
+                string fmt = d.DriveFormat ?? string.Empty;
+                if (fmt.Equals("FAT32", StringComparison.OrdinalIgnoreCase) ||
+                    fmt.Equals("exFAT", StringComparison.OrdinalIgnoreCase) ||
+                    fmt.Equals("FAT", StringComparison.OrdinalIgnoreCase))
+                {
+                    nonJournaled.Add($"{d.Name} ({fmt})");
+                }
+            }
+
+            if (nonJournaled.Count > 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "USB-NONJOURNALED-VOLUME",
+                    DetectionName = $"Connected Non-Journaling Removable Drive(s): {string.Join(", ", nonJournaled)}",
+                    FindingTitle = $"Removable FAT32/exFAT Volume Connected ({nonJournaled.Count})",
+                    Category = FindingCategory.UsbArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Low,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.RuntimeObservation,
+                    EvidenceSource = "FileSystem:DriveInfo",
+                    Interpretation = $"Connected removable drive(s) formatted without NTFS USN journaling: {string.Join(", ", nonJournaled)}. Files deleted from FAT32/exFAT volumes do not leave NTFS USN deletion records.",
+                    WhyItMatters = "External flash drives using FAT32/exFAT have no USN Change Journal, so screenshare review relies more heavily on Prefetch/BAM/RecentDocs for execution history.",
+                    AlternativeLegitimateExplanations = "Standard USB flash drives, SD cards, and camera/portable storage are routinely formatted FAT32 or exFAT.",
+                    WhatIsProven = $"Removable volume(s) {string.Join(", ", nonJournaled)} are currently mounted.",
+                    WhatIsNotProven = "Mounting a FAT32/exFAT drive does NOT prove cheat storage or execution.",
+                    RecommendedReview = "Correlate drive letters with BAM/Prefetch/RecentDocs execution traces."
+                });
+            }
+        }
+        catch { }
+    }
+
+    private static void ScanCloudSyncFolderContext(List<FindingRecord> findings)
+    {
+        try
+        {
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var activeSync = new List<string>();
+            foreach (string candidate in new[] { "OneDrive", "Google Drive", "Dropbox" })
+            {
+                string full = Path.Combine(profile, candidate);
+                if (Directory.Exists(full)) activeSync.Add(candidate);
+            }
+
+            if (activeSync.Count > 0)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "INFO-CLOUD-SYNC-FOLDERS",
+                    DetectionName = $"Cloud-Synced Folder(s) Present: {string.Join(", ", activeSync)}",
+                    FindingTitle = $"Cloud Sync Folders Present ({string.Join(", ", activeSync)})",
+                    Category = FindingCategory.UsbArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.Informational,
+                    Severity = Severity.Informational,
+                    EvidenceStrength = EvidenceStrength.Weak,
+                    Confidence = ConfidenceLevel.Certain,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceSource = "FileSystem:CloudSync",
+                    Interpretation = $"Detected local cloud-sync folder(s): {string.Join(", ", activeSync)}. Note that files stored in cloud-synced directories can be modified or removed remotely.",
+                    AlternativeLegitimateExplanations = "OneDrive, Google Drive, and Dropbox are standard personal backup services enabled by default on many PCs.",
+                    WhatIsProven = "Listed cloud-sync folder paths exist in the user profile.",
+                    WhatIsNotProven = "Presence of cloud sync software does not indicate cheating."
+                });
+            }
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
     private static void ScanVirtualDiskAndVhdHistory(List<UsbDeviceItem> devices, List<FindingRecord> findings)
     {
         var vhdEntries = new List<string>();

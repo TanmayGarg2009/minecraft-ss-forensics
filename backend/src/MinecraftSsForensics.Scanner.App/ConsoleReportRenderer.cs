@@ -74,7 +74,7 @@ public static class ConsoleReportRenderer
             output.WriteLine($" Basis       : {SanitizeForConsole(report.Verdict.LikelihoodSummary)}");
 
         WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
-        output.WriteLine($" Profiles: {report.MinecraftInstallations.Count} | Mods: {report.ModInventory.Count} ({report.SummaryCounts.VerifiedMods} verified, {report.SummaryCounts.ProhibitedMods} prohibited)");
+        output.WriteLine($" Profiles: {report.MinecraftInstallations.Count} | Mods: {report.ModInventory.Count} ({report.SummaryCounts.VerifiedMods} verified, {report.SummaryCounts.ProhibitedMods} prohibited) | Accounts: {report.AltAccounts.Count}");
         output.WriteLine($" Active Processes: {report.RunningProcesses.Count} | Findings: {report.SummaryCounts.TotalFindings} | Limited Checks: {report.SummaryCounts.IncompleteOrFailedChecks}");
         int activeInj = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.ActiveInjection);
         int confCheat = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.ConfirmedCheat);

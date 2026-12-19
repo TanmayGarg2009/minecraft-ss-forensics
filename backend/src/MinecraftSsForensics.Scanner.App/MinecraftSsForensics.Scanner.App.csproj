@@ -6,16 +6,15 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <WindowsSubsystem>Console</WindowsSubsystem>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MinecraftSsForensics</AssemblyName>
     <AssemblyTitle>Minecraft SS Forensics Terminal Scanner</AssemblyTitle>
     <Product>Minecraft SS Forensics</Product>
-    <Version>3.3.2</Version>
-    <FileVersion>3.3.2.0</FileVersion>
-    <AssemblyVersion>3.3.2.0</AssemblyVersion>
+    <Version>4.0.0</Version>
+    <FileVersion>4.0.0.0</FileVersion>
+    <AssemblyVersion>4.0.0.0</AssemblyVersion>
   </PropertyGroup>
 
 </Project>

@@ -18,6 +18,7 @@ using MinecraftSsForensics.Scanner.LogsAndHistory;
 using MinecraftSsForensics.Scanner.Lookalike;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
+using MinecraftSsForensics.Scanner.Platform;
 using MinecraftSsForensics.Scanner.Policy;
 using MinecraftSsForensics.Scanner.Process;
 using MinecraftSsForensics.Scanner.Verification;
@@ -133,7 +134,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.3.2",
+            ScannerVersion = "4.0.0",
+            ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -2042,8 +2044,23 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
                     foreach (var unlinkedPath in proc.PebUnlinkedImagePaths)
                     {
-                        var pe = File.Exists(unlinkedPath) ? PeBinaryAnalyzer.AnalyzeFile(unlinkedPath) : new PeAnalysisResult();
+                        bool existsOnDisk = File.Exists(unlinkedPath);
+                        AuthenticodeVerificationResult? trust = existsOnDisk
+                            ? AuthenticodeTrustValidator.VerifyFileTrust(unlinkedPath)
+                            : null;
+                        if (trust != null && ProcessScanner.ShouldSuppressPebUnlinkedImage(
+                                unlinkedPath, trust.IsSigned && trust.IsTrusted, trust.SignerSubject))
+                        {
+                            continue;
+                        }
+
+                        var pe = existsOnDisk ? PeBinaryAnalyzer.AnalyzeFile(unlinkedPath) : new PeAnalysisResult();
                         bool hasCheat = pe.MatchedCheatStrings.Count > 0 || pe.JvmAttachImports.Count > 0 || pe.NativeHookStrings.Count > 0;
+                        string sigDesc = trust == null
+                            ? "File unavailable on disk"
+                            : trust.IsTrusted
+                                ? $"Validly signed by '{trust.SignerSubject ?? "Trusted"}' (outside system/driver directories)"
+                                : $"Untrusted/Unsigned ({trust.TrustStatus})";
                         report.Findings.Add(new FindingRecord
                         {
                             RuleId = "PROC-PEB-UNLINKED-DLL",
@@ -2063,7 +2080,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             ProcessId = proc.ProcessId,
                             ProcessName = proc.ProcessName,
                             IsInScanWindow = true,
-                            Interpretation = $"Kernel virtual memory mapping (MEM_IMAGE) inside PID {proc.ProcessId} exposes '{unlinkedPath}', yet it was missing from standard PEB module enumeration.{(hasCheat ? $" PE markers: {string.Join(", ", pe.MatchedCheatStrings.Concat(pe.JvmAttachImports).Concat(pe.NativeHookStrings))}" : "")}",
+                            Interpretation = $"Kernel virtual memory mapping (MEM_IMAGE) inside PID {proc.ProcessId} exposes '{unlinkedPath}', yet it was missing from standard PEB module enumeration. Signature: {sigDesc}.{(hasCheat ? $" PE markers: {string.Join(", ", pe.MatchedCheatStrings.Concat(pe.JvmAttachImports).Concat(pe.NativeHookStrings))}" : "")}",
                             TechnicalExplanation = "Stealth DLL loaders unlink modules from PEB InLoadOrderModuleList to hide from EnumProcessModules/Process Explorer while kernel section mappings remain visible via GetMappedFileNameW.",
                             AlternativeLegitimateExplanations = "Rare timing race during immediate library unload.",
                             WhatIsProven = $"Kernel section mapping exists in PID {proc.ProcessId} for '{unlinkedPath}' absent from standard PEB module list.",
@@ -2270,11 +2287,41 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     bool matchedAntiForensicTool = hr.Description.Contains("anti-forensic / mount / macro tool", StringComparison.OrdinalIgnoreCase);
                     bool matchedJvmLoader = hr.Description.Contains("referenced JVM / Minecraft files", StringComparison.OrdinalIgnoreCase);
                     bool matchedDeletedArtifact = hr.Description.Contains("missing-on-disk Minecraft artifact", StringComparison.OrdinalIgnoreCase);
+                    bool matchedSpoofedZip = hr.Description.Contains("spoofed-extension JAR/ZIP", StringComparison.OrdinalIgnoreCase);
                     if (matchedDeletedArtifact)
                     {
                         // Deferred until after parallel collectors (USN, Anti-Forensics, Defender 5007/1116/1117, logs)
                         // so smart escalation and session-log cross-checks see full corroborating context.
                         pendingPrefetchDeletedRecords.Add(hr);
+                    }
+                    else if (matchedSpoofedZip)
+                    {
+                        DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                            ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                            : null;
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "EXEC-PREFETCH-SPOOFED-JAR",
+                            DetectionName = $"Prefetch Referenced Spoofed-Extension ZIP/JAR: {Path.GetFileName(hr.Path)}",
+                            FindingTitle = $"Spoofed-Extension JAR/ZIP in Prefetch: {Path.GetFileName(hr.Path)}",
+                            Category = FindingCategory.ExecutionArtifacts,
+                            EvidenceCategory = EvidenceCategory.Historical,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.High,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                            EvidenceSource = "WindowsPrefetch",
+                            FilePath = hr.ReferencedPaths.FirstOrDefault() ?? hr.Path,
+                            ObservedTimestamp = obsTs,
+                            IsInScanWindow = false,
+                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
+                            WhyItMatters = "Cheats renamed to benign extensions (e.g., .png, .dat, .tmp) still retain PK\\x03\\x04 ZIP magic bytes and appear in Prefetch referenced-file lists.",
+                            AlternativeLegitimateExplanations = "Custom application archive formats using ZIP containers (e.g., .docx, .nupkg, .pack).",
+                            WhatIsProven = $"Prefetch record '{Path.GetFileName(hr.Path)}' referenced a file whose magic header is PK\\x03\\x04 despite using a non-archive extension.",
+                            WhatIsNotProven = "Archive magic alone does not confirm malicious bytecode without inspecting the file contents."
+                        });
                     }
                     else if (matchedCheatTool || matchedAntiForensicTool)
                     {
@@ -2497,8 +2544,33 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     if (!report.TechnicalLimitations.Contains(hr.LimitationNote))
                         report.TechnicalLimitations.Add(hr.LimitationNote);
                 }
+                else if (string.Equals(hr.Source, "PrefetchIntegrity", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
+                {
+                    bool isHidden = hr.Description.Contains("Hidden Prefetch", StringComparison.OrdinalIgnoreCase);
+                    report.Findings.Add(new FindingRecord
+                    {
+                        RuleId = isHidden ? "ANTIFORENSIC-HIDDEN-PREFETCH" : "ANTIFORENSIC-DUPLICATE-PREFETCH-HASH",
+                        DetectionName = isHidden ? "Hidden Attribute Set on Windows Prefetch File(s)" : "Duplicate SHA-256 Hash Across Prefetch Files",
+                        FindingTitle = isHidden ? "Hidden Prefetch File Attribute Detected" : "Duplicate Prefetch File Hash (Overwrite Anomaly)",
+                        Category = FindingCategory.RegistryArtifact,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.Suspicious,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.High,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceSource = "WindowsPrefetch:Integrity",
+                        FilePath = hr.Path,
+                        Interpretation = hr.Description,
+                        WhyItMatters = "Hidden or duplicated Prefetch files indicate tampering to conceal or overwrite execution history (e.g., attrib +h or replacing a cheat .pf with a benign copy).",
+                        AlternativeLegitimateExplanations = "Corrupted disk cache or manual administrative troubleshooting.",
+                        WhatIsProven = hr.Description,
+                        WhatIsNotProven = "Prefetch integrity anomalies do not identify which specific cheat ran without corroborating USN or BAM records."
+                    });
+                }
                 else if (string.Equals(hr.Source, "UsnJournal", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
                 {
+                    bool isPfTamper = hr.Description.Contains("post-boot JAVA/JAVAW Prefetch tamper", StringComparison.OrdinalIgnoreCase);
                     bool isCheatMatch = hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase);
                     bool isInactiveOrReset = hr.Description.Contains("INACTIVE", StringComparison.OrdinalIgnoreCase) || hr.Description.Contains("post-boot", StringComparison.OrdinalIgnoreCase);
                     bool isScopedDeletion = hr.Description.Contains("inside Minecraft/Temp/Downloads", StringComparison.OrdinalIgnoreCase);
@@ -2507,25 +2579,29 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         : null;
                     report.Findings.Add(new FindingRecord
                     {
-                        RuleId = isInactiveOrReset ? "ANTIFORENSIC-USN-TAMPERED" : isScopedDeletion ? "HIST-USN-SCOPED-DELETION" : "HIST-USN-DELETION-TRACE",
-                        DetectionName = isInactiveOrReset
-                            ? "NTFS USN Journal Inactive or Reset Post-Boot"
-                            : isCheatMatch
-                                ? "USN Journal Records Deletion of Cheat-Named File"
-                                : isScopedDeletion
-                                    ? "USN Journal Records Recent Minecraft/Temp/Downloads Deletion or Truncation"
-                                    : "USN Journal Records Recent Mass Deletion Burst",
-                        FindingTitle = isInactiveOrReset
-                            ? "NTFS USN Journal Inactive or Reset Post-Boot"
-                            : isCheatMatch
-                                ? "USN Journal Records Deletion of Cheat-Named File"
-                                : isScopedDeletion
-                                    ? "Recent Deletion/Truncation in Minecraft/Temp/Downloads"
-                                    : "USN Journal Records Recent Mass Deletion Burst",
+                        RuleId = isPfTamper ? "ANTIFORENSIC-PREFETCH-USN-TAMPERED" : isInactiveOrReset ? "ANTIFORENSIC-USN-TAMPERED" : isScopedDeletion ? "HIST-USN-SCOPED-DELETION" : "HIST-USN-DELETION-TRACE",
+                        DetectionName = isPfTamper
+                            ? "Post-Boot JAVA/JAVAW Prefetch Tampering in USN Journal"
+                            : isInactiveOrReset
+                                ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                                : isCheatMatch
+                                    ? "USN Journal Records Deletion of Cheat-Named File"
+                                    : isScopedDeletion
+                                        ? "USN Journal Records Recent Minecraft/Temp/Downloads Deletion or Truncation"
+                                        : "USN Journal Records Recent Mass Deletion Burst",
+                        FindingTitle = isPfTamper
+                            ? "JAVA/JAVAW Prefetch Tampered Post-Boot (USN)"
+                            : isInactiveOrReset
+                                ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                                : isCheatMatch
+                                    ? "USN Journal Records Deletion of Cheat-Named File"
+                                    : isScopedDeletion
+                                        ? "Recent Deletion/Truncation in Minecraft/Temp/Downloads"
+                                        : "USN Journal Records Recent Mass Deletion Burst",
                         Category = isCheatMatch || isScopedDeletion ? FindingCategory.FileDeletion : FindingCategory.RegistryArtifact,
                         EvidenceCategory = isCheatMatch || isScopedDeletion ? EvidenceCategory.FileDeletion : EvidenceCategory.Historical,
                         Classification = isCheatMatch ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.Suspicious,
-                        Severity = isCheatMatch ? Severity.Critical : Severity.Medium,
+                        Severity = isCheatMatch ? Severity.Critical : (isPfTamper ? Severity.High : Severity.Medium),
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
@@ -2739,7 +2815,44 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             return (Skipped: false, Findings: f, Diag: diag, Elapsed: sw.Elapsed);
         });
 
-        await Task.WhenAll(regTask, usbTask, browserTask, fileTask, svcTask, antiTask, dnsTask);
+        var altTask = Task.Run(() =>
+        {
+            var sw = Stopwatch.StartNew();
+            var accounts = new AltAccountScanner().ScanAltAccounts(discoveredInstallations);
+            sw.Stop();
+            return (Accounts: accounts, Elapsed: sw.Elapsed);
+        });
+
+        var ntfsDeepTask = Task.Run(() =>
+        {
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Findings: new List<FindingRecord>(), Lims: new List<string>(), Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            NtfsDeepInspector.RunScopedChecks(minecraftRootsForBrowser, f, lims);
+            sw.Stop();
+            return (Skipped: false, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        var platformTask = Task.Run(() =>
+        {
+            var collectors = PlatformCollectorFactory.CreateForCurrentOs();
+            var results = new List<(string Name, List<FindingRecord> Findings, List<string> Lims, TimeSpan Elapsed)>();
+            foreach (var collector in collectors)
+            {
+                if (!collector.IsSupported) continue;
+                var sw = Stopwatch.StartNew();
+                var f = new List<FindingRecord>();
+                var lims = new List<string>();
+                collector.Collect(f, lims, minecraftRootsForBrowser);
+                sw.Stop();
+                results.Add((collector.PlatformName, f, lims, sw.Elapsed));
+            }
+            return results;
+        });
+
+        await Task.WhenAll(regTask, usbTask, browserTask, fileTask, svcTask, antiTask, dnsTask, altTask, ntfsDeepTask, platformTask);
 
         // Merge collector results deterministically on the coordinator thread.
         var regRes = regTask.Result;
@@ -3000,6 +3113,63 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 Source = "DnsCacheScanner",
                 Status = CheckStatus.SKIPPED,
                 Reason = "Local DNS cache audit was excluded from scan scope."
+            });
+        }
+
+        // v4.0.0: Alt accounts (usernames/UUIDs/launchers only — strictly zero tokens)
+        var altRes = altTask.Result;
+        report.AltAccounts.AddRange(altRes.Accounts);
+        outcomes.Add(CollectionOutcome.Succeeded("AltAccountScanner", altRes.Accounts.Count, altRes.Elapsed));
+        report.DiagnosticChecks.Add(new DiagnosticCheckItem
+        {
+            CheckId = "CHK-ALT-ACCOUNTS",
+            CheckName = "Minecraft Account Inventory (Zero Tokens)",
+            Source = "AltAccountScanner",
+            Status = CheckStatus.PASSED,
+            Reason = $"Discovered {altRes.Accounts.Count} account identifier record(s) (usernames, UUIDs, launcher names only; no tokens read)."
+        });
+
+        // v4.0.0: Scoped NTFS deep inspection ($SI vs $FN timestomp, Unicode/RTLO, ADS, OEM cache)
+        var ntfsRes = ntfsDeepTask.Result;
+        if (!ntfsRes.Skipped)
+        {
+            report.Findings.AddRange(ntfsRes.Findings);
+            foreach (var lim in ntfsRes.Lims)
+            {
+                if (!report.TechnicalLimitations.Contains(lim))
+                    report.TechnicalLimitations.Add(lim);
+            }
+            outcomes.Add(CollectionOutcome.Succeeded("NtfsDeepInspector", ntfsRes.Findings.Count, ntfsRes.Elapsed, ntfsRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-NTFS-DEEP",
+                CheckName = "Scoped NTFS MFT, Unicode & ADS Audit",
+                Source = "NtfsDeepInspector",
+                Status = ntfsRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = ntfsRes.Findings.Count > 0
+                    ? $"Flagged {ntfsRes.Findings.Count} NTFS timestomp, Unicode/RTLO spoofing, ADS, or cache anomaly indicator(s)."
+                    : "No scoped NTFS MFT timestomp, Unicode/RTLO spoofing, or ADS anomalies found." +
+                      (ntfsRes.Lims.Count > 0 ? $" ({ntfsRes.Lims.Count} check(s) limited without elevation)" : string.Empty)
+            });
+        }
+
+        // v4.0.0: Cross-platform native collectors (macOS / Linux)
+        foreach (var pr in platformTask.Result)
+        {
+            report.Findings.AddRange(pr.Findings);
+            foreach (var lim in pr.Lims)
+            {
+                if (!report.TechnicalLimitations.Contains(lim))
+                    report.TechnicalLimitations.Add(lim);
+            }
+            outcomes.Add(CollectionOutcome.Succeeded($"PlatformCollector:{pr.Name}", pr.Findings.Count, pr.Elapsed, pr.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = $"CHK-PLATFORM-{pr.Name.ToUpperInvariant()}",
+                CheckName = $"{pr.Name} Native Forensic Audit",
+                Source = $"PlatformCollector:{pr.Name}",
+                Status = pr.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Completed {pr.Name} native forensic sweep ({pr.Findings.Count} finding(s))."
             });
         }
 

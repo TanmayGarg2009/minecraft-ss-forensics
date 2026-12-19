@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://minecraft-ss-forensics.local/schema/tools.schema.json",
+  "title": "SS Forensics Curated Companion Tools",
+  "type": "object",
+  "required": ["schemaVersion", "updatedAt", "tools"],
+  "properties": {
+    "schemaVersion": { "type": "string" },
+    "updatedAt": { "type": "string" },
+    "tools": {
+      "type": "array",
+      "minItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "category", "author", "os", "url", "readOnly", "purpose", "usageNotes"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "category": { "type": "string" },
+          "author": { "type": "string" },
+          "os": { "type": "array", "items": { "type": "string", "enum": ["windows", "macos", "linux"] } },
+          "url": { "type": "string", "format": "uri" },
+          "readOnly": { "type": "boolean" },
+          "purpose": { "type": "string" },
+          "usageNotes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

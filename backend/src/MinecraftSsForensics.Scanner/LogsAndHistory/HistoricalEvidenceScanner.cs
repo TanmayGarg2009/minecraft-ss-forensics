@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using System.Text;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
@@ -184,6 +185,7 @@ public class HistoricalEvidenceScanner
         return records;
     }
 
+    [SupportedOSPlatform("windows")]
     private void CheckPrefetchConfiguration(List<HistoricalArtifactRecord> records)
     {
         try
@@ -218,9 +220,26 @@ public class HistoricalEvidenceScanner
             {
                 var dirInfo = new DirectoryInfo(prefetchDir);
                 var pfFiles = dirInfo.GetFiles("*.pf", SearchOption.TopDirectoryOnly);
+                var pfHashMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var hiddenPfFiles = new List<string>();
+                using var sha256 = System.Security.Cryptography.SHA256.Create();
 
                 foreach (var pf in pfFiles)
                 {
+                    try
+                    {
+                        if ((pf.Attributes & FileAttributes.Hidden) != 0 && hiddenPfFiles.Count < 15)
+                            hiddenPfFiles.Add(pf.Name);
+                        if (pf.Length > 0 && pf.Length <= 2 * 1024 * 1024)
+                        {
+                            using var pfs = new FileStream(pf.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                            string hex = Convert.ToHexString(sha256.ComputeHash(pfs));
+                            if (!pfHashMap.TryGetValue(hex, out var list)) pfHashMap[hex] = list = new List<string>();
+                            list.Add(pf.Name);
+                        }
+                    }
+                    catch { }
+
                     string nameUpper = pf.Name.ToUpperInvariant();
                     bool isJavaOrMinecraft = nameUpper.Contains("JAVA") || nameUpper.Contains("MINECRAFT") ||
                         nameUpper.Contains("SKLAUNCHER") || nameUpper.Contains("MODRINTH") ||
@@ -267,13 +286,38 @@ public class HistoricalEvidenceScanner
                                     }
 
                                     // Check JAVAW/JAVA Prefetch references for mods\*.jar or AppData\Local\Temp\*.dll missing on disk
-                                    if (isJavaOrMinecraft && deletedGameArtifacts.Count < 12 &&
-                                        IsCandidateDeletedModOrTempDll(resolvedLoaded))
+                                    // AND check non-.jar files for disguised PK\x03\x04 ZIP/JAR magic (spoofed extension bypass)
+                                    if (isJavaOrMinecraft)
                                     {
-                                        if (resolvedLoaded.Length >= 3 && resolvedLoaded[1] == ':' && !File.Exists(resolvedLoaded))
+                                        if (deletedGameArtifacts.Count < 12 && IsCandidateDeletedModOrTempDll(resolvedLoaded))
                                         {
-                                            if (!deletedGameArtifacts.Contains(resolvedLoaded, StringComparer.OrdinalIgnoreCase))
-                                                deletedGameArtifacts.Add(resolvedLoaded);
+                                            if (resolvedLoaded.Length >= 3 && resolvedLoaded[1] == ':' && !File.Exists(resolvedLoaded))
+                                            {
+                                                if (!deletedGameArtifacts.Contains(resolvedLoaded, StringComparer.OrdinalIgnoreCase))
+                                                    deletedGameArtifacts.Add(resolvedLoaded);
+                                            }
+                                        }
+                                        else if (resolvedLoaded.Length >= 3 && resolvedLoaded[1] == ':' &&
+                                                 !resolvedLoaded.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.EndsWith(".jmod", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.EndsWith(".pack", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.Contains(@"\windows\", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.Contains(@"\resourcepacks\", StringComparison.OrdinalIgnoreCase) &&
+                                                 !resolvedLoaded.Contains(@"\shaderpacks\", StringComparison.OrdinalIgnoreCase) &&
+                                                 IsSpoofedZipMagicFile(resolvedLoaded))
+                                        {
+                                            records.Add(new HistoricalArtifactRecord
+                                            {
+                                                Source = "Prefetch",
+                                                Path = pf.FullName,
+                                                Description = $"Prefetch spoofed-extension JAR/ZIP referenced by {pf.Name}: {resolvedLoaded}",
+                                                Timestamp = parsed.ExecutionTimestamps.Count > 0 ? parsed.ExecutionTimestamps[0].UtcDateTime : null,
+                                                RunCount = parsed.RunCount,
+                                                ReferencedPaths = new List<string> { resolvedLoaded }
+                                            });
                                         }
                                     }
 
@@ -361,6 +405,28 @@ public class HistoricalEvidenceScanner
                         }
                     }
                 }
+
+                if (hiddenPfFiles.Count > 0)
+                {
+                    records.Add(new HistoricalArtifactRecord
+                    {
+                        Source = "PrefetchIntegrity",
+                        Path = prefetchDir,
+                        Description = $"Hidden Prefetch file attribute(s) detected ({hiddenPfFiles.Count}): {string.Join(", ", hiddenPfFiles)}",
+                        IsDeletedIndicator = false
+                    });
+                }
+
+                foreach (var dup in pfHashMap.Values.Where(v => v.Count > 1).Take(5))
+                {
+                    records.Add(new HistoricalArtifactRecord
+                    {
+                        Source = "PrefetchIntegrity",
+                        Path = prefetchDir,
+                        Description = $"Duplicate SHA-256 hash across distinct Prefetch files (possible overwrite tampering): {string.Join(", ", dup)}",
+                        IsDeletedIndicator = false
+                    });
+                }
             }
             else
             {
@@ -390,6 +456,21 @@ public class HistoricalEvidenceScanner
                 LimitationNote = $"Prefetch collection error: {ex.Message}"
             });
         }
+    }
+
+    private static bool IsSpoofedZipMagicFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            var fi = new FileInfo(path);
+            if (fi.Length < 22 || fi.Length > 80 * 1024 * 1024) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            Span<byte> hdr = stackalloc byte[4];
+            if (fs.Read(hdr) != 4) return false;
+            return hdr[0] == 0x50 && hdr[1] == 0x4B && hdr[2] == 0x03 && hdr[3] == 0x04;
+        }
+        catch { return false; }
     }
 
     public static bool IsCandidateDeletedModOrTempDll(string resolvedPath)
@@ -447,6 +528,7 @@ public class HistoricalEvidenceScanner
                upperName.StartsWith("MSMPENG") || upperName.StartsWith("STEAM");
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanBamRegistry(List<HistoricalArtifactRecord> records)
     {
         try
@@ -1227,9 +1309,11 @@ public class HistoricalEvidenceScanner
             var priorityModsEvents = new List<string>(); // Ring buffer keeping NEWEST 15 mods/.minecraft/.sklauncher deletions
             var structuredScopedEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 40 structured events
             var structuredPriorityEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 30 structured mods/mc events
+            var tamperedJavaPfEvents = new List<string>(); // Post-boot JAVA/JAVAW .pf delete/rename/BASIC_INFO_CHANGE
             var parentPathCache = new Dictionary<(ulong Low, ulong High), string>();
             DateTime? latestScopedEventUtc = null;
             DateTime? latestRecordSeenUtc = null;
+            DateTime scopedCutoffUtc = DateTime.UtcNow.AddDays(-2);
             bool reachedJournalEnd = false;
             var readParams = new READ_USN_JOURNAL_DATA_V0
             {
@@ -1245,9 +1329,11 @@ public class HistoricalEvidenceScanner
                 UsnJournalID = journal.UsnJournalID
             };
 
+            long timeBudgetMs = isPrimarySystemVolume ? 12_000 : 4_000;
+            int maxIters = isPrimarySystemVolume ? 8000 : 2500;
             byte[] managed = new byte[ReadBufferSize];
             char[] pathBuf = new char[520];
-            for (int iter = 0; iter < 4000 && sw.ElapsedMilliseconds < 8000; iter++)
+            for (int iter = 0; iter < maxIters && sw.ElapsedMilliseconds < timeBudgetMs; iter++)
             {
                 Marshal.StructureToPtr(readParams, readInPtr, false);
                 if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, readInPtr, Marshal.SizeOf<READ_USN_JOURNAL_DATA_V0>(), outBufPtr, ReadBufferSize, out int bytesRet, IntPtr.Zero))
@@ -1310,6 +1396,30 @@ public class HistoricalEvidenceScanner
                                     latestBurstEventUtc = tsUtc;
                             }
 
+                            // High-signal post-boot JAVA/JAVAW Prefetch deletion, rename, or attribute lock (attrib +r)
+                            if (name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase) &&
+                                tsUtc >= approxBootUtc &&
+                                (name.StartsWith("JAVA.EXE-", StringComparison.OrdinalIgnoreCase) ||
+                                 name.StartsWith("JAVAW.EXE-", StringComparison.OrdinalIgnoreCase)) &&
+                                (isDeleteOrRename || (reasonFlags & USN_REASON_BASIC_INFO_CHANGE) != 0) &&
+                                tamperedJavaPfEvents.Count < 10)
+                            {
+                                string opLabel = (reasonFlags & USN_REASON_FILE_DELETE) != 0 ? "Deleted"
+                                    : (reasonFlags & USN_REASON_RENAME_OLD_NAME) != 0 ? "Renamed"
+                                    : "AttrChanged";
+                                string pfEntry = $"{name} [{opLabel} @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
+                                if (!tamperedJavaPfEvents.Contains(pfEntry))
+                                    tamperedJavaPfEvents.Add(pfEntry);
+                            }
+
+                            // Fast-skip BASIC_INFO_CHANGE noise on non-.pf records before string/FRN work
+                            bool onlyBasicInfoChange = (reasonFlags & ~USN_REASON_BASIC_INFO_CHANGE) == 0;
+                            if (onlyBasicInfoChange)
+                            {
+                                offset += (int)((recLen + 7) & ~7u);
+                                continue;
+                            }
+
                             if (tsUtc >= cheatCutoffUtc)
                             {
                                 bool isArchiveScriptOrTemp = isMonitoredExt || isLogExt ||
@@ -1353,7 +1463,7 @@ public class HistoricalEvidenceScanner
                                             });
                                         }
                                     }
-                                    else if (tsUtc >= DateTime.UtcNow.AddDays(-2) &&
+                                    else if (tsUtc >= scopedCutoffUtc &&
                                              (isMonitoredExt || isLogExt) &&
                                              (isDeleteOrRename || (isLogExt && (reasonFlags & USN_REASON_DATA_TRUNCATION) != 0)) &&
                                              !name.Contains("MinecraftSsForensics", StringComparison.OrdinalIgnoreCase) &&
@@ -1439,6 +1549,18 @@ public class HistoricalEvidenceScanner
                     Path = sysDrive,
                     Timestamp = earliestTimestampSeen,
                     Description = $"NTFS USN Journal on {sysDrive} starts post-boot at {ForensicTimeFormatter.FormatIstDateTime(earliestTimestampSeen.Value)} (<1 MB active span); possible recent journal deletion/recreation.",
+                    IsDeletedIndicator = true
+                });
+            }
+
+            if (tamperedJavaPfEvents.Count > 0)
+            {
+                records.Add(new HistoricalArtifactRecord
+                {
+                    Source = "UsnJournal",
+                    Path = sysDrive,
+                    Timestamp = latestRecordSeenUtc ?? DateTime.UtcNow,
+                    Description = $"USN Journal on {sysDrive} recorded post-boot JAVA/JAVAW Prefetch tamper event(s): {string.Join("; ", tamperedJavaPfEvents)}.",
                     IsDeletedIndicator = true
                 });
             }

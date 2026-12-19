@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Eventing.Reader;
 using System.IO;
 using System.Linq;
+using System.Runtime.Versioning;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using MinecraftSsForensics.Scanner.Cheats;
@@ -79,6 +80,7 @@ public class ServiceAndDriverScanner
         return records;
     }
 
+    [SupportedOSPlatform("windows")]
     private static void ScanRegistryServices(List<ServiceOrDriverRecord> records, List<FindingRecord> findings)
     {
         try
@@ -262,6 +264,7 @@ public class ServiceAndDriverScanner
         catch { /* Fallback */ }
     }
 
+    [SupportedOSPlatform("windows")]
     private static void ScanEventId7045(List<ServiceOrDriverRecord> records, List<FindingRecord> findings)
     {
         try

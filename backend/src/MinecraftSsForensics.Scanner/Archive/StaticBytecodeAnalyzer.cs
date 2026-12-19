@@ -485,6 +485,30 @@ public static class StaticBytecodeAnalyzer
             result.HasInstrumentationApi = true;
         }
 
+        // Java 22+ Foreign Function & Memory (Panama) native linker
+        if (poolStrings.Contains("java/lang/foreign/Linker") && poolStrings.Contains("downcallHandle"))
+        {
+            AddUnique(result.SecurityFlags, $"Java Foreign Function & Memory (Panama Linker) native call API in {className}");
+        }
+
+        // Self-attach property & self-deletion (deleteOnExit on own code source)
+        if (poolStrings.Contains("jdk.attach.allowAttachSelf"))
+        {
+            AddUnique(result.SecurityFlags, $"References jdk.attach.allowAttachSelf in {className}");
+        }
+        if (poolStrings.Contains("deleteOnExit") && poolStrings.Contains("getCodeSource"))
+        {
+            AddUnique(result.SecurityFlags, $"Self-deletion pattern (deleteOnExit + getCodeSource) in {className}");
+        }
+        if (poolStrings.Any(s => s.Contains("UEsDBBQ", StringComparison.Ordinal) || s.Contains("UEsDBAo", StringComparison.Ordinal)))
+        {
+            AddUnique(result.SecurityFlags, $"Embedded Base64-encoded ZIP/JAR header (PK) in {className}");
+        }
+        if (poolStrings.Any(s => s.Contains("yv66vg", StringComparison.Ordinal)))
+        {
+            AddUnique(result.SecurityFlags, $"Embedded Base64-encoded Java class (CAFEBABE) in {className}");
+        }
+
         // Universal combat/hitbox/reach/crystal/anchor/packet-spoof target tracking (only triggers finding when paired with obfuscation on unverified JARs)
         string[] combatTargetTokens =
         {

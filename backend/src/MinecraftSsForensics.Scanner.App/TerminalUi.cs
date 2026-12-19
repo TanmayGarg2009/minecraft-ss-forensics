@@ -13,7 +13,7 @@ namespace MinecraftSsForensics.Scanner.App;
 public static class TerminalUi
 {
     private const string AppName = "Minecraft SS Forensics";
-    private const string Version = "3.3.2";
+    private const string Version = "4.0.0";
 
     public static async Task<int> RunInteractiveAsync()
     {
@@ -27,6 +27,7 @@ public static class TerminalUi
         Console.ResetColor();
         Console.WriteLine("Read-only local scan of Minecraft folders, running processes,");
         Console.WriteLine("Modrinth hashes, history, staging files, and cheat domains.");
+        Console.WriteLine("Accounts check reads usernames/UUIDs/launchers only (never tokens).");
 
         bool isAdmin = false;
         try

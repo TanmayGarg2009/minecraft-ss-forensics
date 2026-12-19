@@ -1,0 +1,248 @@
+{
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-12-20",
+  "tools": [
+    {
+      "id": "tool-system-informer",
+      "name": "System Informer",
+      "category": "Process & Memory",
+      "author": "Winsider Seminars & Solutions",
+      "os": ["windows"],
+      "url": "https://github.com/winsiderss/systeminformer/releases/latest",
+      "readOnly": true,
+      "purpose": "Process, thread, handle, loaded-module, and memory string inspection (including suspended service threads).",
+      "usageNotes": "Run elevated to inspect svchost threads (SysMain, DPS, PcaSvc, EventLog), javaw.exe memory regions, and DPS/CSRSS strings."
+    },
+    {
+      "id": "tool-journal-trace",
+      "name": "JournalTrace",
+      "category": "NTFS & Deletion",
+      "author": "Spokwn",
+      "os": ["windows"],
+      "url": "https://github.com/spokwn/JournalTrace/releases/latest",
+      "readOnly": true,
+      "purpose": "Interactive GUI viewer for NTFS USN Change Journal entries.",
+      "usageNotes": "Filter by .jar, .exe, .dll, .pf, and .lnk around the Minecraft session start and freeze timestamps."
+    },
+    {
+      "id": "tool-bam-parser",
+      "name": "BAM Parser",
+      "category": "Execution History",
+      "author": "Spokwn",
+      "os": ["windows"],
+      "url": "https://github.com/spokwn/BAM-parser/releases/latest",
+      "readOnly": true,
+      "purpose": "Parses Background Activity Moderator (BAM) registry entries with signature status.",
+      "usageNotes": "Focus on unsigned or missing-on-disk executables run during the active logon session."
+    },
+    {
+      "id": "tool-bam-reveal",
+      "name": "BAMReveal",
+      "category": "Execution History",
+      "author": "OrbDiff",
+      "os": ["windows"],
+      "url": "https://github.com/Orbdiff/BAMReveal/releases/latest",
+      "readOnly": true,
+      "purpose": "Extended viewer for BAM execution records and volume-resolved paths.",
+      "usageNotes": "Cross-check findings against Prefetch and USN Journal timestamps."
+    },
+    {
+      "id": "tool-bam-deleted-keys",
+      "name": "BamDeletedKeys",
+      "category": "Execution History",
+      "author": "Spokwn",
+      "os": ["windows"],
+      "url": "https://github.com/spokwn/BamDeletedKeys/releases/latest",
+      "readOnly": true,
+      "purpose": "Surfaces BAM keys that were removed or differ across registry views.",
+      "usageNotes": "Use alongside Event Logs when verifying suspected BAM tampering."
+    },
+    {
+      "id": "tool-pcasvc-executed",
+      "name": "PcaSvcExecuted",
+      "category": "Execution History",
+      "author": "Spokwn",
+      "os": ["windows"],
+      "url": "https://github.com/spokwn/pcasvc-executed/releases/latest",
+      "readOnly": true,
+      "purpose": "Reads Windows Program Compatibility Assistant execution logs.",
+      "usageNotes": "Correlate PCA entries with BAM and Prefetch for deleted loaders."
+    },
+    {
+      "id": "tool-activities-cache",
+      "name": "ActivitiesCacheParser",
+      "category": "Execution History",
+      "author": "Spokwn",
+      "os": ["windows"],
+      "url": "https://github.com/spokwn/ActivitiesCache-execution/releases/latest",
+      "readOnly": true,
+      "purpose": "Parses Windows Timeline ActivitiesCache.db execution records.",
+      "usageNotes": "Only populated when Windows Activity Feed / Timeline is enabled."
+    },
+    {
+      "id": "tool-check-deleted-usn",
+      "name": "CheckDeletedUSN",
+      "category": "NTFS & Deletion",
+      "author": "OrbDiff",
+      "os": ["windows"],
+      "url": "https://github.com/Orbdiff/CheckDeletedUSN/releases/latest",
+      "readOnly": true,
+      "purpose": "Compares earliest USN Journal timestamp against OS boot time.",
+      "usageNotes": "Verify alongside NTFS/Operational Event ID 3079."
+    },
+    {
+      "id": "tool-dps-analyzer",
+      "name": "DPS-Analyzer",
+      "category": "Process & Memory",
+      "author": "OrbDiff",
+      "os": ["windows"],
+      "url": "https://github.com/Orbdiff/DPS-Analyzer/releases/latest",
+      "readOnly": true,
+      "purpose": "Extracts execution trace strings from Diagnostic Policy Service memory.",
+      "usageNotes": "Useful when Prefetch files were cleared or locked Read-Only."
+    },
+    {
+      "id": "tool-injgen",
+      "name": "InjGen",
+      "category": "JVM Injection",
+      "author": "OrbDiff",
+      "os": ["windows"],
+      "url": "https://github.com/Orbdiff/InjGen/releases/latest",
+      "readOnly": true,
+      "purpose": "Checks JNI/JVMTI injection traces inside running Java processes.",
+      "usageNotes": "Pair with manual verification of signed/Modrinth-verified native libraries."
+    },
+    {
+      "id": "tool-jar-parser",
+      "name": "JARParser",
+      "category": "Mod & JAR Analysis",
+      "author": "OrbDiff",
+      "os": ["windows"],
+      "url": "https://github.com/Orbdiff/JARParser/releases/latest",
+      "readOnly": true,
+      "purpose": "Extracts executed .jar traces from Prefetch and DcomLaunch memory.",
+      "usageNotes": "Surfaces external JAR executions outside the active mods/ folder."
+    },
+    {
+      "id": "tool-pecmd",
+      "name": "PECmd",
+      "category": "Execution History",
+      "author": "Eric Zimmerman",
+      "os": ["windows"],
+      "url": "https://ericzimmerman.github.io/",
+      "readOnly": true,
+      "purpose": "Comprehensive Windows Prefetch parser outputting full referenced-file lists.",
+      "usageNotes": "Run against RUNDLL32, REGSVR32, JAVA, and JAVAW .pf files to inspect loaded paths."
+    },
+    {
+      "id": "tool-mftecmd",
+      "name": "MFTECmd",
+      "category": "NTFS & Deletion",
+      "author": "Eric Zimmerman",
+      "os": ["windows"],
+      "url": "https://ericzimmerman.github.io/",
+      "readOnly": true,
+      "purpose": "Parses NTFS $MFT, $J, and $Boot for offline timestomp and Unicode path review.",
+      "usageNotes": "Compare $STANDARD_INFORMATION (0x10) vs $FILE_NAME (0x30) timestamps."
+    },
+    {
+      "id": "tool-bstrings",
+      "name": "bstrings",
+      "category": "Process & Memory",
+      "author": "Eric Zimmerman",
+      "os": ["windows"],
+      "url": "https://ericzimmerman.github.io/",
+      "readOnly": true,
+      "purpose": "Fast ASCII/Unicode regex string extractor for binaries and memory dumps.",
+      "usageNotes": "Useful for scanning Kernel Live Dumps or CrashDumps for fileless PowerShell loaders."
+    },
+    {
+      "id": "tool-evtxecmd",
+      "name": "EvtxECmd",
+      "category": "Event Logs",
+      "author": "Eric Zimmerman",
+      "os": ["windows"],
+      "url": "https://ericzimmerman.github.io/",
+      "readOnly": true,
+      "purpose": "Exports Windows Event Logs (.evtx) to structured CSV/JSON timelines.",
+      "usageNotes": "Review Event IDs 104, 1102, 3079, 4616, 7045, 4104, 5007, 1116, and 1117."
+    },
+    {
+      "id": "tool-hayabusa",
+      "name": "Hayabusa",
+      "category": "Event Logs",
+      "author": "Yamato Security",
+      "os": ["windows", "macos", "linux"],
+      "url": "https://github.com/Yamato-Security/hayabusa/releases/latest",
+      "readOnly": true,
+      "purpose": "Cross-platform Sigma-based Windows Event Log timeline and threat hunter.",
+      "usageNotes": "Correlates PowerShell, CodeIntegrity, Defender, and Sysmon events quickly."
+    },
+    {
+      "id": "tool-nirsoft-ads",
+      "name": "AlternateStreamView",
+      "category": "NTFS & Deletion",
+      "author": "NirSoft",
+      "os": ["windows"],
+      "url": "https://www.nirsoft.net/utils/alternate_data_streams.html",
+      "readOnly": true,
+      "purpose": "Lists NTFS Alternate Data Streams (ADS) across user and download directories.",
+      "usageNotes": "Look for large non-Zone.Identifier streams attached to small host files."
+    },
+    {
+      "id": "tool-nirsoft-usbdeview",
+      "name": "USBDeview",
+      "category": "Storage & Devices",
+      "author": "NirSoft",
+      "os": ["windows"],
+      "url": "https://www.nirsoft.net/utils/usb_devices_view.html",
+      "readOnly": true,
+      "purpose": "Lists connected and historical USB storage devices with timestamps.",
+      "usageNotes": "Use to corroborate recent plug/unplug events against match timing."
+    },
+    {
+      "id": "tool-recaf",
+      "name": "Recaf",
+      "category": "Mod & JAR Analysis",
+      "author": "Col-E",
+      "os": ["windows", "macos", "linux"],
+      "url": "https://github.com/Col-E/Recaf/releases/latest",
+      "readOnly": true,
+      "purpose": "Modern Java bytecode editor and decompiler for inspecting unverified mod JARs.",
+      "usageNotes": "Review entrypoints, Mixin targets, ClassLoader usage, and obfuscated classes manually."
+    },
+    {
+      "id": "tool-die",
+      "name": "Detect It Easy (DiE)",
+      "category": "Binary Analysis",
+      "author": "horsicq",
+      "os": ["windows", "macos", "linux"],
+      "url": "https://github.com/horsicq/DIE-engine/releases/latest",
+      "readOnly": true,
+      "purpose": "Static packer, compiler, and entropy inspector for PE, ELF, and Mach-O binaries.",
+      "usageNotes": "Flags UPX, Themida, VMProtect, and high-entropy (>7.0) packed sections."
+    },
+    {
+      "id": "tool-loldrivers",
+      "name": "LOLDrivers",
+      "category": "Kernel & Drivers",
+      "author": "LOLDrivers Community",
+      "os": ["windows"],
+      "url": "https://www.loldrivers.io/",
+      "readOnly": true,
+      "purpose": "Reference database of known vulnerable and abused signed Windows kernel drivers (BYOVD).",
+      "usageNotes": "Verify whether a flagged driver belongs to legitimate OEM/hardware monitoring software."
+    },
+    {
+      "id": "tool-detectac",
+      "name": "DetectAC Free Tools",
+      "category": "Suites",
+      "author": "DetectAC",
+      "os": ["windows"],
+      "url": "https://detect.ac/",
+      "readOnly": true,
+      "purpose": "Suite of ++ forensic utilities covering Prefetch, BAM, USN, MFT, Amcache, SRUM, and PowerShell.",
+      "usageNotes": "Optional manual deep-dive companions; always run read-only workflows."
+    }
+  ]
+}

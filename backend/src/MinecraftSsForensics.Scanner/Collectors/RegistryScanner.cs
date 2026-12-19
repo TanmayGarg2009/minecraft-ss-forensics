@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.Versioning;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -44,6 +45,7 @@ public class RegistryScanner
         return records;
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanUserAssist(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
@@ -139,6 +141,7 @@ public class RegistryScanner
         catch { /* Fallback */ }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanPcaSvc(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
@@ -207,6 +210,7 @@ public class RegistryScanner
         catch { /* Fallback */ }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanRunKeys(List<RegistryEvidenceItem> records)
     {
         try
@@ -230,6 +234,7 @@ public class RegistryScanner
         catch { /* Non-fatal */ }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanRecentDocs(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         string[] subKeys =
@@ -310,6 +315,7 @@ public class RegistryScanner
         }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanMuiCacheAndAppCompatLayers(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         string[] paths =
@@ -374,6 +380,7 @@ public class RegistryScanner
         }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanWordWheelAndRunMru(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
@@ -505,6 +512,7 @@ public class RegistryScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanFeatureUsageAndDialogMru(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
@@ -619,6 +627,7 @@ public class RegistryScanner
         catch { }
     }
 
+    [SupportedOSPlatform("windows")]
     private void ScanShimCache(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
@@ -878,6 +887,7 @@ public class RegistryScanner
         name.Contains("macos", StringComparison.OrdinalIgnoreCase) ||
         name.Contains("darwin", StringComparison.OrdinalIgnoreCase);
 
+    [SupportedOSPlatform("windows")]
     private void ScanTypedPathsAndSubstDrives(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
