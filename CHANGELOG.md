@@ -4,6 +4,16 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [3.3.1] - 2026-12-19
+
+### Post-Reboot Prefetch Deleted-Target Recovery, USN Tail Coverage & False-Positive Fixes
+- **Windows 10/11 Prefetch `\VOLUME{...-<serial>}\` Path Resolution (`HistoricalEvidenceScanner`)**: Maps Prefetch volume serial numbers directly to drive letters via `GetVolumeInformationW`.
+- **Deleted Mod JAR / Temp DLL Recovery from `JAVAW.EXE-*.pf` (`EXEC-PREFETCH-DELETED-TARGET`)**: Scans all referenced paths inside `JAVAW.EXE-*.pf`/`JAVA.EXE-*.pf` for `mods\*.jar` or `AppData\Local\Temp\*.dll` entries that no longer exist on disk (excluding LWJGL/JNA/Opus/OpenAL/SQLite/Discord-RPC/VC++ runtimes), catching self-destructed hacks even after reboot with zero hardcoded cheat names.
+- **USN Journal Tail Coverage & Ring Buffer**: Removes high-volume `FILE_CREATE`/`DATA_OVERWRITE` from the bulk forward read mask, expands chunks to `4 MB` / `8.0 s`, replaces the old FIFO 15-item cap with newest-first ring buffers prioritizing `.minecraft`/`.sklauncher`/`mods` deletions, and reports exact `reached NextUsn` vs. partial cutoff timestamp.
+- **Prefetch False-Positive Exclusions**: Excludes `TESTHOST`, `VSTEST`, `GAMEBAR`, `TASKMGR`, `PROCESSHACKER`, `SYSTEMINFORMER`, `OBS64`, and `NVIDIA` from generic recent `.pf` loader/injector screening.
+
+---
+
 ## [3.3.0] - 2026-12-19
 
 ### Windows 11 Prefetch Fix, Self-Destruct Forensics, Active Injection Correlation & Speed Hardening

@@ -133,7 +133,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "3.3.0",
+            ScannerVersion = "3.3.1",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
             Consent = consent,
@@ -2261,7 +2261,38 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         hr.Description.Contains("suspicious module", StringComparison.OrdinalIgnoreCase);
                     bool matchedAntiForensicTool = hr.Description.Contains("anti-forensic / mount / macro tool", StringComparison.OrdinalIgnoreCase);
                     bool matchedJvmLoader = hr.Description.Contains("referenced JVM / Minecraft files", StringComparison.OrdinalIgnoreCase);
-                    if (matchedCheatTool || matchedAntiForensicTool)
+                    bool matchedDeletedArtifact = hr.Description.Contains("missing-on-disk Minecraft artifact", StringComparison.OrdinalIgnoreCase);
+                    if (matchedDeletedArtifact)
+                    {
+                        DateTimeOffset? obsTs = hr.Timestamp.HasValue
+                            ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)
+                            : null;
+                        report.Findings.Add(new FindingRecord
+                        {
+                            RuleId = "EXEC-PREFETCH-DELETED-TARGET",
+                            DetectionName = $"Prefetch References Deleted Mod JAR / Temp DLL: {Path.GetFileName(hr.Path)}",
+                            FindingTitle = $"Deleted Mod JAR / Temp DLL in Prefetch: {Path.GetFileName(hr.Path)}",
+                            Category = FindingCategory.FileDeletion,
+                            EvidenceCategory = EvidenceCategory.FileDeletion,
+                            Classification = FindingClassification.StrongIndicator,
+                            Severity = Severity.High,
+                            EvidenceStrength = EvidenceStrength.Strong,
+                            Confidence = ConfidenceLevel.Certain,
+                            DetectionMethod = DetectionMethod.HistoricalArtifact,
+                            SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                            EvidenceSource = "WindowsPrefetch",
+                            FilePath = hr.Path,
+                            ObservedTimestamp = obsTs,
+                            IsInScanWindow = false,
+                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
+                            WhyItMatters = "Even after deleting a hack mod JAR or self-destructing injected Temp DLLs and rebooting, Windows Prefetch retains the exact paths loaded by javaw.exe.",
+                            AlternativeLegitimateExplanations = "User removed/updated an older mod JAR or cleaned temporary native DLLs extracted by a legitimate mod.",
+                            WhatIsProven = "Windows Prefetch recorded javaw.exe/java.exe referencing the listed mods\\*.jar or Temp\\*.dll path(s), which no longer exist on disk.",
+                            WhatIsNotProven = "Absence on disk alone does not prove the deleted JAR/DLL was malicious without corroborating USN, log, or registry evidence.",
+                            RecommendedReview = "Correlate the missing filenames with rotated .log.gz files, RecentDocs, OpenSavePidlMRU, and USN deletions."
+                        });
+                    }
+                    else if (matchedCheatTool || matchedAntiForensicTool)
                     {
                         DateTimeOffset? obsTs = hr.Timestamp.HasValue
                             ? new DateTimeOffset(DateTime.SpecifyKind(hr.Timestamp.Value, DateTimeKind.Utc), TimeSpan.Zero)

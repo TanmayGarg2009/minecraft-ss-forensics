@@ -404,7 +404,8 @@ public static class CheatingLikelihoodCalculator
          !f.RuleId.Equals("ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED", StringComparison.OrdinalIgnoreCase)) ||
         f.RuleId.Equals("KERNEL-DSE-DISABLED", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.Equals("HIST-USN-SCOPED-DELETION", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId.Equals("EXEC-SESSION-SELF-DESTRUCT", StringComparison.OrdinalIgnoreCase);
+        f.RuleId.Equals("EXEC-SESSION-SELF-DESTRUCT", StringComparison.OrdinalIgnoreCase) ||
+        f.RuleId.Equals("EXEC-PREFETCH-DELETED-TARGET", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsInsideMinecraftDirectory(string? filePath, IReadOnlyList<MinecraftInstallationInfo>? instances)
     {

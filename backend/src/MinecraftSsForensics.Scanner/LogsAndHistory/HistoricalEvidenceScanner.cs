@@ -34,13 +34,24 @@ public class HistoricalEvidenceScanner
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern uint QueryDosDevice(string lpDeviceName, StringBuilder lpTargetPath, int ucchMax);
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool GetVolumeInformationW(
+        string lpRootPathName,
+        StringBuilder? lpVolumeNameBuffer,
+        uint nVolumeNameSize,
+        out uint lpVolumeSerialNumber,
+        out uint lpMaximumComponentLength,
+        out uint lpFileSystemFlags,
+        StringBuilder? lpFileSystemNameBuffer,
+        uint nFileSystemNameSize);
+
     private static readonly Dictionary<string, string> DeviceToDriveMap = InitDeviceDriveMap();
+    private static readonly Dictionary<string, string> VolumeSerialToDriveMap = InitVolumeSerialMap();
 
     private static Dictionary<string, string> InitDeviceDriveMap()
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (!OperatingSystem.IsWindows()) return map;
-
         try
         {
             var sb = new StringBuilder(1024);
@@ -51,20 +62,55 @@ public class HistoricalEvidenceScanner
                 {
                     string target = sb.ToString().Trim();
                     if (!string.IsNullOrEmpty(target))
-                    {
                         map[target] = cleanDrive;
-                    }
                 }
             }
         }
-        catch { /* Non-fatal */ }
+        catch { }
+        return map;
+    }
 
+    private static Dictionary<string, string> InitVolumeSerialMap()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!OperatingSystem.IsWindows()) return map;
+        try
+        {
+            foreach (string drive in Environment.GetLogicalDrives())
+            {
+                if (GetVolumeInformationW(drive, null, 0, out uint serial, out _, out _, null, 0))
+                {
+                    map[$"{serial:x8}"] = drive.TrimEnd('\\');
+                }
+            }
+        }
+        catch { }
         return map;
     }
 
     public static string ResolveDevicePath(string rawPath)
     {
         if (string.IsNullOrWhiteSpace(rawPath)) return string.Empty;
+
+        // Handle Windows 10/11 Prefetch \VOLUME{01dd6bdc7087dc80-00709179}\... format
+        if (rawPath.StartsWith(@"\VOLUME{", StringComparison.OrdinalIgnoreCase))
+        {
+            int closeIdx = rawPath.IndexOf('}');
+            if (closeIdx > 8)
+            {
+                string inner = rawPath[8..closeIdx];
+                int dashIdx = inner.LastIndexOf('-');
+                if (dashIdx >= 0 && dashIdx + 1 < inner.Length)
+                {
+                    string serialHex = inner[(dashIdx + 1)..].ToLowerInvariant().PadLeft(8, '0');
+                    if (VolumeSerialToDriveMap.TryGetValue(serialHex, out string? driveLetter))
+                    {
+                        return driveLetter + rawPath[(closeIdx + 1)..];
+                    }
+                }
+            }
+        }
+
         foreach (var kvp in DeviceToDriveMap)
         {
             if (rawPath.StartsWith(kvp.Key, StringComparison.OrdinalIgnoreCase))
@@ -196,23 +242,37 @@ public class HistoricalEvidenceScanner
                             // For general recent executables, only keep ones referencing JVM/Minecraft/cheats/temp DLLs
                             bool loadedJvmOrMc = false;
                             string? suspiciousLoadedHit = null;
+                            var deletedGameArtifacts = new List<string>();
                             if (parsed.LoadedFilesAndModules.Count > 0)
                             {
                                 foreach (string loaded in parsed.LoadedFilesAndModules)
                                 {
-                                    if (loaded.EndsWith(@"\JVM.DLL", StringComparison.OrdinalIgnoreCase) ||
-                                        loaded.EndsWith(@"\JAVAW.EXE", StringComparison.OrdinalIgnoreCase) ||
-                                        loaded.Contains(@"\.MINECRAFT\", StringComparison.OrdinalIgnoreCase) ||
-                                        loaded.Contains(@"\.SKLAUNCHER\", StringComparison.OrdinalIgnoreCase))
+                                    string resolvedLoaded = ResolveDevicePath(loaded);
+                                    if (resolvedLoaded.EndsWith(@"\JVM.DLL", StringComparison.OrdinalIgnoreCase) ||
+                                        resolvedLoaded.EndsWith(@"\JAVAW.EXE", StringComparison.OrdinalIgnoreCase) ||
+                                        resolvedLoaded.Contains(@"\.MINECRAFT\", StringComparison.OrdinalIgnoreCase) ||
+                                        resolvedLoaded.Contains(@"\.SKLAUNCHER\", StringComparison.OrdinalIgnoreCase))
                                     {
                                         loadedJvmOrMc = true;
                                     }
+
+                                    // Check JAVAW/JAVA Prefetch references for mods\*.jar or AppData\Local\Temp\*.dll missing on disk
+                                    if (isJavaOrMinecraft && deletedGameArtifacts.Count < 12 &&
+                                        IsCandidateDeletedModOrTempDll(resolvedLoaded))
+                                    {
+                                        if (resolvedLoaded.Length >= 3 && resolvedLoaded[1] == ':' && !File.Exists(resolvedLoaded))
+                                        {
+                                            if (!deletedGameArtifacts.Contains(resolvedLoaded, StringComparer.OrdinalIgnoreCase))
+                                                deletedGameArtifacts.Add(resolvedLoaded);
+                                        }
+                                    }
+
                                     if (suspiciousLoadedHit == null)
                                     {
-                                        var modCheat = CheatDetectionDatabase.MatchFileName(loaded);
-                                        string? modInd = modCheat == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(loaded) : null;
+                                        var modCheat = CheatDetectionDatabase.MatchFileName(resolvedLoaded);
+                                        string? modInd = modCheat == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(resolvedLoaded) : null;
                                         if (modCheat != null || modInd != null)
-                                            suspiciousLoadedHit = $"{loaded} ({modCheat?.Name ?? modInd})";
+                                            suspiciousLoadedHit = $"{resolvedLoaded} ({modCheat?.Name ?? modInd})";
                                     }
                                 }
                             }
@@ -223,6 +283,19 @@ public class HistoricalEvidenceScanner
                             DateTime? timestamp = parsed.ExecutionTimestamps.Count > 0
                                 ? parsed.ExecutionTimestamps[0].UtcDateTime
                                 : null;
+
+                            if (deletedGameArtifacts.Count > 0)
+                            {
+                                records.Add(new HistoricalArtifactRecord
+                                {
+                                    Source = "Prefetch",
+                                    Path = pf.FullName,
+                                    Description = $"Prefetch missing-on-disk Minecraft artifact(s) ({pf.Name}, Run Count: {parsed.RunCount}): {string.Join("; ", deletedGameArtifacts)}",
+                                    Timestamp = timestamp,
+                                    RunCount = parsed.RunCount,
+                                    IsDeletedIndicator = true
+                                });
+                            }
 
                             string desc;
                             if (cheatMatch != null)
@@ -308,6 +381,37 @@ public class HistoricalEvidenceScanner
         }
     }
 
+    public static bool IsCandidateDeletedModOrTempDll(string resolvedPath)
+    {
+        if (string.IsNullOrWhiteSpace(resolvedPath)) return false;
+        string lower = resolvedPath.ToLowerInvariant();
+        if (lower.Contains(@"\.fabric\processedmods\") || lower.Contains(@"\.fabric\remappedjars\") ||
+            lower.Contains(@"\minecraftssforensics") || lower.Contains(@"\rb_test_"))
+        {
+            return false;
+        }
+
+        bool isModJar = lower.Contains(@"\mods\") && lower.EndsWith(".jar", StringComparison.Ordinal);
+        bool isTempDll = lower.Contains(@"\appdata\local\temp\") && lower.EndsWith(".dll", StringComparison.Ordinal);
+        if (!isModJar && !isTempDll) return false;
+
+        if (isTempDll)
+        {
+            string dllName = Path.GetFileName(lower);
+            string[] benignPrefixes =
+            {
+                "lwjgl", "jna", "libopus", "opus", "sqlite", "openal", "freetype",
+                "discord_game_sdk", "discord-rpc", "glfw", "jemalloc", "stb", "tinyfd",
+                "shaderc", "msvcp", "vcruntime", "ucrtbase", "netty", "jansi", "jline",
+                "flatlaf", "narrator", "sapi", "avif", "libwebp"
+            };
+            if (benignPrefixes.Any(p => dllName.StartsWith(p, StringComparison.Ordinal)))
+                return false;
+        }
+
+        return true;
+    }
+
     private static bool IsKnownBenignPrefetchPrefix(string upperName)
     {
         return upperName.StartsWith("SVCHOST") || upperName.StartsWith("RUNDLL32") ||
@@ -321,6 +425,10 @@ public class HistoricalEvidenceScanner
                upperName.StartsWith("MSIEXEC") || upperName.StartsWith("TIWORKER") ||
                upperName.StartsWith("TRUSTEDINSTALLER") || upperName.StartsWith("SPPSVC") ||
                upperName.StartsWith("MINECRAFTSSFORENSICS") || upperName.StartsWith("DOTNET") ||
+               upperName.StartsWith("TESTHOST") || upperName.StartsWith("VSTEST") ||
+               upperName.StartsWith("GAMEBAR") || upperName.StartsWith("TASKMGR") ||
+               upperName.StartsWith("PROCESSHACKER") || upperName.StartsWith("SYSTEMINFORMER") ||
+               upperName.StartsWith("OBS64") || upperName.StartsWith("NVIDIA") ||
                upperName.StartsWith("CODE.EXE") || upperName.StartsWith("GIT") ||
                upperName.StartsWith("CMD.EXE") || upperName.StartsWith("POWERSHELL") ||
                upperName.StartsWith("PWSH") || upperName.StartsWith("REG.EXE") ||
@@ -1055,7 +1163,7 @@ public class HistoricalEvidenceScanner
         const uint USN_REASON_HARD_LINK_CHANGE = 0x00010000;
         const uint USN_REASON_STREAM_CHANGE = 0x00200000;
 
-        const int ReadBufferSize = 2 * 1024 * 1024; // 2 MB forward read chunks (always starting from valid journal.FirstUsn)
+        const int ReadBufferSize = 4 * 1024 * 1024; // 4 MB forward read chunks (always starting from valid journal.FirstUsn)
         IntPtr queryPtr = Marshal.AllocHGlobal(Marshal.SizeOf<USN_JOURNAL_DATA_V0>());
         IntPtr readInPtr = Marshal.AllocHGlobal(Marshal.SizeOf<READ_USN_JOURNAL_DATA_V0>());
         IntPtr outBufPtr = Marshal.AllocHGlobal(ReadBufferSize);
@@ -1103,15 +1211,18 @@ public class HistoricalEvidenceScanner
             int relevantDeleteBurst = 0;
             var matchedDeletedCheats = new List<string>();
             var matchedRawFileNames = new List<string>();
-            var scopedFolderEvents = new List<string>();
+            var scopedFolderEvents = new List<string>(); // Ring buffer keeping NEWEST 20 events
+            var priorityModsEvents = new List<string>(); // Ring buffer keeping NEWEST 15 mods/.minecraft/.sklauncher deletions
             var parentPathCache = new Dictionary<(ulong Low, ulong High), string>();
             DateTime? latestScopedEventUtc = null;
+            DateTime? latestRecordSeenUtc = null;
             bool reachedJournalEnd = false;
             var readParams = new READ_USN_JOURNAL_DATA_V0
             {
                 StartUsn = journal.FirstUsn, // Strictly valid USN offset; never guess NextUsn - delta
-                ReasonMask = USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_TRUNCATION |
-                             USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
+                // Skip ultra-high-volume FILE_CREATE/DATA_OVERWRITE so forward scan reaches NextUsn reliably.
+                ReasonMask = USN_REASON_DATA_TRUNCATION |
+                             USN_REASON_FILE_DELETE |
                              USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME |
                              USN_REASON_BASIC_INFO_CHANGE | USN_REASON_HARD_LINK_CHANGE | USN_REASON_STREAM_CHANGE,
                 ReturnOnlyOnClose = 0,
@@ -1122,7 +1233,7 @@ public class HistoricalEvidenceScanner
 
             byte[] managed = new byte[ReadBufferSize];
             char[] pathBuf = new char[520];
-            for (int iter = 0; iter < 2000 && sw.ElapsedMilliseconds < 2800; iter++)
+            for (int iter = 0; iter < 4000 && sw.ElapsedMilliseconds < 8000; iter++)
             {
                 Marshal.StructureToPtr(readParams, readInPtr, false);
                 if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, readInPtr, Marshal.SizeOf<READ_USN_JOURNAL_DATA_V0>(), outBufPtr, ReadBufferSize, out int bytesRet, IntPtr.Zero))
@@ -1161,6 +1272,8 @@ public class HistoricalEvidenceScanner
                         {
                             DateTime tsUtc = DateTime.FromFileTimeUtc(fileTime);
                             earliestTimestampSeen ??= tsUtc;
+                            if (latestRecordSeenUtc == null || tsUtc > latestRecordSeenUtc)
+                                latestRecordSeenUtc = tsUtc;
 
                             string name = Encoding.Unicode.GetString(managed, offset + nameOff, nameLen);
                             bool isMonitoredExt =
@@ -1222,7 +1335,6 @@ public class HistoricalEvidenceScanner
                                     else if (tsUtc >= DateTime.UtcNow.AddDays(-2) &&
                                              (isMonitoredExt || isLogExt) &&
                                              (isDeleteOrRename || (isLogExt && (reasonFlags & USN_REASON_DATA_TRUNCATION) != 0)) &&
-                                             scopedFolderEvents.Count < 15 &&
                                              !name.Contains("MinecraftSsForensics", StringComparison.OrdinalIgnoreCase) &&
                                              !name.StartsWith("jna", StringComparison.OrdinalIgnoreCase) &&
                                              !name.StartsWith("lwjgl", StringComparison.OrdinalIgnoreCase))
@@ -1235,8 +1347,28 @@ public class HistoricalEvidenceScanner
                                         if (IsForensicallySensitiveDirectory(parentPath))
                                         {
                                             string scopedEntry = $"{parentPath}\\{name} [{tag} @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
-                                            if (!scopedFolderEvents.Contains(scopedEntry))
+                                            bool isPriorityMcPath =
+                                                parentPath.Contains(@"\mods", StringComparison.OrdinalIgnoreCase) ||
+                                                parentPath.Contains(@"\.minecraft", StringComparison.OrdinalIgnoreCase) ||
+                                                parentPath.Contains(@"\.sklauncher", StringComparison.OrdinalIgnoreCase);
+
+                                            if (isPriorityMcPath && (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                                                                     name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                                                     name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                                                                     isLogExt))
                                             {
+                                                if (!priorityModsEvents.Contains(scopedEntry))
+                                                {
+                                                    if (priorityModsEvents.Count >= 15) priorityModsEvents.RemoveAt(0);
+                                                    priorityModsEvents.Add(scopedEntry);
+                                                    if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
+                                                        latestScopedEventUtc = tsUtc;
+                                                }
+                                            }
+                                            else if (!scopedFolderEvents.Contains(scopedEntry))
+                                            {
+                                                // Sliding ring buffer keeps NEWEST 20 events instead of oldest 15!
+                                                if (scopedFolderEvents.Count >= 20) scopedFolderEvents.RemoveAt(0);
                                                 scopedFolderEvents.Add(scopedEntry);
                                                 if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
                                                     latestScopedEventUtc = tsUtc;
@@ -1274,15 +1406,22 @@ public class HistoricalEvidenceScanner
                 });
             }
 
-            if (scopedFolderEvents.Count > 0)
+            if (priorityModsEvents.Count > 0 || scopedFolderEvents.Count > 0)
             {
+                var combined = priorityModsEvents.AsEnumerable().Reverse()
+                    .Concat(scopedFolderEvents.AsEnumerable().Reverse())
+                    .Take(12)
+                    .ToList();
                 DateTime eventTime = latestScopedEventUtc ?? DateTime.UtcNow;
+                string covNote = reachedJournalEnd
+                    ? "reached NextUsn"
+                    : $"partial up to {(latestRecordSeenUtc.HasValue ? ForensicTimeFormatter.FormatIstDateTime(latestRecordSeenUtc.Value) : "unknown")}";
                 records.Add(new HistoricalArtifactRecord
                 {
                     Source = "UsnJournal",
                     Path = sysDrive,
                     Timestamp = eventTime,
-                    Description = $"USN Journal on {sysDrive} recorded recent (<=48h) file deletion/rename/truncation inside Minecraft/Temp/Downloads folders: {string.Join("; ", scopedFolderEvents.Take(8))}.",
+                    Description = $"USN Journal on {sysDrive} ({covNote}) recorded recent (<=48h) file deletion/rename/truncation inside Minecraft/Temp/Downloads folders: {string.Join("; ", combined)}.",
                     IsDeletedIndicator = true
                 });
             }
@@ -1318,7 +1457,7 @@ public class HistoricalEvidenceScanner
                 {
                     Source = "UsnJournal",
                     Path = sysDrive,
-                    LimitationNote = $"USN Journal read on {sysDrive} stopped at the {sw.ElapsedMilliseconds} ms safety budget before reaching NextUsn; newest records may be partial on very active volumes."
+                    LimitationNote = $"USN Journal read on {sysDrive} stopped at {sw.ElapsedMilliseconds} ms (latest record seen: {(latestRecordSeenUtc.HasValue ? ForensicTimeFormatter.FormatIstDateTime(latestRecordSeenUtc.Value) : "unknown")}) before reaching NextUsn; newest records may be partial."
                 });
             }
         }

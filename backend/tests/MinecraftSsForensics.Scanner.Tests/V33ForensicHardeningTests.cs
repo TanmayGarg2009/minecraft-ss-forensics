@@ -304,6 +304,50 @@ public class V33ForensicHardeningTests
         }
     }
 
+    [Fact]
+    public void HistoricalEvidenceScanner_FlagsDeletedModJarAndTempDllButSkipsBenignNatives()
+    {
+        Assert.True(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Roaming\.sklauncher\instances\fabric-1-21-11\mods\1.jar"));
+        Assert.True(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\sub\custom_native1234.dll"));
+        Assert.True(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\jvmtp-abc123.dll"));
+
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\lwjgl_opengl.dll"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\jna123456.dll"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\opus4j.dll"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Local\Temp\sqlite-3.45.dll"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\P\AppData\Roaming\.minecraft\.fabric\processedMods\foo.jar"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Windows\System32\kernel32.dll"));
+
+        // Verify EXEC-PREFETCH-DELETED-TARGET maps to Anti-Forensic Tampering
+        Assert.Equal(
+            FindingCategoryMapper.AntiForensicTampering,
+            FindingCategoryMapper.Classify(new FindingRecord { RuleId = "EXEC-PREFETCH-DELETED-TARGET", Severity = Severity.High }));
+    }
+
+    [Fact]
+    public void HistoricalEvidenceScanner_ResolvesPrefetchVolumeSerialPathsOnWindows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\";
+        if (GetVolumeInformationW(sysRoot, null, 0, out uint serial, out _, out _, null, 0))
+        {
+            string raw = $@"\VOLUME{{01dd6bdc7087dc80-{serial:x8}}}\Windows\System32\cmd.exe";
+            string resolved = HistoricalEvidenceScanner.ResolveDevicePath(raw);
+            Assert.Equal(Path.Combine(sysRoot, @"Windows\System32\cmd.exe"), resolved);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool GetVolumeInformationW(
+        string lpRootPathName,
+        StringBuilder? lpVolumeNameBuffer,
+        uint nVolumeNameSize,
+        out uint lpVolumeSerialNumber,
+        out uint lpMaximumComponentLength,
+        out uint lpFileSystemFlags,
+        StringBuilder? lpFileSystemNameBuffer,
+        uint nFileSystemNameSize);
+
     private static byte[] BuildRecycleBinV2Index(string originalPath)
     {
         byte[] pathBytes = Encoding.Unicode.GetBytes(originalPath + "\0");

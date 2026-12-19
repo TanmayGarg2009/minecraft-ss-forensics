@@ -35,6 +35,7 @@ public static class FindingCategoryMapper
             rule.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
             rule is "EXEC-POWERSHELL-TAMPER" or "EXEC-PS-SCRIPTBLOCK-EVASION" or
                 "EXEC-ANTIFORENSIC-TOOL-RUN" or "EXEC-SESSION-SELF-DESTRUCT" or
+                "EXEC-PREFETCH-DELETED-TARGET" or
                 "HIST-USN-SCOPED-DELETION" or "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED")
         {
             if (rule is "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" or "ANTIFORENSIC-TEMP-CLEARED")
