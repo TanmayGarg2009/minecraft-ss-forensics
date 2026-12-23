@@ -1044,6 +1044,25 @@ public class FileDiscoveryScanner
         catch { }
     }
 
+    private static readonly HashSet<string> BenignAdsStreamNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Zone.Identifier", "StreamedFileState", "SmartScreen", "OECustomProperty", "favicon"
+    };
+
+    public static bool IsBenignAlternateDataStream(string? streamName)
+    {
+        if (string.IsNullOrWhiteSpace(streamName)) return true;
+        if (streamName.Equals("::$DATA", StringComparison.OrdinalIgnoreCase)) return true;
+
+        string clean = streamName;
+        if (clean.StartsWith(':')) clean = clean[1..];
+        if (clean.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase)) clean = clean[..^6];
+
+        return BenignAdsStreamNames.Contains(clean) ||
+               clean.StartsWith("com.dropbox.", StringComparison.OrdinalIgnoreCase) ||
+               clean.StartsWith("com.dropbox", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static void InspectHiddenAlternateDataStreams(FileInfo file, List<FindingRecord> findings)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -1059,20 +1078,13 @@ public class FileDiscoveryScanner
             do
             {
                 string? streamName = data.cStreamName;
-                if (string.IsNullOrWhiteSpace(streamName)) continue;
-
-                if (streamName.Equals("::$DATA", StringComparison.OrdinalIgnoreCase) ||
-                    streamName.Equals(":Zone.Identifier:$DATA", StringComparison.OrdinalIgnoreCase) ||
-                    streamName.Equals(":SmartScreen:$DATA", StringComparison.OrdinalIgnoreCase) ||
-                    streamName.Equals(":OECustomProperty:$DATA", StringComparison.OrdinalIgnoreCase) ||
-                    streamName.StartsWith(":com.dropbox", StringComparison.OrdinalIgnoreCase))
-                {
+                if (IsBenignAlternateDataStream(streamName))
                     continue;
-                }
+                string nonNullStream = streamName!;
 
-                string cleanStreamSuffix = streamName.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase)
-                    ? streamName[..^6]
-                    : streamName;
+                string cleanStreamSuffix = nonNullStream.EndsWith(":$DATA", StringComparison.OrdinalIgnoreCase)
+                    ? nonNullStream[..^6]
+                    : nonNullStream;
                 string fullAdsPath = file.FullName + cleanStreamSuffix;
 
                 string magicHint = "Unknown payload";

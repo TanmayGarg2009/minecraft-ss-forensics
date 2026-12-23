@@ -50,7 +50,7 @@ public class V33ForensicHardeningTests
                     new()
                     {
                         ProcessId = 4444,
-                        ModuleName = Path.GetFileName(loadedDllPath),
+                        ModuleName = loadedDllPath[(loadedDllPath.LastIndexOfAny(new[] { '\\', '/' }) + 1)..],
                         ModulePath = loadedDllPath,
                         IsSigned = dllSigned,
                         IsTrustedSignature = dllSigned,
@@ -350,7 +350,7 @@ public class V33ForensicHardeningTests
                 Source = "Prefetch",
                 Path = @"C:\Windows\Prefetch\JAVAW.EXE-11111111.pf",
                 Timestamp = scanTime.AddHours(-5).UtcDateTime,
-                ReferencedPaths = new List<string> { Path.Combine(modsDir, "mysterymod.jar") }
+                ReferencedPaths = new List<string> { modsDir + @"\mysterymod.jar" }
             }
         };
         StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(isolatedReport, isolatedPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
@@ -379,7 +379,7 @@ public class V33ForensicHardeningTests
                 Source = "Prefetch",
                 Path = @"C:\Windows\Prefetch\JAVAW.EXE-22222222.pf",
                 Timestamp = scanTime.AddDays(-2).UtcDateTime,
-                ReferencedPaths = new List<string> { Path.Combine(modsDir, "sodium-fabric-0.5.11+mc1.21.jar") }
+                ReferencedPaths = new List<string> { modsDir + @"\sodium-fabric-0.5.11+mc1.21.jar" }
             }
         };
         StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(siblingReport, siblingPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
@@ -397,7 +397,7 @@ public class V33ForensicHardeningTests
                 Source = "Prefetch",
                 Path = @"C:\Windows\Prefetch\JAVAW.EXE-33333333.pf",
                 Timestamp = scanTime.AddHours(-6).UtcDateTime,
-                ReferencedPaths = new List<string> { Path.Combine(modsDir, "1.jar") }
+                ReferencedPaths = new List<string> { modsDir + @"\1.jar" }
             }
         };
         StandaloneScannerEngine.EvaluateAndEmitPrefetchDeletedTargets(numericReport, numericPf, Array.Empty<UsnDeletedFileEvent>(), javawStart, jarsOverride);
@@ -410,7 +410,7 @@ public class V33ForensicHardeningTests
         {
             new UsnDeletedFileEvent
             {
-                FullPath = Path.Combine(modsDir, "1.jar"),
+                FullPath = modsDir + @"\1.jar",
                 FileName = "1.jar",
                 ActionTag = "Deleted",
                 TimestampUtc = scanTime.AddMinutes(-12).UtcDateTime
@@ -432,7 +432,7 @@ public class V33ForensicHardeningTests
                 Timestamp = scanTime.AddHours(-3).UtcDateTime,
                 ReferencedPaths = new List<string>
                 {
-                    Path.Combine(modsDir, "1.jar"),
+                    modsDir + @"\1.jar",
                     @"C:\Users\Player\AppData\Local\Temp\custom_native.dll"
                 }
             }

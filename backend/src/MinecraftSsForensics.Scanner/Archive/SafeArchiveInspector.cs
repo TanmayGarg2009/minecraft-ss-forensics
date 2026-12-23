@@ -222,6 +222,16 @@ public class SafeArchiveInspector : ISafeArchiveInspector
                 {
                     try
                     {
+                        // Compute SHA-512 of each nested JiJ JAR so callers can cross-check Modrinth allowlist
+                        try
+                        {
+                            stream.Position = 0;
+                            byte[] hashBytes = System.Security.Cryptography.SHA512.HashData(stream);
+                            AddUnique(metadata.NestedJarHashesSha512, Convert.ToHexString(hashBytes).ToLowerInvariant());
+                            stream.Position = 0;
+                        }
+                        catch { stream.Position = 0; }
+
                         using var nestedZip = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: false);
                         if (nestedZip.Entries.Any(ne => ne.FullName.EndsWith(".class", StringComparison.OrdinalIgnoreCase)) && depth == 1)
                         {
@@ -239,8 +249,12 @@ public class SafeArchiveInspector : ISafeArchiveInspector
             }
 
             ScanTextAndNameIndicators(archive, string.Empty, metadata);
+            InspectHighEntropyUnreferencedAssets(archive, bytecodeResult, metadata);
+            CheckDualModAndMainEntrypoint(metadata);
             StaticBytecodeAnalyzer.FinalizeObfuscationAndSecuritySummary(bytecodeResult);
             metadata.BytecodeAnalysis = bytecodeResult;
+            foreach (string cls in bytecodeResult.InternalClassNames)
+                metadata.InternalClassNames.Add(cls);
 
             foreach (var cs in bytecodeResult.MatchedCheatStrings)
             {
@@ -906,6 +920,108 @@ public class SafeArchiveInspector : ISafeArchiveInspector
             }
         }
         catch { }
+    }
+
+    public static double ComputeShannonEntropy(ReadOnlySpan<byte> data)
+    {
+        if (data.Length == 0) return 0.0;
+        Span<int> counts = stackalloc int[256];
+        for (int i = 0; i < data.Length; i++)
+            counts[data[i]]++;
+        double entropy = 0.0;
+        double invLen = 1.0 / data.Length;
+        for (int i = 0; i < 256; i++)
+        {
+            if (counts[i] == 0) continue;
+            double p = counts[i] * invLen;
+            entropy -= p * Math.Log2(p);
+        }
+        return entropy;
+    }
+
+    private static void InspectHighEntropyUnreferencedAssets(ZipArchive archive, BytecodeAnalysisResult bytecodeResult, ModMetadata metadata)
+    {
+        var candidateAssets = archive.Entries
+            .Where(e =>
+                (e.FullName.StartsWith("assets/", StringComparison.OrdinalIgnoreCase) ||
+                 e.FullName.StartsWith("META-INF/", StringComparison.OrdinalIgnoreCase)) &&
+                (e.FullName.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) ||
+                 e.FullName.EndsWith(".dat", StringComparison.OrdinalIgnoreCase) ||
+                 e.FullName.EndsWith(".enc", StringComparison.OrdinalIgnoreCase)) &&
+                e.Length >= 8192 && e.Length <= 8 * 1024 * 1024)
+            .Take(8)
+            .ToList();
+
+        if (candidateAssets.Count == 0) return;
+
+        // Gather text references from json/toml/cfg/manifest entries inside the JAR
+        var refSb = new StringBuilder();
+        foreach (var txtEntry in archive.Entries.Where(e => TextResourceRegex.IsMatch(e.FullName) && e.Length <= 256 * 1024).Take(40))
+        {
+            try
+            {
+                using var s = txtEntry.Open();
+                using var sr = new StreamReader(s, Encoding.UTF8);
+                refSb.Append(sr.ReadToEnd());
+                refSb.Append('\n');
+            }
+            catch { }
+        }
+        string textRefs = refSb.ToString();
+
+        foreach (var asset in candidateAssets)
+        {
+            string leaf = Path.GetFileName(asset.FullName);
+            string stem = Path.GetFileNameWithoutExtension(asset.FullName);
+            bool referenced = (leaf.Length >= 4 && textRefs.Contains(leaf, StringComparison.OrdinalIgnoreCase)) ||
+                              (stem.Length >= 4 && bytecodeResult.EmbeddedStrings.Any(s => s.Contains(stem, StringComparison.OrdinalIgnoreCase)));
+            if (referenced) continue;
+
+            try
+            {
+                using var s = asset.Open();
+                int toRead = (int)Math.Min(65536, asset.Length);
+                byte[] sample = new byte[toRead];
+                int read = 0;
+                while (read < toRead)
+                {
+                    int n = s.Read(sample, read, toRead - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                double ent = ComputeShannonEntropy(sample.AsSpan(0, read));
+                if (ent >= 7.9)
+                {
+                    AddUnique(metadata.HighEntropyUnreferencedAssets, $"{asset.FullName} (entropy {ent:F2}, {asset.Length:N0} B)");
+                    AddUnique(metadata.SecurityBehaviorFlags, $"Unreferenced high-entropy binary blob '{asset.FullName}' (Shannon entropy {ent:F2} >= 7.90, {asset.Length:N0} B) — possible encrypted payload or hash-busting padding.");
+                }
+            }
+            catch { }
+        }
+    }
+
+    private static void CheckDualModAndMainEntrypoint(ModMetadata metadata)
+    {
+        bool hasModInit = metadata.Entrypoints.Count > 0 ||
+                          metadata.Loader.StartsWith("Fabric", StringComparison.OrdinalIgnoreCase) ||
+                          metadata.Loader.StartsWith("Quilt", StringComparison.OrdinalIgnoreCase) ||
+                          metadata.Loader.StartsWith("Forge", StringComparison.OrdinalIgnoreCase) ||
+                          metadata.Loader.StartsWith("NeoForge", StringComparison.OrdinalIgnoreCase);
+
+        bool hasMainOrAgent =
+            metadata.ManifestAttributes.ContainsKey("Main-Class") ||
+            metadata.ManifestAttributes.ContainsKey("Premain-Class") ||
+            metadata.ManifestAttributes.ContainsKey("Agent-Class") ||
+            metadata.ManifestAttributes.ContainsKey("Launcher-Agent-Class");
+
+        if (hasModInit && hasMainOrAgent)
+        {
+            metadata.HasDualModAndMainEntrypoint = true;
+            var hitKeys = new[] { "Main-Class", "Premain-Class", "Agent-Class", "Launcher-Agent-Class" }
+                .Where(k => metadata.ManifestAttributes.ContainsKey(k))
+                .Select(k => $"{k}={metadata.ManifestAttributes[k]}");
+            AddUnique(metadata.SecurityBehaviorFlags, $"Dual mod + standalone/agent entrypoint ({string.Join(", ", hitKeys)}) inside {metadata.Loader} JAR.");
+        }
     }
 
     private static void AddUnique(List<string> list, string value)

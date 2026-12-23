@@ -6,7 +6,6 @@ using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using MinecraftSsForensics.Scanner.Cheats;
 using MinecraftSsForensics.Scanner.Models;
 
@@ -30,9 +29,187 @@ public static class ServiceMemoryForensics
     private const int PROCESS_QUERY_INFORMATION = 0x0400;
     private const int PROCESS_VM_READ = 0x0010;
     private const uint MEM_COMMIT = 0x1000;
+    private const uint MEM_IMAGE = 0x1000000;
     private const uint PAGE_NOACCESS = 0x01;
     private const uint PAGE_GUARD = 0x100;
     private const long MaxBytesPerProcess = 96L * 1024 * 1024;
+
+    private static readonly string[] IgnoredDwmModules =
+    {
+        "igc", "igd", "igdumdim", "nvwgf2um", "nvldumdx", "amdxc", "aticfx", "d3d11", "d3d12", "dxgi"
+    };
+
+    private static readonly string[] GpuShaderMacroNoiseTokens =
+    {
+        "dpasmacro", "leavemacro", "interleavemacro", "spirv", "llvm", "shadermacro", "intrinsicmacro"
+    };
+
+    private static readonly (string DisplayLabel, string[] Substrings)[] KnownMacroAppSignatures =
+    {
+        ("AutoHotkey", new[] { "autohotkey", ".ahk" }),
+        ("Razer Synapse", new[] { "razer synapse" }),
+        ("LGHUB", new[] { "lghub" }),
+        ("Bloody", new[] { "bloody6", "bloody7", "bloody8", "bloody mouse" }),
+        ("Glorious Core", new[] { "glorious core" }),
+        ("TinyTask", new[] { "tinytask" }),
+        ("OP Auto Clicker", new[] { "op auto clicker", "opautoclicker" }),
+        ("GS Auto Clicker", new[] { "gs auto clicker", "gsautoclicker" }),
+        ("SpeedAutoClicker", new[] { "speedautoclicker", "speed auto clicker" }),
+        ("MurGee", new[] { "murgee" }),
+        ("Macro Recorder", new[] { "macro recorder" }),
+        ("Pulover Macro Creator", new[] { "pulover" })
+    };
+
+    private static readonly string[] MonitoredBinaryExtensions =
+    {
+        ".exe", ".dll", ".jar", ".ahk", ".lua", ".hta", ".ps1", ".bat"
+    };
+
+    public static bool ShouldSkipDwmRegion(uint memType, string? mappedModuleName)
+    {
+        if (memType != MEM_IMAGE) return false;
+        if (string.IsNullOrEmpty(mappedModuleName)) return false;
+
+        foreach (var prefix in IgnoredDwmModules)
+        {
+            if (mappedModuleName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    public static bool IsGpuShaderCompilerString(string matchedString)
+    {
+        if (string.IsNullOrEmpty(matchedString)) return false;
+        foreach (string tok in GpuShaderMacroNoiseTokens)
+        {
+            if (matchedString.Contains(tok, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool TryMatchKnownMacroApp(string s, out string displayName)
+    {
+        displayName = string.Empty;
+        string lower = s.ToLowerInvariant();
+        foreach (var (label, needles) in KnownMacroAppSignatures)
+        {
+            foreach (string needle in needles)
+            {
+                if (needle.StartsWith('.'))
+                {
+                    if (lower.EndsWith(needle, StringComparison.Ordinal) || lower.Contains(needle + " ", StringComparison.Ordinal))
+                    {
+                        displayName = label;
+                        return true;
+                    }
+                }
+                else if (lower.Contains(needle, StringComparison.Ordinal))
+                {
+                    displayName = label;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryExtractDriveBinaryPath(string s, out string extractedPath)
+    {
+        extractedPath = string.Empty;
+        for (int i = 0; i + 7 < s.Length; i++)
+        {
+            if (char.IsAsciiLetter(s[i]) && s[i + 1] == ':' && s[i + 2] == '\\')
+            {
+                int end = i + 3;
+                while (end < s.Length && end - i < 224)
+                {
+                    char c = s[end];
+                    if (c < 0x20 || c is '"' or '<' or '>' or '|' or '*' or '?')
+                        break;
+                    end++;
+                }
+                string span = s[i..end].TrimEnd('!', ' ', '\t');
+                foreach (string ext in MonitoredBinaryExtensions)
+                {
+                    int extIdx = span.LastIndexOf(ext, StringComparison.OrdinalIgnoreCase);
+                    if (extIdx > 3)
+                    {
+                        extractedPath = span[..(extIdx + ext.Length)];
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool TryExtractBinaryFileNameToken(string s, out string fileName)
+    {
+        fileName = string.Empty;
+        foreach (string ext in MonitoredBinaryExtensions)
+        {
+            int idx = s.IndexOf(ext, StringComparison.OrdinalIgnoreCase);
+            if (idx <= 0) continue;
+            int start = idx;
+            while (start > 0 && idx - start < 80)
+            {
+                char c = s[start - 1];
+                if (char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.')
+                    start--;
+                else
+                    break;
+            }
+            if (idx - start >= 2)
+            {
+                fileName = s[start..(idx + ext.Length)].Trim();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryExtractDcomJarArg(string s, out string jarPath)
+    {
+        jarPath = string.Empty;
+        int flagIdx = s.IndexOf("-jar", StringComparison.OrdinalIgnoreCase);
+        if (flagIdx < 0) return false;
+        int p = flagIdx + 4;
+        while (p < s.Length && char.IsWhiteSpace(s[p])) p++;
+        if (p < s.Length && s[p] == '"') p++;
+        if (p + 7 >= s.Length || !char.IsAsciiLetter(s[p]) || s[p + 1] != ':' || s[p + 2] != '\\') return false;
+        int end = p + 3;
+        while (end < s.Length && end - p < 185 && s[end] is not ('"' or '\r' or '\n')) end++;
+        string cand = s[p..end].Trim();
+        if (cand.EndsWith(".jar", StringComparison.OrdinalIgnoreCase))
+        {
+            jarPath = cand;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryExtractDwmMemoryClearResidual(string s, out string exeName, out string snippet)
+    {
+        exeName = string.Empty;
+        snippet = string.Empty;
+        int exeIdx = s.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        int hexIdx = s.IndexOf("(0x", StringComparison.OrdinalIgnoreCase);
+        if (exeIdx <= 0 || hexIdx <= exeIdx || !s.Contains(" - 0x", StringComparison.OrdinalIgnoreCase))
+            return false;
+        int start = exeIdx;
+        while (start > 0 && exeIdx - start < 64)
+        {
+            char c = s[start - 1];
+            if (char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') start--;
+            else break;
+        }
+        exeName = s[start..(exeIdx + 4)];
+        snippet = s[start..Math.Min(s.Length, hexIdx + 28)];
+        return exeName.Length >= 5;
+    }
+
     private const int ChunkSize = 512 * 1024;
 
     private static readonly string[] WiperExeTokens =
@@ -41,14 +218,6 @@ public static class ServiceMemoryForensics
         "bleachbit.exe", "autohotkey.exe", "autohotkey64.exe", "imdisk.exe", "osfmount.exe",
         "veracrypt.exe", "subst.exe", "kdmapper.exe"
     };
-
-    private static readonly Regex DrivePathRegex = new(
-        @"[A-Za-z]:\\[^\x00-\x1F""<>|*?]{3,220}\.(?:exe|dll|jar|ahk|lua|hta|ps1|bat)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex ExeTokenRegex = new(
-        @"([A-Za-z0-9_\-\.\s]{3,80}\.(?:exe|dll|jar|ahk|lua|hta|ps1|bat))",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static List<FindingRecord> ScanLiveServices(List<string> limitations)
     {
@@ -188,6 +357,10 @@ public static class ServiceMemoryForensics
             byte[] buf = new byte[ChunkSize];
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+            bool isDwmTarget = label.Equals("DWM", StringComparison.OrdinalIgnoreCase);
+            var mappedNameSb = isDwmTarget ? new StringBuilder(512) : null;
+            var skippedImageBases = isDwmTarget ? new HashSet<ulong>() : null;
+
             while (totalRead < MaxBytesPerProcess && totalTimer.ElapsedMilliseconds <= 4500)
             {
                 if (VirtualQueryEx(hProc, addr, out MEMORY_BASIC_INFORMATION mbi, (uint)Marshal.SizeOf<MEMORY_BASIC_INFORMATION>()) == 0)
@@ -197,6 +370,30 @@ public static class ServiceMemoryForensics
                                 (mbi.Protect & PAGE_GUARD) == 0 &&
                                 (mbi.Protect & PAGE_NOACCESS) == 0 &&
                                 (mbi.Protect & 0xFE) != 0;
+
+                if (readable && isDwmTarget && mbi.Type == MEM_IMAGE)
+                {
+                    ulong allocBase = (ulong)mbi.AllocationBase;
+                    if (skippedImageBases!.Contains(allocBase))
+                    {
+                        readable = false;
+                    }
+                    else
+                    {
+                        mappedNameSb!.Clear();
+                        if (GetMappedFileNameW(hProc, mbi.AllocationBase, mappedNameSb, (uint)mappedNameSb.Capacity) > 0)
+                        {
+                            string rawMapped = mappedNameSb.ToString();
+                            int sep = rawMapped.LastIndexOfAny(new[] { '\\', '/' });
+                            string modLeaf = sep >= 0 ? rawMapped[(sep + 1)..] : rawMapped;
+                            if (ShouldSkipDwmRegion(mbi.Type, modLeaf))
+                            {
+                                skippedImageBases.Add(allocBase);
+                                readable = false;
+                            }
+                        }
+                    }
+                }
 
                 long regionSize = (long)mbi.RegionSize;
                 if (readable && regionSize > 0 && regionSize <= 32 * 1024 * 1024)
@@ -275,41 +472,33 @@ public static class ServiceMemoryForensics
             if (s.Length < 8 || results.Count >= 10) continue;
 
             // DcomLaunch external "-jar <path>.jar" execution trace
-            if (isDcom && s.Contains("-jar", StringComparison.OrdinalIgnoreCase))
+            if (isDcom && TryExtractDcomJarArg(s, out string jarPath))
             {
-                var jm = Regex.Match(s, @"-jar\s+""?([A-Za-z]:\\[^""\r\n]{3,180}\.jar)""?", RegexOptions.IgnoreCase);
-                if (jm.Success)
-                {
-                    string jarPath = jm.Groups[1].Value.Trim();
-                    string key = $"DCOM:{jarPath}";
-                    if (seen.Add(key))
-                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, jarPath, $"External JAR: {Path.GetFileName(jarPath)}", Clip(s), IsWiperTool: false));
-                }
+                string key = $"DCOM:{jarPath}";
+                if (seen.Add(key))
+                    results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, jarPath, $"External JAR: {Path.GetFileName(jarPath)}", Clip(s), IsWiperTool: false));
                 continue;
             }
 
-            // DWM memory-clearing residual ") (0x..." and unusual Macro software titles
+            // DWM memory-clearing residual ") (0x..." and concrete macro/autoclicker software traces
             if (isDwm)
             {
-                var clearMatch = Regex.Match(s, @"([A-Za-z0-9_\-\.]+\.exe)\s*\(\d{2,7}\)\s*\(0x[0-9a-fA-F]{6,}\s*-\s*0x[0-9a-fA-F]{6,}\)");
-                if (clearMatch.Success)
+                if (TryExtractDwmMemoryClearResidual(s, out string clearExe, out string clearSnippet))
                 {
-                    string key = $"Memory Clear: {clearMatch.Groups[1].Value}";
+                    string key = $"Memory Clear: {clearExe}";
                     if (seen.Add(key))
-                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, clearMatch.Value, key, Clip(s), IsWiperTool: false));
+                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, clearSnippet, key, Clip(s), IsWiperTool: false));
                     continue;
                 }
 
-                if (s.Contains("macro", StringComparison.OrdinalIgnoreCase) && s.Length <= 80 &&
-                    !benignDwmMacroTokens.Any(b => s.Contains(b, StringComparison.OrdinalIgnoreCase)))
+                if (s.Length <= 160 &&
+                    !IsGpuShaderCompilerString(s) &&
+                    !benignDwmMacroTokens.Any(b => s.Contains(b, StringComparison.OrdinalIgnoreCase)) &&
+                    TryMatchKnownMacroApp(s, out string macroApp))
                 {
-                    var macroMatch = Regex.Match(s, @"\b([A-Za-z0-9_]{2,24}\s*Macros?|Macros?\s*[A-Za-z0-9_]{2,24})\b", RegexOptions.IgnoreCase);
-                    if (macroMatch.Success)
-                    {
-                        string lbl = $"DWM Macro: {macroMatch.Value.Trim()}";
-                        if (seen.Add(lbl))
-                            results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, macroMatch.Value.Trim(), lbl, Clip(s), IsWiperTool: false));
-                    }
+                    string lbl = $"DWM Macro: {macroApp}";
+                    if (seen.Add(lbl))
+                        results.Add(new ServiceMemoryTraceHit(serviceLabel, pid, macroApp, lbl, Clip(s), IsWiperTool: false));
                 }
                 continue;
             }
@@ -323,12 +512,14 @@ public static class ServiceMemoryForensics
                 continue;
             }
 
+            bool hasDriveBinary = TryExtractDriveBinaryPath(s, out string driveBinaryPath);
+
             // Skip unrelated web/UI noise unless line resembles an execution trace or drive path
             bool looksLikeTrace =
                 (isDps && (s.Contains("!!", StringComparison.Ordinal) || s.Contains(".exe!", StringComparison.OrdinalIgnoreCase))) ||
                 (isPca && (s.Contains("TRACE,", StringComparison.OrdinalIgnoreCase) || s.Contains(".exe", StringComparison.OrdinalIgnoreCase))) ||
-                (isExplorer && (s.Contains("pcaclient", StringComparison.OrdinalIgnoreCase) || DrivePathRegex.IsMatch(s))) ||
-                (!isDps && !isPca && !isExplorer && DrivePathRegex.IsMatch(s));
+                (isExplorer && (s.Contains("pcaclient", StringComparison.OrdinalIgnoreCase) || hasDriveBinary)) ||
+                (!isDps && !isPca && !isExplorer && hasDriveBinary);
 
             if (!looksLikeTrace) continue;
 
@@ -341,9 +532,10 @@ public static class ServiceMemoryForensics
                 continue;
             }
 
-            // Match known cheat filenames / paths (ignore benign dev/repo strings)
+            // Match known cheat filenames / paths (ignore benign dev/repo/audit-tool strings)
             if (lower.Contains("minecraft-ss-forensics", StringComparison.Ordinal) ||
                 lower.Contains("minecraftssforensics", StringComparison.Ordinal) ||
+                CheatDetectionDatabase.IsKnownAuditOrSsTool(s) ||
                 lower.Contains("linux-", StringComparison.Ordinal) ||
                 lower.Contains("macos", StringComparison.Ordinal) ||
                 lower.Contains("darwin", StringComparison.Ordinal))
@@ -351,11 +543,10 @@ public static class ServiceMemoryForensics
                 continue;
             }
 
-            var pathMatch = DrivePathRegex.Match(s);
-            string candidate = pathMatch.Success
-                ? Path.GetFileName(pathMatch.Value)
-                : ExeTokenRegex.Match(s) is { Success: true } tokenMatch
-                    ? tokenMatch.Groups[1].Value.Trim()
+            string candidate = hasDriveBinary
+                ? driveBinaryPath
+                : TryExtractBinaryFileNameToken(s, out string tokName)
+                    ? tokName
                     : s;
             var cheatSig = CheatDetectionDatabase.MatchFileName(candidate);
             string? memInd = cheatSig == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(s) : null;
@@ -438,4 +629,7 @@ public static class ServiceMemoryForensics
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern int VirtualQueryEx(IntPtr hProcess, IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, uint dwLength);
+
+    [DllImport("psapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetMappedFileNameW(IntPtr hProcess, IntPtr lpv, StringBuilder lpFilename, uint nSize);
 }

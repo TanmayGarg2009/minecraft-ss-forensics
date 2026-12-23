@@ -792,9 +792,12 @@ public class V31ForensicEnhancementsTests : IDisposable
         });
 
         var result = CheatingLikelihoodCalculator.Evaluate(report, false);
-        Assert.True(result.ScorePercent >= 82, $"Expected >= 82%, got {result.ScorePercent}%");
-        Assert.Equal("Very High", result.Band);
-        Assert.Contains("within 10 days", result.Summary, StringComparison.OrdinalIgnoreCase);
+        // v5.0.0 corroboration cap: uncorroborated filename-only deleted history with NO surviving content/hash
+        // must stay strictly below 30% (<30%, never High/Very High).
+        Assert.InRange(result.ScorePercent, 10, 29);
+        Assert.NotEqual("Very High", result.Band);
+        Assert.NotEqual("High", result.Band);
+        Assert.Contains("Filename/metadata-only", result.Summary, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -973,8 +976,8 @@ public class V31ForensicEnhancementsTests : IDisposable
         };
 
         var result = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry: false);
-        Assert.InRange(result.ScorePercent, 92, 96);
-        Assert.Contains("Rotated Minecraft log archive", result.Summary);
+        Assert.InRange(result.ScorePercent, 82, 96);
+        Assert.Contains(".log.gz archive", result.Summary);
         Assert.DoesNotContain("bytecode was found installed", result.Summary);
         Assert.Contains("CHEAT-LOGGZ-HISTORY", result.Factors[0]);
         Assert.Contains("REG-DIALOG-MRU-CHEAT", result.Factors[1]);

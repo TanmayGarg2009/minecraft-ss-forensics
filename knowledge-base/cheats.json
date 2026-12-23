@@ -78,6 +78,17 @@
       "behavioralSignals": ["PowerShell 4104/4103 encoded blobs & Assembly::Load", "DNS cache entries matching known cheat portals", "Non-direct relay endpoints in network inspection"],
       "artifactsLeft": ["PowerShell Operational Event Logs", "Local DNS cache", "Browser download metadata"],
       "relatedKbIds": ["kb-fileless-lotl", "kb-wmic-execution", "kb-proxy-clients"]
+    },
+    {
+      "id": "fam-single-feature-mod",
+      "name": "Standalone Single-Feature Combat & ESP Mods (1.20.4–26.1+)",
+      "vector": "Single-purpose Fabric/Forge/NeoForge Mixin JAR",
+      "os": ["windows", "macos", "linux"],
+      "riskLevel": "Critical",
+      "summary": "Minimal standalone JARs implementing Reach/Hitbox, Timer/Speed, StorageESP (RenderPipeline NO_DEPTH_TEST), or tick-driven AutoClicker/Crystal macros without full client GUIs.",
+      "behavioralSignals": ["@ModifyReturnValue/@At(RETURN) on getTargetingMargin or getEntityInteractionRange", "PUTFIELD writes to RenderTickCounter.Dynamic or itemUseCooldown", "WorldRenderer + NO_DEPTH_TEST + container BlockEntity iteration", "Reflection setAccessible paired with XOR/Base64 string decryption"],
+      "artifactsLeft": ["Unverified mod JAR or recovered VSS/MFT bytes", "Live HotSpot Metaspace classes even if deleted while running", "Rotated .log.gz Mixin and mod ID entries"],
+      "relatedKbIds": ["kb-single-feature-dual-mapping", "kb-hotspot-metaspace-diff", "kb-loggz-session-corroboration"]
     }
   ]
 }

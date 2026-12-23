@@ -65,6 +65,29 @@ public class CompositeModVerifier : IModVerifier
         {
             // Per-mod verification path remains intact as fallback
         }
+
+        // Batch-verify remaining uncached mods against CurseForge /v1/fingerprints/432 when API key is configured
+        if (_curseForge.HasApiKey)
+        {
+            var stillUncached = uncached
+                .Where(m => !string.IsNullOrEmpty(m.Hashes.Sha256) && !_cache.TryGet(m.Hashes.Sha256, out _))
+                .ToList();
+            if (stillUncached.Count > 0)
+            {
+                try
+                {
+                    var cfMap = await _curseForge.VerifyBatchByFingerprintsAsync(stillUncached, ct);
+                    foreach (var mod in stillUncached)
+                    {
+                        if (mod.Hashes.Murmur2 != 0 && cfMap.TryGetValue(mod.Hashes.Murmur2, out var cfResult))
+                        {
+                            _cache.Set(mod.Hashes.Sha256, cfResult);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
     }
 
     public async Task<ModVerificationResult> VerifyModAsync(DiscoveredMod mod, CancellationToken ct = default)

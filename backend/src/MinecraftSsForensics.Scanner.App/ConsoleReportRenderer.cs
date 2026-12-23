@@ -81,6 +81,7 @@ public static class ConsoleReportRenderer
         int tamperCnt = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.AntiForensicTampering);
         int reviewCnt = report.Findings.Count(f => FindingCategoryMapper.Classify(f) == FindingCategoryMapper.SuspiciousNeedsReview);
         output.WriteLine($" Categories: Injection={activeInj} | Confirmed={confCheat} | Tampering={tamperCnt} | Review={reviewCnt}");
+        output.WriteLine($" Evidence  : VerifiedProof={report.SummaryCounts.VerifiedProofFindings} | HistoricalLead(FilenameOnly)={report.SummaryCounts.HistoricalLeadFindings} | AntiForensic={report.SummaryCounts.AntiForensicAnomalyFindings} | RecoveredVSS/MFT={report.SummaryCounts.RecoveredDeletedCount} | MetaspaceOrphans={report.SummaryCounts.MetaspaceOrphanClassCount}");
         WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
 
         if (report.RunningProcesses.Count > 0)
@@ -124,9 +125,17 @@ public static class ConsoleReportRenderer
                 };
 
                 string bucket = FindingCategoryMapper.Classify(f);
+                string tierTag = f.EvidenceTier switch
+                {
+                    EvidenceTier.VerifiedProof => "VERIFIED",
+                    EvidenceTier.UnverifiedHistoricalLead => "FILENAME-LEAD",
+                    EvidenceTier.AntiForensicAnomaly => "TAMPER",
+                    _ => "REVIEW"
+                };
+                string ageTag = EvidenceTierClassifier.FormatBucketLabel(f.RecencyBucket);
                 output.Write($"  {idx++,2}. ");
                 WriteColored(output, $"[{f.Severity.ToString().ToUpperInvariant()}]", sevColor, color);
-                output.WriteLine($" [{bucket}] {SanitizeForConsole(f.FindingTitle)}");
+                output.WriteLine($" [{tierTag} | {ageTag} | {bucket}] {SanitizeForConsole(f.FindingTitle)}");
                 if (!string.IsNullOrWhiteSpace(f.FilePath))
                     output.WriteLine($"      File: {SanitizeForConsole(f.GetRedactedPath())}");
                 if (f.ObservedTimestamp.HasValue)

@@ -111,7 +111,7 @@ public class LookalikeDetector
                 {
                     RuleId = "MOD-RENAMED-GENUINE",
                     Title = $"Genuine Verified Mod Renamed: '{mod.FileName}'",
-                    Severity = "Low",
+                    Severity = "Informational",
                     Confidence = "Certain",
                     Explanation = $"Cryptographic hash matches official verified release for {ver.ProjectName ?? ver.ProjectId}, but the file was renamed from official '{ver.MatchedFileName}' to '{mod.FileName}'.",
                     ObservedValue = $"Local Name: '{mod.FileName}'",
@@ -155,7 +155,7 @@ public class LookalikeDetector
                 {
                     RuleId = "MOD-DUPLICATE-ID",
                     Title = $"Duplicate Mod ID Conflict: '{modId}' across multiple JARs",
-                    Severity = "Low",
+                    Severity = "Informational",
                     Confidence = "High",
                     Explanation = $"Multiple files share the same declared mod ID '{modId}': {string.Join(", ", names)}. This can cause loader crashes or intentional class shadowing.",
                     ObservedValue = $"Files: {string.Join(", ", names)}",

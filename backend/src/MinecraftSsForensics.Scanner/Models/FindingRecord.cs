@@ -76,6 +76,10 @@ public class FindingRecord
     public ConfidenceLevel Confidence { get; set; } = ConfidenceLevel.Low;
     public DetectionMethod DetectionMethod { get; set; } = DetectionMethod.Other;
     public EvidenceState EvidenceState { get; set; } = EvidenceState.INCONCLUSIVE;
+    public EvidenceTier EvidenceTier { get; set; } = EvidenceTier.ContextualReview;
+    public bool EvidenceTierExplicitlySet { get; set; } = false;
+    public RecencyBucket RecencyBucket { get; set; } = RecencyBucket.Unknown;
+    public string EvidenceBasis { get; set; } = string.Empty;
     public SoftwareEvidenceState SoftwareState { get; set; } = SoftwareEvidenceState.SoftwarePresent;
     public ExecutionEvidenceState ExecutionState { get; set; } = ExecutionEvidenceState.FilePresent;
     public string SoftwareStateDescription { get; set; } = string.Empty;

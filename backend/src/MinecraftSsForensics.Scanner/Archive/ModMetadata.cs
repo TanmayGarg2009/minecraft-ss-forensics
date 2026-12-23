@@ -30,6 +30,10 @@ public class ModMetadata
     public List<string> EmbeddedExecutables { get; set; } = new();
     public List<string> SecurityBehaviorFlags { get; set; } = new();
     public List<string> ObfuscationFlags { get; set; } = new();
+    public List<string> HighEntropyUnreferencedAssets { get; set; } = new();
+    public bool HasDualModAndMainEntrypoint { get; set; }
+    public HashSet<string> InternalClassNames { get; set; } = new(StringComparer.Ordinal);
+    public List<string> NestedJarHashesSha512 { get; set; } = new();
     public int HiddenZipHeaderDelta { get; set; }
     public int DuplicateZipEntryCount { get; set; }
     public int UnreadableEntryCount { get; set; }

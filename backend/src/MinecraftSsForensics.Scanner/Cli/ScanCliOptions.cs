@@ -38,6 +38,7 @@ public sealed class ScanCliOptions
     public bool OpenGui { get; init; }
     public bool Quiet { get; init; }
     public string? CaseId { get; init; }
+    public string? CurseForgeApiKey { get; init; }
     public IReadOnlyList<string> Formats { get; init; } = new[] { "json", "txt", "csv", "markdown" };
 
     public sealed record ParseResult(bool Success, ScanCliOptions? Options, string ErrorMessage);
@@ -61,6 +62,7 @@ public sealed class ScanCliOptions
              skipJava = false, skipStr = false, skipAnti = false, screenshots = false,
              allProfiles = true, openGui = false, quiet = false;
         string? caseId = null;
+        string? curseForgeApiKey = null;
 
         for (int i = 1; i < args.Length; i++)
         {
@@ -150,6 +152,11 @@ public sealed class ScanCliOptions
                         return new ParseResult(false, null, "Option '--case-id' requires a value.");
                     caseId = args[++i];
                     break;
+                case "--curseforge-key":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
+                        return new ParseResult(false, null, "Option '--curseforge-key' requires a value.");
+                    curseForgeApiKey = args[++i];
+                    break;
                 case "--format":
                 case "-f":
                     if (i + 1 >= args.Length || args[i + 1].StartsWith("-", StringComparison.Ordinal))
@@ -207,6 +214,7 @@ public sealed class ScanCliOptions
             OpenGui = openGui,
             Quiet = quiet,
             CaseId = caseId,
+            CurseForgeApiKey = curseForgeApiKey,
             Formats = openGui && !formats.Contains("html", StringComparer.OrdinalIgnoreCase)
                 ? formats.Append("html").ToArray()
                 : formats

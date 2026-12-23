@@ -9,6 +9,8 @@ public class CurseForgeVerificationProvider
     private readonly string? _apiKey;
     private const string BaseUrl = "https://api.curseforge.com/v1";
 
+    public bool HasApiKey => !string.IsNullOrWhiteSpace(_apiKey);
+
     public CurseForgeVerificationProvider(HttpClient? httpClient = null, string? apiKey = null, Func<bool>? isConsentGranted = null)
     {
         _httpClient = httpClient ?? NetworkBoundary.CreateConsentBoundedClient(isConsentGranted ?? (() => false));
@@ -16,7 +18,7 @@ public class CurseForgeVerificationProvider
 
         if (!_httpClient.DefaultRequestHeaders.Contains("User-Agent"))
         {
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/1.0.0");
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/5.0.0");
         }
 
         if (!string.IsNullOrEmpty(_apiKey) && !_httpClient.DefaultRequestHeaders.Contains("x-api-key"))
@@ -25,94 +27,95 @@ public class CurseForgeVerificationProvider
         }
     }
 
+    /// <summary>
+    /// Batch-verifies normalized Murmur2 fingerprints (seed 1, ASCII 9/10/13/32 stripped) against
+    /// CurseForge Minecraft endpoint POST /v1/fingerprints/432. Gracefully returns empty map when no API key is configured.
+    /// </summary>
+    public async Task<Dictionary<uint, ModVerificationResult>> VerifyBatchByFingerprintsAsync(
+        IEnumerable<DiscoveredMod> mods,
+        CancellationToken ct = default)
+    {
+        var results = new Dictionary<uint, ModVerificationResult>();
+        if (string.IsNullOrWhiteSpace(_apiKey)) return results;
+
+        var uniqueMods = mods
+            .Where(m => m.Hashes.Murmur2 != 0)
+            .GroupBy(m => m.Hashes.Murmur2)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        if (uniqueMods.Count == 0) return results;
+
+        foreach (var chunk in uniqueMods.Keys.Chunk(100))
+        {
+            try
+            {
+                var requestBody = new { fingerprints = chunk };
+                using var response = await _httpClient.PostAsJsonAsync($"{BaseUrl}/fingerprints/432", requestBody, ct);
+                if (!response.IsSuccessStatusCode) continue;
+
+                using var stream = await response.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                if (!doc.RootElement.TryGetProperty("data", out var data) ||
+                    !data.TryGetProperty("exactMatches", out var exactMatches) ||
+                    exactMatches.ValueKind != JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                foreach (var match in exactMatches.EnumerateArray())
+                {
+                    int projectId = match.TryGetProperty("id", out var idProp) ? idProp.GetInt32() : 0;
+                    var file = match.TryGetProperty("file", out var fProp) ? fProp : default;
+                    if (file.ValueKind != JsonValueKind.Object) continue;
+
+                    uint fp = file.TryGetProperty("fileFingerprint", out var fpProp) && fpProp.TryGetUInt32(out uint u) ? u : 0;
+                    if (fp == 0 || !uniqueMods.TryGetValue(fp, out var mod)) continue;
+
+                    string? fileName = file.TryGetProperty("fileName", out var fn) ? fn.GetString() : null;
+                    long? fileLength = file.TryGetProperty("fileLength", out var fl) ? fl.GetInt64() : null;
+                    bool filenameMatches = string.Equals(mod.FileName, fileName, StringComparison.OrdinalIgnoreCase);
+
+                    results[fp] = new ModVerificationResult
+                    {
+                        State = ModVerificationState.VERIFIED_EXACT_RELEASE,
+                        Provider = "CurseForge",
+                        ProjectId = projectId.ToString(),
+                        MatchedFileName = fileName,
+                        ExpectedSizeBytes = fileLength ?? mod.FileSizeBytes,
+                        ProjectUrl = $"https://www.curseforge.com/minecraft/mc-mods/{projectId}",
+                        Explanation = filenameMatches
+                            ? $"Exact normalized Murmur2 fingerprint match verified against CurseForge project {projectId} (batch /v1/fingerprints/432)."
+                            : $"Exact Murmur2 fingerprint matched CurseForge project {projectId}, but local file was renamed: '{mod.FileName}' (Official: '{fileName}').",
+                        Limitations = "Verified against published CurseForge artifact release fingerprint."
+                    };
+                }
+            }
+            catch
+            {
+                // Keep batch lookup resilient
+            }
+        }
+
+        return results;
+    }
+
     public async Task<ModVerificationResult?> VerifyByFingerprintAsync(DiscoveredMod mod, CancellationToken ct = default)
     {
         if (mod.Hashes.Murmur2 == 0)
             return null;
 
-        // If no API key is available, CurseForge API cannot be directly queried without credentials
         if (string.IsNullOrEmpty(_apiKey))
         {
             return new ModVerificationResult
             {
                 State = ModVerificationState.VERIFICATION_UNAVAILABLE,
                 Provider = "CurseForge",
-                Explanation = "CurseForge fingerprint computed locally, but CurseForge API key is not configured.",
-                Limitations = "Set CURSEFORGE_API_KEY in scanner options to enable live CurseForge catalog lookups."
+                Explanation = "CurseForge fingerprint computed locally, but CURSEFORGE_API_KEY is not configured.",
+                Limitations = "Set CURSEFORGE_API_KEY or pass --curseforge-key to enable live CurseForge /v1/fingerprints/432 batch lookups."
             };
         }
 
-        try
-        {
-            var requestBody = new { fingerprints = new[] { mod.Hashes.Murmur2 } };
-            using var response = await _httpClient.PostAsJsonAsync($"{BaseUrl}/mods/fingerprints", requestBody, ct);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                return new ModVerificationResult
-                {
-                    State = ModVerificationState.VERIFICATION_UNAVAILABLE,
-                    Provider = "CurseForge",
-                    Explanation = $"CurseForge API responded with HTTP {(int)response.StatusCode}",
-                    Limitations = "API rate limit or invalid authentication credentials."
-                };
-            }
-
-            using var stream = await response.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("data", out var data) &&
-                data.TryGetProperty("exactMatches", out var exactMatches) &&
-                exactMatches.ValueKind == JsonValueKind.Array &&
-                exactMatches.GetArrayLength() > 0)
-            {
-                var match = exactMatches[0];
-                int projectId = match.TryGetProperty("id", out var idProp) ? idProp.GetInt32() : 0;
-                var file = match.TryGetProperty("file", out var fProp) ? fProp : default;
-
-                string? fileName = file.ValueKind == JsonValueKind.Object && file.TryGetProperty("fileName", out var fn) ? fn.GetString() : null;
-                long? fileLength = file.ValueKind == JsonValueKind.Object && file.TryGetProperty("fileLength", out var fl) ? fl.GetInt64() : null;
-
-                bool filenameMatches = string.Equals(mod.FileName, fileName, StringComparison.OrdinalIgnoreCase);
-
-                return new ModVerificationResult
-                {
-                    State = ModVerificationState.VERIFIED_EXACT_RELEASE,
-                    Provider = "CurseForge",
-                    ProjectId = projectId.ToString(),
-                    MatchedFileName = fileName,
-                    ExpectedSizeBytes = fileLength ?? mod.FileSizeBytes,
-                    ProjectUrl = $"https://www.curseforge.com/minecraft/mc-mods/{projectId}",
-                    Explanation = filenameMatches
-                        ? $"Exact normalized Murmur2 fingerprint match verified against CurseForge project {projectId}."
-                        : $"Exact Murmur2 fingerprint matched CurseForge project {projectId}, but local file was renamed: '{mod.FileName}' (Official: '{fileName}').",
-                    Limitations = "Verified against published CurseForge artifact release fingerprint."
-                };
-            }
-
-            // No exact fingerprint match found on CurseForge
-            return null;
-        }
-        catch (HttpRequestException ex)
-        {
-            return new ModVerificationResult
-            {
-                State = ModVerificationState.VERIFICATION_UNAVAILABLE,
-                Provider = "CurseForge",
-                Explanation = $"Network failure connecting to CurseForge: {ex.Message}",
-                Limitations = "Cannot verify against CurseForge while network is unavailable."
-            };
-        }
-        catch (Exception ex)
-        {
-            return new ModVerificationResult
-            {
-                State = ModVerificationState.VERIFICATION_UNAVAILABLE,
-                Provider = "CurseForge",
-                Explanation = $"CurseForge error: {ex.Message}",
-                Limitations = "Fingerprint lookup failed."
-            };
-        }
+        var batch = await VerifyBatchByFingerprintsAsync(new[] { mod }, ct);
+        return batch.TryGetValue(mod.Hashes.Murmur2, out var hit) ? hit : null;
     }
 }

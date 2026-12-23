@@ -250,6 +250,181 @@ public class AntiForensicScanner
         QueryRecentEventLog("System", "*[System[(EventID=10006)]]", "ANTIFORENSIC-RECYCLEBIN-CLEARED", "Recycle Bin Cleared Event Recorded (Event ID 10006)", findings, limitations);
         QueryRecentDeviceChangeEvents(findings, limitations);
         QueryDefenderOperationalEvents(findings, limitations, latestJavawStartUtc);
+        QueryScmServiceTamperEvents(findings, limitations, latestJavawStartUtc);
+        QuerySecurity4688WipeEvents(findings, limitations);
+    }
+
+    private static readonly string[] WatchedScmServices =
+    {
+        "Diagnostic Policy Service", "DPS", "Program Compatibility Assistant Service", "PcaSvc",
+        "SysMain", "Windows Event Log", "EventLog", "Connected User Experiences and Telemetry", "DiagTrack",
+        "DNS Client", "Dnscache"
+    };
+
+    private static readonly System.Text.RegularExpressions.Regex WipeCommandLineRegex = new(
+        @"(vssadmin\s+delete\s+shadows|wmic\s+shadowcopy\s+delete|diskshadow|fsutil\s+usn\s+deletejournal|wevtutil\s+(cl|clear-log)|clear-eventlog)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    public static bool IsWipeCommandLine(string? cmdLine, out string matchedToken)
+    {
+        matchedToken = string.Empty;
+        if (string.IsNullOrWhiteSpace(cmdLine)) return false;
+        var m = WipeCommandLineRegex.Match(cmdLine);
+        if (!m.Success) return false;
+        matchedToken = m.Value;
+        return true;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void QueryScmServiceTamperEvents(
+        List<FindingRecord> findings,
+        List<string> limitations,
+        DateTimeOffset? latestJavawStartUtc)
+    {
+        try
+        {
+            var query = new EventLogQuery("System", PathType.LogName, "*[System[(EventID=7036 or EventID=7040)]]")
+            {
+                ReverseDirection = true
+            };
+            using var reader = new EventLogReader(query);
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddDays(-7);
+            DateTimeOffset approxBootUtc = DateTimeOffset.UtcNow - TimeSpan.FromMilliseconds(Environment.TickCount64);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int inspected = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 250 && seen.Count < 10)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    DateTimeOffset? tc = rec.TimeCreated.HasValue
+                        ? new DateTimeOffset(rec.TimeCreated.Value.ToUniversalTime(), TimeSpan.Zero)
+                        : null;
+                    if (tc.HasValue && tc.Value < cutoff) break;
+                    // Ignore normal boot-time startup events
+                    if (tc.HasValue && tc.Value <= approxBootUtc.AddMinutes(3)) continue;
+
+                    string xml = string.Empty;
+                    try { xml = rec.ToXml(); } catch { continue; }
+                    string param1 = ExtractXmlDataValue(xml, "param1");
+                    string param2 = ExtractXmlDataValue(xml, "param2");
+                    string param3 = ExtractXmlDataValue(xml, "param3");
+
+                    if (string.IsNullOrWhiteSpace(param1) ||
+                        !WatchedScmServices.Any(s => param1.Contains(s, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    bool isStoppedOrDisabled =
+                        (rec.Id == 7036 && param2.Contains("stopped", StringComparison.OrdinalIgnoreCase)) ||
+                        (rec.Id == 7040 && (param3.Contains("disabled", StringComparison.OrdinalIgnoreCase) ||
+                                            param2.Contains("disabled", StringComparison.OrdinalIgnoreCase)));
+                    if (!isStoppedOrDisabled) continue;
+
+                    bool nearSession = tc.HasValue && ((DateTimeOffset.UtcNow - tc.Value).TotalMinutes <= 60 ||
+                        (latestJavawStartUtc.HasValue && tc.Value >= latestJavawStartUtc.Value.AddMinutes(-15)));
+                    if (!nearSession && rec.Id == 7036) continue;
+
+                    bool isSecondary = param1.Contains("DiagTrack", StringComparison.OrdinalIgnoreCase) ||
+                                       param1.Contains("Connected User", StringComparison.OrdinalIgnoreCase) ||
+                                       param1.Contains("DNS Client", StringComparison.OrdinalIgnoreCase) ||
+                                       param1.Contains("Dnscache", StringComparison.OrdinalIgnoreCase);
+
+                    string key = $"{rec.Id}:{param1}";
+                    if (!seen.Add(key)) continue;
+
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = isSecondary ? "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" : "ANTIFORENSIC-SCM-SERVICE-EVENT",
+                        DetectionName = $"SCM Event {rec.Id}: {param1} ({(rec.Id == 7040 ? "StartType Changed" : param2)})",
+                        FindingTitle = $"Forensic Service State Change (SCM {rec.Id}): {param1}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = isSecondary ? FindingClassification.NeedsReview : FindingClassification.StrongIndicator,
+                        Severity = isSecondary ? Severity.Low : (nearSession ? Severity.High : Severity.Medium),
+                        EvidenceStrength = isSecondary ? EvidenceStrength.Weak : EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceTier = isSecondary ? EvidenceTier.ContextualReview : EvidenceTier.AntiForensicAnomaly,
+                        EvidenceTierExplicitlySet = true,
+                        EvidenceSource = "EventLog:System (SCM)",
+                        ObservedTimestamp = tc,
+                        Interpretation = $"Service Control Manager logged Event {rec.Id} for '{param1}' ({param2} / {param3}) at {ForensicTimeFormatter.FormatIstDateTime(tc)}.",
+                        WhyItMatters = "Stopping or disabling DPS, PcaSvc, SysMain, or EventLog removes execution history used during screenshares.",
+                        AlternativeLegitimateExplanations = "Windows Update, optimization/debloat scripts, or troubleshooting.",
+                        WhatIsProven = $"System Event Log recorded Event {rec.Id} for '{param1}'.",
+                        WhatIsNotProven = "Does not independently confirm intentional cheat hiding."
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void QuerySecurity4688WipeEvents(List<FindingRecord> findings, List<string> limitations)
+    {
+        try
+        {
+            var query = new EventLogQuery("Security", PathType.LogName, "*[System[(EventID=4688)]]")
+            {
+                ReverseDirection = true
+            };
+            using var reader = new EventLogReader(query);
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddDays(-14);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int inspected = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 300 && seen.Count < 8)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    DateTimeOffset? tc = rec.TimeCreated.HasValue
+                        ? new DateTimeOffset(rec.TimeCreated.Value.ToUniversalTime(), TimeSpan.Zero)
+                        : null;
+                    if (tc.HasValue && tc.Value < cutoff) break;
+
+                    string xml = string.Empty;
+                    try { xml = rec.ToXml(); } catch { continue; }
+                    string cmdLine = ExtractXmlDataValue(xml, "CommandLine");
+                    if (!IsWipeCommandLine(cmdLine, out string hit)) continue;
+                    string procName = ExtractXmlDataValue(xml, "NewProcessName");
+                    string key = $"{hit}:{cmdLine}".ToLowerInvariant();
+                    if (!seen.Add(key)) continue;
+
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "HIST-CMDLINE-WIPE",
+                        DetectionName = $"Process Audit (4688) Shadow/Log Wipe Command: {hit}",
+                        FindingTitle = $"Wipe/Delete Command (Event 4688): {hit}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.StrongIndicator,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceTier = EvidenceTier.AntiForensicAnomaly,
+                        EvidenceTierExplicitlySet = true,
+                        EvidenceSource = "EventLog:Security (4688)",
+                        FilePath = string.IsNullOrWhiteSpace(procName) ? null : procName,
+                        ObservedTimestamp = tc,
+                        Interpretation = $"Security Event 4688 recorded command line matching '{hit}': {Process.CommandLineRedactor.Redact(cmdLine)}",
+                        AlternativeLegitimateExplanations = "Intentional backup cleanup or system administration task.",
+                        WhatIsProven = $"Windows recorded process creation with command '{hit}'.",
+                        WhatIsNotProven = "Command logging does not specify which cheat files were targeted."
+                    });
+                }
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            limitations.Add("Security Event Log (4688 process creation auditing) requires Administrator privileges.");
+        }
+        catch { }
     }
 
     [SupportedOSPlatform("windows")]

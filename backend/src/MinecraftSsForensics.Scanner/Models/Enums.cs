@@ -341,3 +341,46 @@ public enum SoftwareEvidenceState
     /// </summary>
     ProhibitedFunctionalityUsed = 6
 }
+
+/// <summary>
+/// Two-tier forensic evidence grading separating content/hash/runtime-verified proof
+/// from filename/metadata-only historical leads so reviewers never conflate the two.
+/// </summary>
+public enum EvidenceTier
+{
+    /// <summary>
+    /// Contextual, configuration, or low-confidence review signal.
+    /// </summary>
+    ContextualReview = 0,
+
+    /// <summary>
+    /// Filename or metadata-only historical trace (USN, RecentDocs, OpenSavePidlMRU, Prefetch)
+    /// with no surviving content, hash, or runtime proof. Cannot rule out a renamed benign file.
+    /// </summary>
+    UnverifiedHistoricalLead = 1,
+
+    /// <summary>
+    /// Anti-forensic tampering, secure-wipe, log-clear, or OS telemetry disruption indicator.
+    /// </summary>
+    AntiForensicAnomaly = 2,
+
+    /// <summary>
+    /// Content, cryptographic hash, recovered VSS/MFT bytes, Amcache SHA-1, Defender/CI hash,
+    /// or live javaw.exe Metaspace/memory-verified proof.
+    /// </summary>
+    VerifiedProof = 3
+}
+
+/// <summary>
+/// Recency decay buckets anchored to scan time / active Minecraft session start time.
+/// Prevents old historical traces from inflating current-session cheating likelihood.
+/// </summary>
+public enum RecencyBucket
+{
+    Unknown = 0,
+    Over30Days = 1,
+    Under30Days = 2,
+    Under7Days = 3,
+    Under24Hours = 4,
+    ActiveSession = 5
+}

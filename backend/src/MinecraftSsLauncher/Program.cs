@@ -21,14 +21,14 @@ namespace MinecraftSsLauncher;
 internal static class Program
 {
     private const string RepoSlug = "TanmayGarg2009/minecraft-ss-forensics";
-    private const string PrimaryAsset = "MinecraftSsForensics-v4.0.0-win-x64.exe";
+    private const string PrimaryAsset = "MinecraftSsForensics-v5.0.0-win-x64.exe";
     private const string FallbackAsset = "MinecraftSsForensics.exe";
     private const string ReleaseBaseUrl = $"https://github.com/{RepoSlug}/releases/latest/download";
 
     private static async Task<int> Main(string[] args)
     {
         Console.WriteLine("========================================================================");
-        Console.WriteLine("  Minecraft SS Forensics - Verified Launcher v4.0.0");
+        Console.WriteLine("  Minecraft SS Forensics - Verified Launcher v5.0.0");
         Console.WriteLine("========================================================================");
         Console.WriteLine("Read-only local forensic scanner launcher.");
         Console.WriteLine("Downloads the release binary from GitHub and verifies SHA-256 locally.");
@@ -64,7 +64,7 @@ internal static class Program
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
         };
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(3) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("MinecraftSsLauncher/4.0.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("MinecraftSsLauncher/5.0.0");
 
         try
         {

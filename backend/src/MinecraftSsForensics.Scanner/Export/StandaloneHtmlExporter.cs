@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using MinecraftSsForensics.Scanner.Correlation;
 using MinecraftSsForensics.Scanner.KnowledgeBase;
 using MinecraftSsForensics.Scanner.Models;
 using MinecraftSsForensics.Scanner.Observations;
@@ -208,6 +209,16 @@ public static class StandaloneHtmlExporter
         AppendKpiTile(sb, "Mods (Verified / Prohibited)", $"{report.SummaryCounts.VerifiedMods} / {report.SummaryCounts.ProhibitedMods}", report.SummaryCounts.ProhibitedMods > 0 ? "text-red" : "");
         AppendKpiTile(sb, "Processes / DLLs", $"{report.RunningProcesses.Count} / {report.LoadedModules.Count}", "");
         AppendKpiTile(sb, "Restricted Checks", report.SummaryCounts.IncompleteOrFailedChecks.ToString(), report.SummaryCounts.IncompleteOrFailedChecks > 0 ? "text-amber" : "text-emerald");
+        sb.AppendLine("        </div>");
+
+        // 2a. v5.0.0 Two-Tier Evidence Grading strip (Verified Proof vs. Filename-Only Historical Leads)
+        sb.AppendLine("        <div class=\"kpi-row\" style=\"margin-top:-4px\">");
+        AppendKpiTile(sb, "Verified Proof", report.SummaryCounts.VerifiedProofFindings.ToString(), report.SummaryCounts.VerifiedProofFindings > 0 ? "text-red" : "text-emerald");
+        AppendKpiTile(sb, "Historical Leads (Name Only)", report.SummaryCounts.HistoricalLeadFindings.ToString(), report.SummaryCounts.HistoricalLeadFindings > 0 ? "text-amber" : "");
+        AppendKpiTile(sb, "Anti-Forensic Anomalies", report.SummaryCounts.AntiForensicAnomalyFindings.ToString(), report.SummaryCounts.AntiForensicAnomalyFindings > 0 ? "text-amber" : "text-emerald");
+        AppendKpiTile(sb, "Recovered (VSS / MFT)", report.SummaryCounts.RecoveredDeletedCount.ToString(), report.SummaryCounts.RecoveredDeletedCount > 0 ? "text-amber" : "");
+        AppendKpiTile(sb, "Metaspace Orphans", report.SummaryCounts.MetaspaceOrphanClassCount.ToString(), report.SummaryCounts.MetaspaceOrphanClassCount > 0 ? "text-red" : "text-emerald");
+        AppendKpiTile(sb, "Session Logs (.log.gz)", report.SessionLogCorrelations.Count.ToString(), "");
         sb.AppendLine("        </div>");
 
         // 2b. Key Critical / High Alerts right on Overview when detected
@@ -489,10 +500,22 @@ public static class StandaloneHtmlExporter
                                  f.Severity == Severity.Medium ? "pill-warn" :
                                  f.Severity == Severity.Low ? "pill-muted" : "pill-muted";
 
+                string tierPill = f.EvidenceTier switch
+                {
+                    EvidenceTier.VerifiedProof => "pill-danger",
+                    EvidenceTier.UnverifiedHistoricalLead => "pill-warn",
+                    EvidenceTier.AntiForensicAnomaly => "pill-warn",
+                    _ => "pill-muted"
+                };
+                string tierLabel = EvidenceTierClassifier.FormatTierLabel(f.EvidenceTier);
+                string ageLabel = EvidenceTierClassifier.FormatBucketLabel(f.RecencyBucket);
+
                 sb.AppendLine($"        <article class=\"panel finding-card finding-{sevTag}\">");
                 sb.AppendLine("          <div class=\"finding-head\">");
                 sb.AppendLine("            <div class=\"finding-badges\">");
                 sb.AppendLine($"              <span class=\"pill {sevPill}\">{f.Severity}</span>");
+                sb.AppendLine($"              <span class=\"pill {tierPill}\">{E(tierLabel)}</span>");
+                sb.AppendLine($"              <span class=\"pill pill-muted\">{E(ageLabel)}</span>");
                 sb.AppendLine($"              <span class=\"pill {bucketPill}\">{E(bucket)}</span>");
                 sb.AppendLine($"              <span class=\"pill pill-muted\">{f.EvidenceCategory}</span>");
                 sb.AppendLine($"              <span class=\"pill pill-muted mono\">{E(f.RuleId)}</span>");
@@ -501,6 +524,8 @@ public static class StandaloneHtmlExporter
                 sb.AppendLine("            </div>");
                 sb.AppendLine($"            <h3 class=\"finding-title\">{E(f.FindingTitle)}</h3>");
                 sb.AppendLine($"            <div class=\"finding-meta mono\">Source: {E(f.EvidenceSource)} &middot; Confidence: {f.Confidence} &middot; State: {f.SoftwareState}</div>");
+                if (!string.IsNullOrWhiteSpace(f.EvidenceBasis))
+                    sb.AppendLine($"            <div class=\"finding-meta\" style=\"margin-top:4px\"><strong>Basis:</strong> {E(f.EvidenceBasis)}</div>");
                 sb.AppendLine("          </div>");
 
                 if (!string.IsNullOrWhiteSpace(f.FilePath))
@@ -605,12 +630,100 @@ public static class StandaloneHtmlExporter
             sb.AppendLine("            </tbody></table></div>");
         }
         sb.AppendLine("        </div>");
+        sb.AppendLine("        <div class=\"panel\">");
+        sb.AppendLine($"          <h2 class=\"panel-title\">Live HotSpot Metaspace &amp; CoW (.text) Audit ({report.MetaspaceAudits.Count})</h2>");
+        sb.AppendLine("          <p class=\"panel-sub\">Dynamic gHotSpotVMStructs class diff against verified disk JARs (immune to -XX:+DisableAttachMechanism) and QueryWorkingSetEx MEM_IMAGE CoW scar check (JIT CodeCache excluded).</p>");
+        if (report.MetaspaceAudits.Count == 0)
+        {
+            sb.AppendLine("          <div class=\"empty-state\">No live javaw.exe HotSpot process audited during this scan.</div>");
+        }
+        else
+        {
+            sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\"><thead><tr><th>PID</th><th>Status</th><th>Classes / Verified / Orphans</th><th>CoW .text / Handle Notes</th><th>Details</th></tr></thead><tbody>");
+            foreach (var ma in report.MetaspaceAudits)
+            {
+                string stPill = ma.OrphanGameClasses.Count > 0 || ma.CowModifiedImagePages.Count > 0 ? "pill-warn" : (ma.Status == "Complete" ? "pill-ok" : "pill-muted");
+                string cowStr = ma.CowModifiedImagePages.Count > 0 ? string.Join(", ", ma.CowModifiedImagePages.Take(6)) : "None";
+                if (ma.HandleDiscrepancyJars.Count > 0) cowStr += " | " + string.Join("; ", ma.HandleDiscrepancyJars);
+                string orphanSample = ma.OrphanGameClasses.Count > 0 ? $" • Orphans: {string.Join(", ", ma.OrphanGameClasses.Take(6))}" : string.Empty;
+                sb.AppendLine($"            <tr><td class=\"mono\">{ma.ProcessId} ({E(ma.ProcessName)})</td><td><span class=\"pill {stPill}\">{E(ma.Status)}</span></td><td class=\"mono\">{ma.TotalClassesEnumerated} / {ma.VerifiedDiskClassesMatched} / {ma.OrphanGameClasses.Count}</td><td>{E(cowStr)}</td><td>{E(ma.DiagnosticNote + orphanSample)}</td></tr>");
+            }
+            sb.AppendLine("          </tbody></table></div>");
+        }
+        sb.AppendLine("        </div>");
+
         sb.AppendLine("      </section>");
     }
 
     private static void AppendHistoryAndFilesTab(StringBuilder sb, StandaloneReport report)
     {
         sb.AppendLine("      <section id=\"tab-history\" class=\"tab-pane\">");
+
+        // v5.0.0: Recovered Deleted Artifacts (VSS + Raw $MFT / TRIM)
+        sb.AppendLine("        <div class=\"panel\">");
+        sb.AppendLine($"          <h2 class=\"panel-title\">Recovered Deleted Artifacts — VSS &amp; Raw $MFT ({report.RecoveredArtifacts.Count})</h2>");
+        if (report.RecoveredArtifacts.Count == 0)
+        {
+            sb.AppendLine("          <div class=\"empty-state\">No deleted game/staging artifacts recovered from existing Volume Shadow Copies or raw $MFT records.</div>");
+        }
+        else
+        {
+            sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\"><thead><tr><th>Source</th><th>Path</th><th>Size</th><th>Bytes / TRIM</th><th>SHA-256 / Verification</th></tr></thead><tbody>");
+            foreach (var ra in report.RecoveredArtifacts.Take(120))
+            {
+                string recoveryState = ra.BytesRecovered ? "Recovered" : (ra.VolumeTrimEnabled ? "Metadata Only (TRIM On)" : "Metadata Only");
+                sb.AppendLine($"            <tr><td><span class=\"pill {(ra.MatchedCheatOrBehavior != null ? "pill-danger" : "pill-muted")}\">{E(ra.Source)}</span></td><td><code class=\"mono path-code\">{E(ra.OriginalPath)}</code></td><td class=\"mono\">{ra.FileSizeBytes:N0} B</td><td>{E(recoveryState)}</td><td><code class=\"mono\">{E(ra.Sha256 ?? "—")}</code><br/><small class=\"text-muted\">{E(ra.VerificationSummary)}</small></td></tr>");
+            }
+            sb.AppendLine("          </tbody></table></div>");
+        }
+        sb.AppendLine("        </div>");
+
+        // v5.0.0: Compressed Session Log Correlator (.log.gz + latest.log)
+        sb.AppendLine("        <div class=\"panel\">");
+        sb.AppendLine($"          <h2 class=\"panel-title\">Minecraft Session Logs Correlated (.log.gz + latest.log) ({report.SessionLogCorrelations.Count})</h2>");
+        if (report.SessionLogCorrelations.Count == 0)
+        {
+            sb.AppendLine("          <div class=\"empty-state\">No readable Minecraft session logs found.</div>");
+        }
+        else
+        {
+            sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\"><thead><tr><th>Instance</th><th>Log File</th><th>Loader / MC</th><th>Duration</th><th>Mods / MP Joins</th><th>Traces</th></tr></thead><tbody>");
+            foreach (var sl in report.SessionLogCorrelations.Take(80))
+            {
+                string mpTxt = sl.JoinedMultiplayer ? $"MP: {string.Join(", ", sl.ServerJoinEvents.Take(2))}" : "SP/Menu";
+                string traceTxt = sl.SuspiciousTraceLines.Count > 0 ? string.Join("; ", sl.SuspiciousTraceLines.Take(2)) : (sl.IsCorruptOrTruncated ? "Corrupt/Truncated" : "Clean");
+                sb.AppendLine($"            <tr><td>{E(sl.InstanceName)}</td><td class=\"mono\">{E(sl.LogFileName)}</td><td class=\"mono\">{E(sl.Loader ?? "?")} / {E(sl.MinecraftVersion ?? "?")}</td><td class=\"mono\">{(sl.EstimatedDurationMinutes.HasValue ? sl.EstimatedDurationMinutes.Value.ToString("F0") + "m" : "—")}</td><td>{sl.LoadedModIds.Count} mod(s) &middot; {E(mpTxt)}</td><td>{E(traceTxt)}</td></tr>");
+            }
+            sb.AppendLine("          </tbody></table></div>");
+        }
+        sb.AppendLine("        </div>");
+
+        // v5.0.0: Amcache SHA-1 & SRUM Proof
+        if (report.AmcacheEntries.Count > 0 || report.SrumEntries.Count > 0)
+        {
+            sb.AppendLine("        <div class=\"panel\">");
+            sb.AppendLine($"          <h2 class=\"panel-title\">Amcache SHA-1 ({report.AmcacheEntries.Count}) &amp; SRUM Execution/Network ({report.SrumEntries.Count})</h2>");
+            if (report.AmcacheEntries.Count > 0)
+            {
+                sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\"><thead><tr><th>Table</th><th>File</th><th>SHA-1 (FileId)</th><th>PCA / Disk</th></tr></thead><tbody>");
+                foreach (var ac in report.AmcacheEntries.OrderByDescending(x => x.IsSuspicious).Take(80))
+                {
+                    string shaNote = (ac.Sha1 ?? "—") + (ac.Sha1CappedAt30MiB ? " (first 30 MiB only)" : string.Empty);
+                    sb.AppendLine($"            <tr><td class=\"mono\">{E(ac.TableName)}</td><td><code class=\"mono path-code\">{E(ac.FilePath)}</code></td><td class=\"mono\">{E(shaNote)}</td><td>{(ac.MatchedPcaLog ? "PCA✓" : "—")} / {(ac.ExistsOnDisk ? "On Disk" : "Deleted")}</td></tr>");
+                }
+                sb.AppendLine("          </tbody></table></div>");
+            }
+            if (report.SrumEntries.Count > 0)
+            {
+                sb.AppendLine("          <div class=\"table-scroll\" style=\"margin-top:12px\"><table class=\"tbl\"><thead><tr><th>SRUM Table</th><th>App Path</th><th>Timestamp (IST)</th><th>Sent / Recv</th><th>CPU / Disk</th></tr></thead><tbody>");
+                foreach (var sr in report.SrumEntries.OrderByDescending(x => x.IsSuspicious).Take(80))
+                {
+                    sb.AppendLine($"            <tr><td class=\"mono\">{E(sr.TableType)}</td><td><code class=\"mono path-code\">{E(sr.AppPath)}</code></td><td class=\"mono\">{E(ForensicTimeFormatter.FormatIstDateTime(sr.TimestampUtc, "—"))}</td><td class=\"mono\">{sr.BytesSent:N0} / {sr.BytesReceived:N0} B</td><td class=\"mono\">{(sr.ExistsOnDisk ? "On Disk" : "Deleted")}</td></tr>");
+                }
+                sb.AppendLine("          </tbody></table></div>");
+            }
+            sb.AppendLine("        </div>");
+        }
 
         sb.AppendLine("        <div class=\"panel\">");
         sb.AppendLine($"          <h2 class=\"panel-title\">Discovered Staging &amp; Deleted Files ({report.FileDiscoveries.Count})</h2>");

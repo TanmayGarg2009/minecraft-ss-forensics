@@ -4,6 +4,40 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [5.0.0] - 2026-12-23
+
+### Two-Tier Evidence Grading, Live HotSpot Metaspace, Dual-Mapping Bytecode Engine & Deep Recovery Forensics
+- **Two-Tier Evidence Grading & Recency-Weighted Scoring (`EvidenceTierClassifier`, `CheatingLikelihoodCalculator`)**:
+  - Splits findings into **Verified Proof** (file content, cryptographic hash, recovered VSS/MFT bytes, Amcache SHA-1, Defender/CI hash, SRUM, or live `javaw.exe` Metaspace/memory) vs. **Unverified Historical Leads** (filename/metadata-only USN, `RecentDocs`, `OpenSavePidlMRU`, `Prefetch`, `ShimCache`, `JumpLists`), plus **Anti-Forensic Anomalies** and **Contextual Review**.
+  - Replaces the old binary 10-day cutoff with tiered recency decay (`Active Session`, `< 24h`, `< 7d`, `< 30d`, `> 30d`) so stale or filename-only leads never inflate a current-session verdict to `99% Very High`.
+- **Compressed Session Log Correlator (`SessionLogCorrelator`)**:
+  - Parses up to 40 newest `YYYY-MM-DD-N.log.gz` and `latest.log` files per instance for loaded mod IDs/versions, Mixin entries, session duration, multiplayer server joins, and missing-sequence log gaps (`HIST-LOGGZ-GAP`).
+  - Automatically cross-checks deleted JAR timestamps against nearby session logs to distinguish harmless renamed/updated mods from unlogged or multiplayer-active cheat sessions.
+- **Live `javaw.exe` HotSpot Metaspace & CoW `.text` Scars (`HotSpotMetaspaceScanner`)**:
+  - Dynamically parses `jvm.dll`'s exported `gHotSpotVMStructs` table via read-only `ReadProcessMemory` (JDK 17, 21, and 25 — zero hardcoded struct offsets, unaffected by `-XX:+DisableAttachMechanism` or locked `hsperfdata`), diffs live classes against verified disk JARs + `META-INF/jars` children, and gracefully degrades on OpenJ9/unknown builds.
+  - Scans `MEM_IMAGE` executable pages via `QueryWorkingSetEx` for private Copy-on-Write (`Shared == 0`) scars left by inline hooks or self-destruct restoration while strictly excluding HotSpot's `MEM_PRIVATE` RWX JIT `CodeCache`.
+  - Correlates live Metaspace classes against open `.jar` handles (`PROC-HANDLE-STRIPPING`) to highlight potential `DUPLICATE_CLOSE_SOURCE` evasion.
+- **Standalone Single-Feature Dual-Mapping Bytecode Engine (`StaticBytecodeAnalyzer`, `SafeArchiveInspector`, `CurseForgeVerificationProvider`)**:
+  - Fixed CurseForge lookup to batch `POST /v1/fingerprints/432` (Murmur2 seed `1`, ASCII `9/10/13/32` stripped) when optional `CURSEFORGE_API_KEY` or `--curseforge-key` is configured, wired alongside Modrinth batch `/v2/version_files` (`sha512`) and recursive Jar-in-Jar SHA-512 hashing.
+  - Added JVM method `Code` opcode (`PUTFIELD`/`PUTSTATIC`/`INVOKEVIRTUAL`/`INVOKESTATIC`/`INVOKEINTERFACE`/`IXOR`/`LXOR`) and annotation attribute decoding (`@Mixin`, `@Inject(cancellable=true)`, `@ModifyReturnValue`, `@Invoker`, `@At("RETURN")`).
+  - Added verified dual-mapping rules (`1.20.4–1.21.11` Intermediary verified directly against Mojang/Fabric Maven `.tiny` files + `26.1+` Mojmap + `1.21.5+` `RenderPipeline` `NO_DEPTH_TEST`): Hitbox/Reach (`method_5871`, `method_55755`, `field_47820`, `field_47759`), Timer/Velocity/Speed (`field_51958`, `field_51965`, `method_5750`, `method_6091` + `class_2828`), Standalone ESP/StorageESP (`method_5851`/`method_27022` + `method_23286`, `NO_DEPTH_TEST` + container `BlockEntity`), AutoClicker/Crystal-Anchor (`method_1536`/`method_1583`/`method_2918`/`method_1420` + `field_1752`), reflection+XOR/Base64, unreferenced high-entropy `assets/*.bin` (`>= 7.90`), lookalike package prefixes (`net/fabric/`), and dual mod + `Main-Class`/`Premain-Class` entrypoints — all gated behind Modrinth/CurseForge hash verification and a class-level Mixin false-positive firewall.
+- **Deep Disk, Deleted-File Recovery & Anti-Self-Destruct Forensics (Windows Admin, Read-Only)**:
+  - `VssSnapshotInspector`: read-only `Win32_ShadowCopy` recovery (`\\?\GLOBALROOT\...`, zero shadow/symlink creation) producing Content-Verified Proof when deleted cheat JARs/EXEs/DLLs survive in existing restore points.
+  - `RawMftScanner`: sector-aligned 64-bit raw `$MFT` parsing (`IN_USE=0`, USA fixups, resident `$DATA`, `$SI`/`$FN` timestamps) with TRIM/seek-penalty gating (`DisableDeleteNotify` + `IOCTL_STORAGE_QUERY_PROPERTY`) so non-resident recovery runs only on HDDs or TRIM-disabled volumes.
+  - USN Journal secure-wipe sequence detection (`HIST-USN-SECURE-WIPE`: `DATA_OVERWRITE` + `TRUNCATION`/`RENAME` → `FILE_DELETE` on the same FRN) and journal reset tracking (`HIST-USN-JOURNAL-RESET`).
+  - Pure-managed `RegfHiveParser` + `AmcacheParser` (`InventoryApplicationFile`/`InventoryDriverBinary` SHA-1 `FileId` with 30 MiB cap annotation + `ProgramId`→PCA cross-link), Windows-only `SrumParser` (`esent.dll` strictly on a deleted-in-`finally` temp copy, skipped if dirty), structured `ShimCache` `"10ts"` tamper detection + `CustomDestinations` JumpLists, `SurvivingArtifactsScanner` (`ActivitiesCache.db`, `WER` `Report.wer` `FaultModuleName`, bounded `Windows.db`/`Windows.edb`).
+  - Extended Event Log auditing: `CodeIntegrity` `3076`/`3089` ActivityID hash linking, `AppLocker` `8002`, SCM `7036`/`7040` core service stops/disables, and Security `4688` / Sysmon `1` wipe commands (`vssadmin`/`wmic shadowcopy`/`diskshadow`/`fsutil`).
+- **Systemic False-Positive Refactor (Zero-Regex Matching & `< 30%` Corroboration Cap)**:
+  - Replaced substring/Regex filename & trace checks across `CheatDetectionDatabase`, `HistoricalEvidenceScanner`, and `ServiceMemoryForensics` with deterministic tokenizer/boundary/wildcard helpers; ambiguous short words (`echo`, `onyx`, `rise`, `flux`, `drip`, `raven`, `nova`, `aura`, `vape`, `future`, `impact`, `meteor`, etc.) only trigger with Minecraft/mod context or compound cheat qualifiers.
+  - Added cached Windows Authenticode trusted-publisher gate (`AuthenticodeTrustValidator`) downgrading validly signed binaries from trusted vendors (Microsoft, Intel, NVIDIA, AMD, Google, Discord, Roblox, Valve, JetBrains, REALiX/HWiNFO, Logitech, Razer, Corsair — excluding BYOVD drivers and explicit cheat/injection proof) to Informational.
+  - Classified known screenshare/audit tools as `Informational` (`Audit/SS Utility`), downgraded non-cheat ephemeral temp `.exe` installers/updaters (including concatenated `*Setup.exe`/`*Installer.exe`/`*Updater.exe` stems) outside `±2h` of `javaw.exe` (never `.dll`/`.jar`), skipped benign OS/cloud ADS names (`Zone.Identifier`, `StreamedFileState`, `SmartScreen`, `OECustomProperty`, `favicon`, `com.dropbox.*`), emitted `MOD-RENAMED-GENUINE` and `MOD-DUPLICATE-ID` as `Informational`, and excluded SRUM/ESE transaction log rotation & GPU shader compiler `DPAS`/`Macro` strings.
+  - Hard-capped uncorroborated weak/circumstantial signals at `29%` (`< 30%`, never High/Very High) while preserving `>= 90%` for verified cheat bytecode, VSS recovery, and live `javaw.exe` injection.
+- **Cross-Platform CI Fix, Knowledge Base & Report UI**:
+  - Updated `knowledge-base/{bypasses,cheats,os-guides}.json` (additive schema-compatible entries) and refreshed `StandaloneHtmlExporter` / `ConsoleReportRenderer` with Two-Tier KPI strips, Evidence Tier + Recency badges, Metaspace live-vs-disk panels, VSS/MFT recovered tables, `.log.gz` session corroboration, and Amcache/SRUM views.
+  - Fixed cross-platform Windows backslash path parsing in `HistoricalEvidenceScanner`, `StandaloneScannerEngine`, and `V33ForensicHardeningTests.cs` so Windows, macOS, and Linux CI all pass.
+
+---
+
 ## [4.0.0] - 2026-12-20
 
 ### Deep Cross-Platform Forensics, Versioned Knowledge Base, Alt Accounts & Zero-Prerequisite Launchers

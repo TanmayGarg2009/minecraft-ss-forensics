@@ -627,14 +627,89 @@ public class RegistryScanner
         catch { }
     }
 
+    /// <summary>
+    /// Validates Windows 10/11 AppCompatCache ("10ts") structural integrity to detect truncated,
+    /// zeroed, or malformed-tail ShimCache tampering without modifying the registry.
+    /// </summary>
+    public static (bool IsValidHeader, int EntryCount, bool LooksTampered, string TamperReason) InspectShimCacheHealth(byte[] cacheBytes)
+    {
+        if (cacheBytes == null || cacheBytes.Length < 48)
+            return (false, 0, cacheBytes != null && cacheBytes.Length > 0, "AppCompatCache payload is unusually tiny (<48 bytes).");
+
+        // Win10/11 header size is typically 0x30 (48) or 0x34 (52); first entry starts with "10ts" (0x31,0x30,0x74,0x73)
+        int headerSize = BitConverter.ToInt32(cacheBytes, 0);
+        if (headerSize < 48 || headerSize > 128 || headerSize + 12 > cacheBytes.Length)
+            return (false, 0, false, string.Empty);
+
+        int pos = headerSize;
+        if (cacheBytes[pos] != (byte)'1' || cacheBytes[pos + 1] != (byte)'0' ||
+            cacheBytes[pos + 2] != (byte)'t' || cacheBytes[pos + 3] != (byte)'s')
+        {
+            return (false, 0, true, "AppCompatCache header does not point to a valid '10ts' entry signature (possible wipe/corruption).");
+        }
+
+        int entries = 0;
+        bool malformedTail = false;
+        while (pos + 12 <= cacheBytes.Length && entries < 4096)
+        {
+            if (cacheBytes[pos] != (byte)'1' || cacheBytes[pos + 1] != (byte)'0' ||
+                cacheBytes[pos + 2] != (byte)'t' || cacheBytes[pos + 3] != (byte)'s')
+            {
+                malformedTail = true;
+                break;
+            }
+            uint entryDataLen = BitConverter.ToUInt32(cacheBytes, pos + 8);
+            int next = pos + 12 + (int)entryDataLen;
+            if (entryDataLen == 0 || next <= pos || next > cacheBytes.Length)
+            {
+                malformedTail = true;
+                break;
+            }
+            entries++;
+            pos = next;
+        }
+
+        if (malformedTail)
+            return (true, entries, true, $"Malformed AppCompatCache tail after {entries} valid '10ts' entry(ies).");
+        if (entries > 0 && entries < 4)
+            return (true, entries, true, $"Suspiciously short AppCompatCache ({entries} entries).");
+        return (true, entries, false, string.Empty);
+    }
+
     [SupportedOSPlatform("windows")]
     private void ScanShimCache(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
         try
         {
             using var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache");
-            if (key?.GetValue("AppCompatCache") is not byte[] cacheBytes || cacheBytes.Length < 64)
+            if (key?.GetValue("AppCompatCache") is not byte[] cacheBytes || cacheBytes.Length < 16)
                 return;
+
+            var health = InspectShimCacheHealth(cacheBytes);
+            if (health.LooksTampered)
+            {
+                findings.Add(new FindingRecord
+                {
+                    RuleId = "HIST-SHIMCACHE-TAMPER",
+                    DetectionName = $"Windows ShimCache Integrity Anomaly: {health.TamperReason}",
+                    FindingTitle = "ShimCache (AppCompatCache) Integrity Anomaly",
+                    Category = FindingCategory.RegistryArtifact,
+                    EvidenceCategory = EvidenceCategory.Historical,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceTier = EvidenceTier.AntiForensicAnomaly,
+                    EvidenceTierExplicitlySet = true,
+                    EvidenceBasis = "Anti-Forensic Anomaly — AppCompatCache structural/length check.",
+                    EvidenceSource = "Registry (AppCompatCache/ShimCache)",
+                    Interpretation = $"AppCompatCache inspection ({cacheBytes.Length:N0} B, {health.EntryCount} parsed entries): {health.TamperReason}",
+                    AlternativeLegitimateExplanations = "Fresh OS installation, Insider build schema change, or registry repair utility.",
+                    WhatIsProven = health.TamperReason,
+                    WhatIsNotProven = "Structural anomaly alone does not prove deliberate cheat trace wiping without corroborating Amcache/USN evidence."
+                });
+            }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string pathEntry in ExtractUnicodePaths(cacheBytes))
@@ -648,37 +723,39 @@ public class RegistryScanner
                 if (!seen.Add(cleanPath)) continue;
 
                 string label = sig?.Name ?? memInd!;
+                bool existsOnDisk = File.Exists(cleanPath);
                 records.Add(new RegistryEvidenceItem
                 {
                     KeyPath = @"HKLM\...\AppCompatCache",
                     ValueName = Path.GetFileName(cleanPath),
-                    ValueData = cleanPath,
+                    ValueData = existsOnDisk ? cleanPath : $"{cleanPath} [DELETED]",
                     Significance = $"ShimCache retains historical path matching '{label}'"
                 });
 
-                bool highRiskClient = sig != null && sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
-                    sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
                 findings.Add(new FindingRecord
                 {
                     RuleId = "REG-SHIMCACHE-CHEAT",
                     DetectionName = $"Windows ShimCache (AppCompatCache) Trace: {label}",
-                    FindingTitle = $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}",
+                    FindingTitle = $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}" + (existsOnDisk ? string.Empty : " (Deleted)"),
                     Category = FindingCategory.RegistryArtifact,
                     EvidenceCategory = EvidenceCategory.Historical,
-                    Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                    Severity = highRiskClient ? Severity.Critical : Severity.Medium,
-                    EvidenceStrength = EvidenceStrength.Strong,
+                    Classification = FindingClassification.NeedsReview,
+                    Severity = existsOnDisk ? Severity.Medium : Severity.High,
+                    EvidenceStrength = EvidenceStrength.Moderate,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.HistoricalArtifact,
+                    EvidenceTier = EvidenceTier.UnverifiedHistoricalLead,
+                    EvidenceTierExplicitlySet = true,
+                    EvidenceBasis = "Unverified Historical Lead (filename/path only in ShimCache; cannot rule out a renamed benign file without Amcache SHA-1 or recovered bytes).",
                     SoftwareState = SoftwareEvidenceState.SoftwarePresent,
                     EvidenceSource = "Registry (AppCompatCache/ShimCache)",
                     FilePath = cleanPath,
                     IsInScanWindow = false,
-                    Interpretation = $"Windows kernel AppCompatCache (ShimCache) contains '{cleanPath}' matching '{label}'. ShimCache survives Recycle Bin wiping and Prefetch deletion.",
-                    AlternativeLegitimateExplanations = "File was browsed/executed earlier; ShimCache persists until OS cache eviction or reboot.",
+                    Interpretation = $"Windows kernel AppCompatCache (ShimCache) contains '{cleanPath}' matching '{label}'" +
+                        (existsOnDisk ? " (file still present)." : " (file no longer exists on disk — deleted)."),
+                    AlternativeLegitimateExplanations = "File was browsed/executed earlier or could have been a benign renamed executable.",
                     WhatIsProven = $"Path '{cleanPath}' is recorded in HKLM AppCompatCache.",
-                    WhatIsNotProven = "ShimCache alone proves file presence/compatibility evaluation, not exact match-time execution.",
-                    RecommendedReview = "Correlate with BAM, Prefetch, and Recent shortcuts."
+                    WhatIsNotProven = "ShimCache alone proves compatibility/presence tracking, not exact match-time execution or file content."
                 });
             }
         }
@@ -687,66 +764,76 @@ public class RegistryScanner
 
     private void ScanJumpLists(List<RegistryEvidenceItem> records, List<FindingRecord> findings)
     {
-        try
+        string recentRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Recent");
+        var folders = new[]
         {
-            string autoDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Recent\AutomaticDestinations");
-            if (!Directory.Exists(autoDir)) return;
+            (Dir: Path.Combine(recentRoot, "AutomaticDestinations"), Pattern: "*.automaticDestinations-ms", Source: "WindowsJumpLists (AutomaticDestinations)"),
+            (Dir: Path.Combine(recentRoot, "CustomDestinations"), Pattern: "*.customDestinations-ms", Source: "WindowsJumpLists (CustomDestinations)")
+        };
 
-            var jumpFiles = new DirectoryInfo(autoDir)
-                .GetFiles("*.automaticDestinations-ms", SearchOption.TopDirectoryOnly)
-                .Where(f => f.Length > 0 && f.Length <= 2 * 1024 * 1024)
-                .OrderByDescending(f => f.LastWriteTimeUtc)
-                .Take(40);
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var jf in jumpFiles)
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (dir, pattern, sourceLabel) in folders)
+        {
+            try
             {
-                try
+                if (!Directory.Exists(dir)) continue;
+
+                var jumpFiles = new DirectoryInfo(dir)
+                    .GetFiles(pattern, SearchOption.TopDirectoryOnly)
+                    .Where(f => f.Length > 0 && f.Length <= 2 * 1024 * 1024)
+                    .OrderByDescending(f => f.LastWriteTimeUtc)
+                    .Take(40);
+
+                foreach (var jf in jumpFiles)
                 {
-                    byte[] raw = File.ReadAllBytes(jf.FullName);
-                    foreach (string pathStr in ExtractUnicodePaths(raw))
+                    try
                     {
-                        var sig = CheatDetectionDatabase.MatchFileName(pathStr);
-                        if (sig == null || !seen.Add(pathStr)) continue;
-
-                        records.Add(new RegistryEvidenceItem
+                        byte[] raw = File.ReadAllBytes(jf.FullName);
+                        foreach (string pathStr in ExtractUnicodePaths(raw))
                         {
-                            KeyPath = jf.Name,
-                            ValueName = Path.GetFileName(pathStr),
-                            ValueData = $"{pathStr} (Modified {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)})",
-                            Significance = $"Windows Jump List references '{sig.Name}'"
-                        });
+                            var sig = CheatDetectionDatabase.MatchFileName(pathStr);
+                            if (sig == null || !seen.Add(pathStr)) continue;
 
-                        bool highRiskClient = sig.DefaultClassification == FindingClassification.ConfirmedCheatArtifact &&
-                            sig.Category is "GhostClient" or "Injection" or "HackedClient" or "Autoclicker";
-                        findings.Add(new FindingRecord
-                        {
-                            RuleId = "FILE-JUMPLIST-CHEAT",
-                            DetectionName = $"Windows Jump List Retains Deleted/Opened Path: {Path.GetFileName(pathStr)}",
-                            FindingTitle = $"Windows Jump List Retains Path: {Path.GetFileName(pathStr)}",
-                            Category = FindingCategory.RegistryArtifact,
-                            EvidenceCategory = EvidenceCategory.Historical,
-                            Classification = highRiskClient ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                            Severity = highRiskClient ? Severity.Critical : Severity.Medium,
-                            EvidenceStrength = EvidenceStrength.Moderate,
-                            Confidence = ConfidenceLevel.High,
-                            DetectionMethod = DetectionMethod.HistoricalArtifact,
-                            SoftwareState = SoftwareEvidenceState.SoftwarePresent,
-                            EvidenceSource = "WindowsJumpLists (AutomaticDestinations)",
-                            FilePath = pathStr,
-                            ObservedTimestamp = jf.LastWriteTimeUtc,
-                            IsInScanWindow = false,
-                            Interpretation = $"Windows Jump List '{jf.Name}' (updated {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)}) preserves target path '{pathStr}' matching '{sig.Name}'.",
-                            AlternativeLegitimateExplanations = "Historical archive opened in Windows Explorer or WinRAR/7-Zip.",
-                            WhatIsProven = $"Path '{pathStr}' is stored inside AutomaticDestinations Jump List '{jf.Name}'.",
-                            WhatIsNotProven = "Jump List entries prove shell interaction history, not active cheat injection."
-                        });
+                            records.Add(new RegistryEvidenceItem
+                            {
+                                KeyPath = jf.Name,
+                                ValueName = Path.GetFileName(pathStr),
+                                ValueData = $"{pathStr} (Modified {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)})",
+                                Significance = $"Windows Jump List references '{sig.Name}'"
+                            });
+
+                            findings.Add(new FindingRecord
+                            {
+                                RuleId = "FILE-JUMPLIST-CHEAT",
+                                DetectionName = $"Windows Jump List Retains Path: {Path.GetFileName(pathStr)}",
+                                FindingTitle = $"Windows Jump List Retains Path: {Path.GetFileName(pathStr)}",
+                                Category = FindingCategory.RegistryArtifact,
+                                EvidenceCategory = EvidenceCategory.Historical,
+                                Classification = FindingClassification.NeedsReview,
+                                Severity = Severity.Medium,
+                                EvidenceStrength = EvidenceStrength.Moderate,
+                                Confidence = ConfidenceLevel.High,
+                                DetectionMethod = DetectionMethod.HistoricalArtifact,
+                                EvidenceTier = EvidenceTier.UnverifiedHistoricalLead,
+                                EvidenceTierExplicitlySet = true,
+                                EvidenceBasis = "Unverified Historical Lead (filename/path only in Jump List; cannot rule out a renamed benign file).",
+                                SoftwareState = SoftwareEvidenceState.SoftwarePresent,
+                                EvidenceSource = sourceLabel,
+                                FilePath = pathStr,
+                                ObservedTimestamp = jf.LastWriteTimeUtc,
+                                IsInScanWindow = false,
+                                Interpretation = $"Windows Jump List '{jf.Name}' (updated {ForensicTimeFormatter.FormatIstDateTime(jf.LastWriteTimeUtc)}) preserves target path '{pathStr}' matching '{sig.Name}'.",
+                                AlternativeLegitimateExplanations = "Historical archive opened in Windows Explorer or WinRAR/7-Zip.",
+                                WhatIsProven = $"Path '{pathStr}' is stored inside {sourceLabel} '{jf.Name}'.",
+                                WhatIsNotProven = "Jump List entries prove shell interaction history, not active cheat injection or file content."
+                            });
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
+            catch { }
         }
-        catch { }
     }
 
     private static IEnumerable<string> ExtractUnicodePaths(byte[] bytes)

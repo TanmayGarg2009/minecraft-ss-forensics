@@ -870,7 +870,7 @@ public class AdvancedForensicsAndCoverageTests
         var ver = new ModVerificationResult { State = ModVerificationState.UNKNOWN_OR_UNLISTED };
         var findings = detector.AnalyzeMods(new[] { (m1, ver), (m2, ver) });
         var dup = Assert.Single(findings.Where(f => f.RuleId == "MOD-DUPLICATE-ID"));
-        Assert.Equal("Low", dup.Severity);
+        Assert.Equal("Informational", dup.Severity);
     }
 
     [Fact]

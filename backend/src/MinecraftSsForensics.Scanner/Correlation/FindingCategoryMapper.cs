@@ -19,10 +19,11 @@ public static class FindingCategoryMapper
         if (finding == null) return SuspiciousNeedsReview;
         string rule = finding.RuleId ?? string.Empty;
 
-        // 1. Active Injection / Payload (live runtime hooks, manual-mapped PE, correlated unverified JAR -> unsigned temp DLL)
+        // 1. Active Injection / Payload (live runtime hooks, manual-mapped PE, Metaspace orphan classes, CoW .text scars, correlated unverified JAR -> unsigned temp DLL)
         if (rule is "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "PROC-MANUAL-MAPPED-PE" or
                 "PROC-ZEROED-PE-HEADER" or "PROC-PEB-UNLINKED-DLL" or "PROC-UNBACKED-THREAD" or
                 "PROC-INJECTED-JNI-DLL" or "PROC-OPENGL-RENDER-HOOK" or "PROC-JVM-ATTACH-ACTIVE" or
+                "PROC-METASPACE-ORPHAN-CLASS" or "PROC-COW-TEXT-PATCH" or "PROC-HANDLE-STRIPPING" or
                 "PROC-CHEAT-PROCESS-RUNNING" or "PROC-SPOOFED-SYSTEM-HANDLE" or
                 "MAC-DYLD-INJECT" or "LINUX-MEMFD-EXEC" or "LINUX-LD-PRELOAD" or
                 "LINUX-DELETED-SO-MAPPED" or "LINUX-DELETED-EXE-RUNNING" or
@@ -41,7 +42,9 @@ public static class FindingCategoryMapper
             rule.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
             rule is "EXEC-POWERSHELL-TAMPER" or "EXEC-PS-SCRIPTBLOCK-EVASION" or
                 "EXEC-ANTIFORENSIC-TOOL-RUN" or "EXEC-SESSION-SELF-DESTRUCT" or
-                "HIST-USN-SCOPED-DELETION" or "FILE-NTFS-MFT-TIMESTOMP" or
+                "HIST-USN-SCOPED-DELETION" or "HIST-USN-SECURE-WIPE" or "HIST-USN-JOURNAL-RESET" or
+                "HIST-SHIMCACHE-TAMPER" or "HIST-LOGGZ-GAP" or "HIST-CMDLINE-WIPE" or
+                "FILE-NTFS-MFT-TIMESTOMP" or
                 "FILE-UNICODE-SPOOFING" or "MAC-SIP-DISABLED" or "MAC-GATEKEEPER-DISABLED")
         {
             if (rule is "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED" or "ANTIFORENSIC-TEMP-CLEARED" ||
@@ -50,18 +53,21 @@ public static class FindingCategoryMapper
             return AntiForensicTampering;
         }
 
-        // 3. Confirmed Cheat Artifact (verified bytecode, rotated log injection, Prefetch/BAM/PCA/Amcache/USN cheat hits)
-        if (finding.Classification == FindingClassification.ConfirmedCheatArtifact ||
-            rule is "CHEAT-BYTECODE-CLASS" or "CHEAT-LOGGZ-HISTORY" or "MOD-PROHIBITED-POLICY" or
+        // 3. Confirmed Cheat Artifact (strictly Verified Proof content/hash/recovered/bytecode — never filename-only Historical Leads unless explicitly classified)
+        if (rule is "CHEAT-BYTECODE-CLASS" or "CHEAT-LOGGZ-HISTORY" or "CHEAT-LOG-LATEST-MATCH" or
+                "MOD-PROHIBITED-POLICY" or "MOD-SINGLE-FEATURE-REACH" or "MOD-SINGLE-FEATURE-TIMER-SPEED" or
+                "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER" or
+                "RECOVERED-VSS-CHEAT" or "RECOVERED-MFT-CHEAT" or
+                "HIST-AMCACHE-SHA1-VERIFIED" or "HIST-CI-HASH-MATCH" or "HIST-SRUM-DELETED-EXE" or
                 "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "FILE-STAGED-CHEAT-JAR" or
-                "FILE-PE-CHEAT-STRINGS" or "EXEC-PREFETCH-CHEAT" or "EXEC-BAM-CHEAT" or
-                "EXEC-PCA-LOG-CHEAT" or "EXEC-AMCACHE-CHEAT" or "HIST-CRASHDUMP-CHEAT" or
-                "MOD-ACTIVE-XRAY-RESOURCEPACK" or "EXEC-PREFETCH-SPOOFED-JAR")
+                "FILE-PE-CHEAT-STRINGS" or "HIST-CRASHDUMP-CHEAT" or
+                "MOD-ACTIVE-XRAY-RESOURCEPACK" ||
+            (finding.EvidenceTier == EvidenceTier.VerifiedProof && finding.Classification == FindingClassification.ConfirmedCheatArtifact))
         {
             return ConfirmedCheat;
         }
 
-        // 4. Everything else (low-confidence heuristics, uncorroborated temp DLLs, metadata warnings, FAT32/exFAT, cloud sync, info notes)
+        // 4. Everything else (Unverified filename-only Historical Leads, low-confidence heuristics, metadata warnings, FAT32/exFAT, cloud sync, info notes)
         return SuspiciousNeedsReview;
     }
 

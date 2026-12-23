@@ -34,7 +34,7 @@ public static class HeadlessCli
 
             if (verb is "--version" or "-v")
             {
-                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 4.0.0");
+                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 5.0.0");
                 return 0;
             }
 
@@ -77,6 +77,10 @@ public static class HeadlessCli
             }
 
             var options = parsed.Options;
+            if (!string.IsNullOrWhiteSpace(options.CurseForgeApiKey))
+            {
+                Environment.SetEnvironmentVariable("CURSEFORGE_API_KEY", options.CurseForgeApiKey);
+            }
             var consent = BuildConsent(options);
             var regPolicies = new ModPolicyRegistry();
             var policy = regPolicies.GetPolicy(options.Policy ?? options.Gamemode);
@@ -272,7 +276,7 @@ public static class HeadlessCli
 
     private static void PrintHelp(TextWriter output)
     {
-        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v4.0.0");
+        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v5.0.0");
         output.WriteLine();
         output.WriteLine("Usage:");
         output.WriteLine("  MinecraftSsForensics.exe                             Launch interactive CMD prompt");
@@ -293,6 +297,7 @@ public static class HeadlessCli
         output.WriteLine("  -d, --dir <path>             Include custom Minecraft folder in discovery");
         output.WriteLine("  --browser                    Opt-in Chromium/Firefox cheat-domain history check");
         output.WriteLine("  --online                     Opt-in Modrinth/CurseForge hash verification lookup");
+        output.WriteLine("  --curseforge-key <key>       Optional CurseForge API key (or CURSEFORGE_API_KEY env var) for /v1/fingerprints/432");
         output.WriteLine("  --full-audit                 Shortcut: enable --browser, --online & unified all-modes policy");
         output.WriteLine("  --gui                        Export HTML dashboard and open it in the default browser");
         output.WriteLine("  --skip-mods                  Skip mods folder & archive inspection");

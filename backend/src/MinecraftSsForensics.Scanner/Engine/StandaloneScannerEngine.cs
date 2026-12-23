@@ -134,7 +134,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "4.0.0",
+            ScannerVersion = "5.0.0",
             ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
@@ -156,6 +156,8 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var observations = new List<IObservation>();
         var outcomes = new List<CollectionOutcome>();
+        var verifiedDiskInternalClasses = new HashSet<string>(StringComparer.Ordinal);
+        var knownLiveTargetPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         var update = new ScanProgressUpdate { PercentComplete = 2, CurrentCategory = "Initialization", CurrentAction = "Starting forensic audit..." };
         progress?.Report(update);
@@ -602,6 +604,13 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
                 bool isVerified = verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE || verResult.State == ModVerificationState.VERIFIED_TRUSTED_SIGNATURE;
                 string verState = verResult.State.ToString();
+                if (!string.IsNullOrWhiteSpace(jarPath))
+                    knownLiveTargetPaths.Add(jarPath);
+                if (isVerified && meta.InternalClassNames != null)
+                {
+                    foreach (string cls in meta.InternalClassNames)
+                        verifiedDiskInternalClasses.Add(cls);
+                }
 
                 // Evaluate Policy
                 var polEval = _policyEngine.EvaluateMod(discoveredMod, verResult, activePolicy);
@@ -935,8 +944,11 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             var lookalikeFindings = _lookalikeDetector.AnalyzeMods(modsWithVerification);
             foreach (var lookalike in lookalikeFindings)
             {
-                bool isAuthentic = lookalike.RuleId.StartsWith("INFO-", StringComparison.OrdinalIgnoreCase);
-                Severity mappedSeverity = isAuthentic
+                bool isAuthentic = lookalike.RuleId.StartsWith("INFO-", StringComparison.OrdinalIgnoreCase) ||
+                                   lookalike.RuleId.Equals("MOD-RENAMED-GENUINE", StringComparison.OrdinalIgnoreCase);
+                bool isInformational = isAuthentic ||
+                                       lookalike.Severity.Equals("Informational", StringComparison.OrdinalIgnoreCase);
+                Severity mappedSeverity = isInformational
                     ? Severity.Informational
                     : lookalike.Severity.ToLowerInvariant() switch
                     {
@@ -946,7 +958,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         "low" => Severity.Low,
                         _ => Severity.Low
                     };
-                FindingClassification mappedClass = isAuthentic
+                FindingClassification mappedClass = isInformational
                     ? FindingClassification.Informational
                     : mappedSeverity == Severity.Critical
                         ? FindingClassification.StrongIndicator
@@ -961,7 +973,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     EvidenceCategory = EvidenceCategory.ModIntegrity,
                     Classification = mappedClass,
                     Severity = mappedSeverity,
-                    EvidenceStrength = isAuthentic || mappedSeverity >= Severity.Medium ? EvidenceStrength.Moderate : EvidenceStrength.Weak,
+                    EvidenceStrength = isInformational ? EvidenceStrength.Weak : (mappedSeverity >= Severity.Medium ? EvidenceStrength.Moderate : EvidenceStrength.Weak),
                     Confidence = isAuthentic ? ConfidenceLevel.Certain : ConfidenceLevel.High,
                     DetectionMethod = isAuthentic ? DetectionMethod.HashMatch : DetectionMethod.MetadataRule,
                     EvidenceSource = lookalike.EvidenceSource,
@@ -974,7 +986,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     TechnicalExplanation = lookalike.Explanation,
                     WhyItMatters = isAuthentic
                         ? "Mod file was renamed by user, but cryptographic hash confirms exact authentic release."
-                        : "Potentially spoofed filename or duplicate mod ID masking custom or unlisted mod bytecode.",
+                        : lookalike.RuleId.Equals("MOD-DUPLICATE-ID", StringComparison.OrdinalIgnoreCase)
+                            ? "Duplicate mod IDs are typically leftover older mod versions after updating."
+                            : "Potentially spoofed filename or duplicate mod ID masking custom or unlisted mod bytecode.",
                     AlternativeLegitimateExplanations = "User launcher sorting or local build numbering.",
                     Limitations = lookalike.Limitations,
                     RecommendedReview = "Verify official publisher repository and hashes."
@@ -2570,6 +2584,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 }
                 else if (string.Equals(hr.Source, "UsnJournal", StringComparison.OrdinalIgnoreCase) && !hr.HasAccessDenied && !string.IsNullOrWhiteSpace(hr.Description))
                 {
+                    bool isSecureWipe = hr.Description.Contains("secure-wipe deletion sequence", StringComparison.OrdinalIgnoreCase);
                     bool isPfTamper = hr.Description.Contains("post-boot JAVA/JAVAW Prefetch tamper", StringComparison.OrdinalIgnoreCase);
                     bool isCheatMatch = hr.Description.Contains("matching known cheat", StringComparison.OrdinalIgnoreCase);
                     bool isInactiveOrReset = hr.Description.Contains("INACTIVE", StringComparison.OrdinalIgnoreCase) || hr.Description.Contains("post-boot", StringComparison.OrdinalIgnoreCase);
@@ -2579,40 +2594,50 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         : null;
                     report.Findings.Add(new FindingRecord
                     {
-                        RuleId = isPfTamper ? "ANTIFORENSIC-PREFETCH-USN-TAMPERED" : isInactiveOrReset ? "ANTIFORENSIC-USN-TAMPERED" : isScopedDeletion ? "HIST-USN-SCOPED-DELETION" : "HIST-USN-DELETION-TRACE",
-                        DetectionName = isPfTamper
-                            ? "Post-Boot JAVA/JAVAW Prefetch Tampering in USN Journal"
-                            : isInactiveOrReset
-                                ? "NTFS USN Journal Inactive or Reset Post-Boot"
-                                : isCheatMatch
-                                    ? "USN Journal Records Deletion of Cheat-Named File"
-                                    : isScopedDeletion
-                                        ? "USN Journal Records Recent Minecraft/Temp/Downloads Deletion or Truncation"
-                                        : "USN Journal Records Recent Mass Deletion Burst",
-                        FindingTitle = isPfTamper
-                            ? "JAVA/JAVAW Prefetch Tampered Post-Boot (USN)"
-                            : isInactiveOrReset
-                                ? "NTFS USN Journal Inactive or Reset Post-Boot"
-                                : isCheatMatch
-                                    ? "USN Journal Records Deletion of Cheat-Named File"
-                                    : isScopedDeletion
-                                        ? "Recent Deletion/Truncation in Minecraft/Temp/Downloads"
-                                        : "USN Journal Records Recent Mass Deletion Burst",
-                        Category = isCheatMatch || isScopedDeletion ? FindingCategory.FileDeletion : FindingCategory.RegistryArtifact,
-                        EvidenceCategory = isCheatMatch || isScopedDeletion ? EvidenceCategory.FileDeletion : EvidenceCategory.Historical,
-                        Classification = isCheatMatch ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.Suspicious,
-                        Severity = isCheatMatch ? Severity.Critical : (isPfTamper ? Severity.High : Severity.Medium),
+                        RuleId = isSecureWipe ? "HIST-USN-SECURE-WIPE" : isPfTamper ? "ANTIFORENSIC-PREFETCH-USN-TAMPERED" : isInactiveOrReset ? "HIST-USN-JOURNAL-RESET" : isScopedDeletion ? "HIST-USN-SCOPED-DELETION" : "HIST-USN-DELETION-TRACE",
+                        DetectionName = isSecureWipe
+                            ? "NTFS USN Secure-Wipe Sequence (Overwrite + Truncate/Rename -> Delete)"
+                            : isPfTamper
+                                ? "Post-Boot JAVA/JAVAW Prefetch Tampering in USN Journal"
+                                : isInactiveOrReset
+                                    ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                                    : isCheatMatch
+                                        ? "USN Journal Records Deletion of Cheat-Named File"
+                                        : isScopedDeletion
+                                            ? "USN Journal Records Recent Minecraft/Temp/Downloads Deletion or Truncation"
+                                            : "USN Journal Records Recent Mass Deletion Burst",
+                        FindingTitle = isSecureWipe
+                            ? "USN Secure-Wipe Self-Destruct Sequence"
+                            : isPfTamper
+                                ? "JAVA/JAVAW Prefetch Tampered Post-Boot (USN)"
+                                : isInactiveOrReset
+                                    ? "NTFS USN Journal Inactive or Reset Post-Boot"
+                                    : isCheatMatch
+                                        ? "USN Journal Records Deletion of Cheat-Named File"
+                                        : isScopedDeletion
+                                            ? "Recent Deletion/Truncation in Minecraft/Temp/Downloads"
+                                            : "USN Journal Records Recent Mass Deletion Burst",
+                        Category = isCheatMatch || isScopedDeletion || isSecureWipe ? FindingCategory.FileDeletion : FindingCategory.RegistryArtifact,
+                        EvidenceCategory = isCheatMatch || isScopedDeletion || isSecureWipe ? EvidenceCategory.FileDeletion : EvidenceCategory.Historical,
+                        Classification = isSecureWipe ? FindingClassification.StrongIndicator : (isCheatMatch ? FindingClassification.NeedsReview : FindingClassification.Suspicious),
+                        Severity = isSecureWipe ? Severity.Critical : (isCheatMatch ? Severity.High : (isPfTamper ? Severity.High : Severity.Medium)),
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.High,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceTier = (isSecureWipe || isPfTamper || isInactiveOrReset || isScopedDeletion)
+                            ? EvidenceTier.AntiForensicAnomaly
+                            : EvidenceTier.UnverifiedHistoricalLead,
+                        EvidenceTierExplicitlySet = true,
                         SoftwareState = SoftwareEvidenceState.SoftwarePresent,
                         EvidenceSource = "NTFS:UsnJournal",
                         FilePath = hr.Path,
                         ObservedTimestamp = obsTs,
                         IsInScanWindow = false,
                         Interpretation = hr.Description,
-                        WhyItMatters = isScopedDeletion
-                            ? "Catches renamed or randomized .jar/.dll/.exe/.log files removed or truncated inside game/staging directories even when filenames do not match known cheats."
+                        WhyItMatters = isSecureWipe
+                            ? "Overwriting and truncating/renaming a file before deleting it on the same FRN is a classic secure-wipe self-destruct signature."
+                            : isScopedDeletion
+                                ? "Catches renamed or randomized .jar/.dll/.exe/.log files removed or truncated inside game/staging directories even when filenames do not match known cheats."
                             : "NTFS USN Journal retains low-level filesystem change history even after files are deleted or emptied from the Recycle Bin.",
                         AlternativeLegitimateExplanations = isInactiveOrReset
                             ? "Custom Windows storage policy or clean re-provisioning."
@@ -2852,7 +2877,98 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             return results;
         });
 
-        await Task.WhenAll(regTask, usbTask, browserTask, fileTask, svcTask, antiTask, dnsTask, altTask, ntfsDeepTask, platformTask);
+        // v5.0.0: Parallel deep collectors (SessionLogCorrelator, HotSpot Metaspace/CoW, VSS, Raw $MFT, Amcache, SRUM, Surviving Artifacts)
+        var sessionLogTask = Task.Run(() =>
+        {
+            var sw = Stopwatch.StartNew();
+            var f = new List<FindingRecord>();
+            var logs = SessionLogCorrelator.ScanInstances(report.MinecraftInstallations, f);
+            sw.Stop();
+            return (Logs: logs, Findings: f, Elapsed: sw.Elapsed);
+        });
+
+        var metaspaceTask = Task.Run(() =>
+        {
+            var audits = new List<MetaspaceProcessAuditRecord>();
+            var f = new List<FindingRecord>();
+            if (!OperatingSystem.IsWindows() || preScannedProcesses == null)
+                return (Audits: audits, Findings: f, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            foreach (var proc in preScannedProcesses.Where(p => p.IsGameProcess))
+            {
+                var openSet = new HashSet<string>(proc.OpenHandleJarPaths ?? Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                audits.Add(HotSpotMetaspaceScanner.AuditLiveJavaProcess(proc, verifiedDiskInternalClasses, openSet, f));
+            }
+            sw.Stop();
+            return (Audits: audits, Findings: f, Elapsed: sw.Elapsed);
+        });
+
+        var vssTask = Task.Run(() =>
+        {
+            var recs = new List<RecoveredDeletedArtifactRecord>();
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Recs: recs, Findings: f, Lims: lims, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            recs = VssSnapshotInspector.InspectExistingSnapshots(minecraftRootsForBrowser, knownLiveTargetPaths, f, lims);
+            sw.Stop();
+            return (Skipped: false, Recs: recs, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        var mftTask = Task.Run(() =>
+        {
+            var recs = new List<RecoveredDeletedArtifactRecord>();
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Recs: recs, Findings: f, Lims: lims, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            recs = RawMftScanner.ScanVolumesForDeletedArtifacts(minecraftRootsForBrowser, f, lims);
+            sw.Stop();
+            return (Skipped: false, Recs: recs, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        var amcacheTask = Task.Run(() =>
+        {
+            var recs = new List<AmcacheEntryRecord>();
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Recs: recs, Findings: f, Lims: lims, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            recs = AmcacheParser.CollectAndEvaluate(f, lims);
+            sw.Stop();
+            return (Skipped: false, Recs: recs, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        var srumTask = Task.Run(() =>
+        {
+            var recs = new List<SrumEntryRecord>();
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Recs: recs, Findings: f, Lims: lims, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            recs = SrumParser.CollectAndEvaluate(f, lims, latestJavawStartUtc);
+            sw.Stop();
+            return (Skipped: false, Recs: recs, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        var survivingTask = Task.Run(() =>
+        {
+            var f = new List<FindingRecord>();
+            var lims = new List<string>();
+            if (!OperatingSystem.IsWindows())
+                return (Skipped: true, Findings: f, Lims: lims, Elapsed: TimeSpan.Zero);
+            var sw = Stopwatch.StartNew();
+            SurvivingArtifactsScanner.CollectAll(f, lims);
+            sw.Stop();
+            return (Skipped: false, Findings: f, Lims: lims, Elapsed: sw.Elapsed);
+        });
+
+        await Task.WhenAll(regTask, usbTask, browserTask, fileTask, svcTask, antiTask, dnsTask, altTask, ntfsDeepTask, platformTask,
+            sessionLogTask, metaspaceTask, vssTask, mftTask, amcacheTask, srumTask, survivingTask);
 
         // Merge collector results deterministically on the coordinator thread.
         var regRes = regTask.Result;
@@ -3173,6 +3289,125 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             });
         }
 
+        // v5.0.0: Merge unified deep collectors deterministically
+        var slRes = sessionLogTask.Result;
+        report.SessionLogCorrelations.AddRange(slRes.Logs);
+        report.Findings.AddRange(slRes.Findings);
+        outcomes.Add(CollectionOutcome.Succeeded("SessionLogCorrelator", slRes.Logs.Count, slRes.Elapsed));
+        report.DiagnosticChecks.Add(new DiagnosticCheckItem
+        {
+            CheckId = "CHK-SESSION-LOGS",
+            CheckName = "Compressed Session Logs (.log.gz + latest.log)",
+            Source = "SessionLogCorrelator",
+            Status = slRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+            Reason = $"Parsed {slRes.Logs.Count} Minecraft session log(s) ({slRes.Findings.Count} finding(s))."
+        });
+
+        var msRes = metaspaceTask.Result;
+        report.MetaspaceAudits.AddRange(msRes.Audits);
+        report.Findings.AddRange(msRes.Findings);
+        if (msRes.Audits.Count > 0)
+        {
+            outcomes.Add(CollectionOutcome.Succeeded("HotSpotMetaspaceScanner", msRes.Audits.Sum(a => a.TotalClassesEnumerated), msRes.Elapsed));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-HOTSPOT-METASPACE",
+                CheckName = "Live HotSpot Metaspace (gHotSpotVMStructs) & CoW .text",
+                Source = "HotSpotMetaspaceScanner",
+                Status = msRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = string.Join("; ", msRes.Audits.Select(a => $"PID {a.ProcessId}: {a.Status} ({a.TotalClassesEnumerated} classes, {a.OrphanGameClasses.Count} unverified)"))
+            });
+        }
+
+        var vssRes = vssTask.Result;
+        if (!vssRes.Skipped)
+        {
+            report.RecoveredArtifacts.AddRange(vssRes.Recs);
+            report.Findings.AddRange(vssRes.Findings);
+            foreach (var lim in vssRes.Lims)
+                if (!report.TechnicalLimitations.Contains(lim)) report.TechnicalLimitations.Add(lim);
+            outcomes.Add(CollectionOutcome.Succeeded("VssSnapshotInspector", vssRes.Recs.Count, vssRes.Elapsed, vssRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-VSS-RECOVERY",
+                CheckName = "Volume Shadow Copy Read-Only Recovery",
+                Source = "VssSnapshotInspector",
+                Status = vssRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Recovered/inspected {vssRes.Recs.Count} snapshot artifact(s)" + (vssRes.Lims.Count > 0 ? $" ({vssRes.Lims.Count} note(s))" : ".")
+            });
+        }
+
+        var mftRes = mftTask.Result;
+        if (!mftRes.Skipped)
+        {
+            report.RecoveredArtifacts.AddRange(mftRes.Recs);
+            report.Findings.AddRange(mftRes.Findings);
+            foreach (var lim in mftRes.Lims)
+                if (!report.TechnicalLimitations.Contains(lim)) report.TechnicalLimitations.Add(lim);
+            outcomes.Add(CollectionOutcome.Succeeded("RawMftScanner", mftRes.Recs.Count, mftRes.Elapsed, mftRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-RAW-MFT",
+                CheckName = "Raw NTFS $MFT & TRIM-Aware Recovery",
+                Source = "RawMftScanner",
+                Status = mftRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Inspected deleted $MFT records ({mftRes.Recs.Count} candidate(s))" + (mftRes.Lims.Count > 0 ? $" ({mftRes.Lims.Count} note(s))" : ".")
+            });
+        }
+
+        var amcRes = amcacheTask.Result;
+        if (!amcRes.Skipped)
+        {
+            report.AmcacheEntries.AddRange(amcRes.Recs);
+            report.Findings.AddRange(amcRes.Findings);
+            foreach (var lim in amcRes.Lims)
+                if (!report.TechnicalLimitations.Contains(lim)) report.TechnicalLimitations.Add(lim);
+            outcomes.Add(CollectionOutcome.Succeeded("AmcacheParser", amcRes.Recs.Count, amcRes.Elapsed, amcRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-AMCACHE-REGF",
+                CheckName = "Amcache.hve Structured Regf & SHA-1 Audit",
+                Source = "AmcacheParser",
+                Status = amcRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Parsed {amcRes.Recs.Count} Amcache entry/entries ({amcRes.Findings.Count} finding(s))."
+            });
+        }
+
+        var srumRes = srumTask.Result;
+        if (!srumRes.Skipped)
+        {
+            report.SrumEntries.AddRange(srumRes.Recs);
+            report.Findings.AddRange(srumRes.Findings);
+            foreach (var lim in srumRes.Lims)
+                if (!report.TechnicalLimitations.Contains(lim)) report.TechnicalLimitations.Add(lim);
+            outcomes.Add(CollectionOutcome.Succeeded("SrumParser", srumRes.Recs.Count, srumRes.Elapsed, srumRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-SRUM-DB",
+                CheckName = "SRUM Execution & Network Telemetry (SRUDB.dat)",
+                Source = "SrumParser",
+                Status = srumRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Parsed {srumRes.Recs.Count} relevant SRUM row(s) ({srumRes.Findings.Count} finding(s))."
+            });
+        }
+
+        var survRes = survivingTask.Result;
+        if (!survRes.Skipped)
+        {
+            report.Findings.AddRange(survRes.Findings);
+            foreach (var lim in survRes.Lims)
+                if (!report.TechnicalLimitations.Contains(lim)) report.TechnicalLimitations.Add(lim);
+            outcomes.Add(CollectionOutcome.Succeeded("SurvivingArtifactsScanner", survRes.Findings.Count, survRes.Elapsed, survRes.Lims));
+            report.DiagnosticChecks.Add(new DiagnosticCheckItem
+            {
+                CheckId = "CHK-SURVIVING-ARTIFACTS",
+                CheckName = "ActivitiesCache, WER Crash Modules & Search Index",
+                Source = "SurvivingArtifactsScanner",
+                Status = survRes.Findings.Count > 0 ? CheckStatus.FLAGGED : CheckStatus.PASSED,
+                Reason = $"Completed surviving-artifact sweep ({survRes.Findings.Count} finding(s))."
+            });
+        }
+
         // Workstream A (F-001, F-002, F-003, F-014, F-015, F-016):
         // Attach observations, collection outcomes, and build in-memory Evidence Graph
         update.PercentComplete = 98;
@@ -3297,6 +3532,23 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         // v3.3.2: Smart escalation & session-log cross-check for deleted Prefetch/USN mod JARs and Temp DLLs.
         EvaluateAndEmitPrefetchDeletedTargets(report, pendingPrefetchDeletedRecords, usnDeletedEvents, latestJavawStartUtc);
+
+        // v5.0.0: Enrich deleted mod JAR findings with multi-session .log.gz corroboration notes
+        if (report.SessionLogCorrelations.Count > 0)
+        {
+            foreach (var f in report.Findings.Where(x =>
+                x.RuleId is "EXEC-PREFETCH-DELETED-TARGET" or "RECOVERED-MFT-METADATA-ONLY" &&
+                !string.IsNullOrWhiteSpace(x.FilePath) &&
+                x.FilePath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)))
+            {
+                string corr = SessionLogCorrelator.CorrelateDeletedJarToSessions(f.FilePath!, f.ObservedTimestamp, report.SessionLogCorrelations);
+                if (!string.IsNullOrWhiteSpace(corr) && !f.Interpretation.Contains(corr, StringComparison.OrdinalIgnoreCase))
+                    f.Interpretation += $" • Session log cross-check: {corr}";
+            }
+        }
+
+        // v5.0.0: Systemic Authenticode publisher gate, Audit/SS Utility tagging, and temp-installer hygiene pass
+        ApplySystemicFalsePositiveHygienePass(report, latestJavawStartUtc);
 
         // Conclude and seal report
         stopwatch.Stop();
@@ -3699,6 +3951,90 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         if (!highTrustMod && meta.BytecodeAnalysis != null)
         {
+            foreach (var hit in meta.BytecodeAnalysis.SingleFeatureRuleHits)
+            {
+                bool isVerifiedCheat = hit.RuleId is "MOD-SINGLE-FEATURE-REACH" or "MOD-SINGLE-FEATURE-TIMER-SPEED" or
+                    "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER";
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = hit.RuleId,
+                    DetectionName = $"Single-Feature Cheat Bytecode ({hit.Category}): {modItem.Name}",
+                    FindingTitle = $"{hit.Category} Pattern: {modItem.Name}",
+                    Category = FindingCategory.ModIntegrity,
+                    EvidenceCategory = EvidenceCategory.ModIntegrity,
+                    Classification = isVerifiedCheat ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
+                    Severity = hit.Severity,
+                    EvidenceStrength = EvidenceStrength.Strong,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.BytecodeStructure,
+                    EvidenceTier = EvidenceTier.VerifiedProof,
+                    EvidenceTierExplicitlySet = true,
+                    EvidenceBasis = "Verified Proof — unverified JAR JVM instruction/annotation bytecode match (dual Intermediary + Mojmap rule).",
+                    SoftwareState = SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                    EvidenceSource = "StaticBytecodeAnalyzer:DualMapping",
+                    MinecraftInstanceId = instanceId,
+                    MinecraftInstanceName = instanceName,
+                    FilePath = jarPath,
+                    FileSha256 = hashResult.Sha256,
+                    FileSizeBytes = hashResult.FileSizeBytes,
+                    Interpretation = $"Unverified mod '{modItem.FileName}' matched dual-mapping bytecode rule [{hit.Category}]: {hit.EvidenceDetail}",
+                    WhyItMatters = "Standalone single-feature Fabric/Forge/NeoForge cheat JARs bypass name/hash blacklists but must still patch targeted Minecraft methods/fields.",
+                    AlternativeLegitimateExplanations = "Unlisted custom/private developer mod modifying the exact same Minecraft combat/render internals.",
+                    WhatIsProven = $"Exact bytecode/annotation pattern matched: {hit.EvidenceDetail}",
+                    WhatIsNotProven = "Does not establish in-match activation without session/server telemetry."
+                });
+            }
+
+            if (meta.HighEntropyUnreferencedAssets.Count > 0)
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "MOD-HIGH-ENTROPY-PADDING",
+                    DetectionName = $"Unreferenced High-Entropy Asset Blob(s): {modItem.Name}",
+                    FindingTitle = $"High-Entropy Unreferenced Blob: {modItem.Name}",
+                    Category = FindingCategory.ModIntegrity,
+                    EvidenceCategory = EvidenceCategory.ModIntegrity,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.BytecodeStructure,
+                    EvidenceTier = EvidenceTier.ContextualReview,
+                    EvidenceTierExplicitlySet = true,
+                    EvidenceSource = "SafeArchiveInspector:Entropy",
+                    MinecraftInstanceId = instanceId,
+                    MinecraftInstanceName = instanceName,
+                    FilePath = jarPath,
+                    FileSha256 = hashResult.Sha256,
+                    Interpretation = $"Unverified JAR contains unreferenced high-entropy (>=7.90) binary asset(s): {string.Join(", ", meta.HighEntropyUnreferencedAssets)}."
+                });
+            }
+
+            if (meta.HasDualModAndMainEntrypoint)
+            {
+                report.Findings.Add(new FindingRecord
+                {
+                    RuleId = "MOD-DUAL-ENTRYPOINT",
+                    DetectionName = $"Dual Mod + Main/Agent Entrypoint: {modItem.Name}",
+                    FindingTitle = $"Dual Mod & Main/Agent Entrypoint: {modItem.Name}",
+                    Category = FindingCategory.ModIntegrity,
+                    EvidenceCategory = EvidenceCategory.ModIntegrity,
+                    Classification = FindingClassification.Suspicious,
+                    Severity = Severity.Medium,
+                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Confidence = ConfidenceLevel.High,
+                    DetectionMethod = DetectionMethod.MetadataRule,
+                    EvidenceTier = EvidenceTier.ContextualReview,
+                    EvidenceTierExplicitlySet = true,
+                    EvidenceSource = "SafeArchiveInspector:Manifest",
+                    MinecraftInstanceId = instanceId,
+                    MinecraftInstanceName = instanceName,
+                    FilePath = jarPath,
+                    FileSha256 = hashResult.Sha256,
+                    Interpretation = $"Unverified {meta.Loader} mod JAR also declares standalone Main-Class/Premain-Class/Agent-Class in META-INF/MANIFEST.MF."
+                });
+            }
+
             string? behavioralCombatFlag = meta.BytecodeAnalysis.SecurityFlags
                 .FirstOrDefault(f => f.Contains("Behavioral combat/evasion + obfuscation", StringComparison.OrdinalIgnoreCase));
             bool hasInvisibleAntiAudit = meta.BytecodeAnalysis.InvisibleClassCount >= 2;
@@ -4852,6 +5188,106 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
     ///   (a) USN Journal delete/overwrite/truncate/rename within 60 min of scan or after javaw.exe started, OR
     ///   (b) Paired unknown deleted AppData\Local\Temp\*.dll from the same Prefetch/USN timeframe, OR
     ///   (c) Matching cheat artifact, overlapping Defender exclusion / Event 5007, core service restart, or log clear.
+    private static string CrossPlatformFileName(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return string.Empty;
+        int sep = path.LastIndexOfAny(new[] { '\\', '/' });
+        return sep >= 0 ? path[(sep + 1)..] : path;
+    }
+
+    private static string CrossPlatformFileNameWithoutExtension(string path)
+    {
+        string name = CrossPlatformFileName(path);
+        int dot = name.LastIndexOf('.');
+        return dot > 0 ? name[..dot] : name;
+    }
+
+    /// <summary>
+    /// Systemic post-correlation false-positive hygiene pass:
+    /// 1) Auto-downgrades validly Authenticode-signed trusted-publisher binaries (excluding BYOVD and explicit cheat/injection proof).
+    /// 2) Classifies known screenshare/audit tools as Informational ("Audit/SS Utility").
+    /// 3) Downgrades non-cheat ephemeral temp installers/updaters (.exe only, never .dll/.jar) executed outside a Minecraft session window.
+    /// </summary>
+    public static void ApplySystemicFalsePositiveHygienePass(
+        StandaloneReport report,
+        DateTimeOffset? latestJavawStartUtc = null)
+    {
+        if (report?.Findings == null || report.Findings.Count == 0)
+            return;
+
+        foreach (var f in report.Findings)
+        {
+            if (f == null) continue;
+            if (f.Classification == FindingClassification.Informational && f.Severity == Severity.Informational)
+                continue;
+
+            bool isProtectedCheatOrInjection =
+                f.RuleId is "CHEAT-BYTECODE-CLASS" or "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or
+                    "RECOVERED-VSS-CHEAT" or "RECOVERED-MFT-CHEAT" or "HIST-DEFENDER-EVENT-DETECTION" or
+                    "PROC-COW-TEXT-PATCH" or "HIST-USN-SECURE-WIPE" or "MOD-SINGLE-FEATURE-REACH" or
+                    "MOD-SINGLE-FEATURE-TIMER-SPEED" or "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER" or
+                    "MOD-EMBEDDED-EXECUTABLE" or "MOD-BEHAVIORAL-COMBAT-CLIENT" or "CHEAT-LOGGZ-HISTORY" or
+                    "CHEAT-LOG-LATEST-MATCH" or "MOD-ACTIVE-XRAY-RESOURCEPACK" or "HIST-AMCACHE-SHA1-VERIFIED" or
+                    "HIST-CI-HASH-MATCH" or "PROC-METASPACE-ORPHAN-CLASS" or "PROC-MANUAL-MAPPED-PE" or
+                    "PROC-ZEROED-PE-HEADER" or "PROC-UNBACKED-THREAD" or "PROC-INJECTED-JNI-DLL" or
+                    "PROC-OPENGL-RENDER-HOOK" or "PROC-HANDLE-STRIPPING" ||
+                f.RuleId.StartsWith("KERNEL-BYOVD", StringComparison.OrdinalIgnoreCase);
+
+            // 1. Authenticode trusted-publisher gate (including backstop on PEB-unlinked signed OS/GPU drivers; skips BYOVD & explicit proof).
+            if (!isProtectedCheatOrInjection)
+            {
+                if (AuthenticodeTrustValidator.TryDowngradeTrustedSignedBinaryFinding(f))
+                    continue;
+            }
+
+            bool isAntiForensicRule =
+                f.RuleId.StartsWith("ANTIFORENSIC-", StringComparison.OrdinalIgnoreCase) ||
+                f.RuleId is "HIST-USN-JOURNAL-RESET" or "HIST-SHIMCACHE-TAMPER" or "HIST-LOGGZ-GAP" or "KERNEL-DSE-DISABLED";
+
+            if (isProtectedCheatOrInjection || isAntiForensicRule)
+                continue;
+
+            // 2. Known screenshare / forensic audit utilities -> Informational ("Audit/SS Utility").
+            bool isAuditUtility =
+                (!string.IsNullOrWhiteSpace(f.FilePath) && CheatDetectionDatabase.IsKnownAuditOrSsTool(f.FilePath)) ||
+                (!string.IsNullOrWhiteSpace(f.FindingTitle) && CheatDetectionDatabase.IsKnownAuditOrSsTool(f.FindingTitle));
+            if (isAuditUtility)
+            {
+                f.Severity = Severity.Informational;
+                f.Classification = FindingClassification.Informational;
+                f.EvidenceTier = EvidenceTier.ContextualReview;
+                f.EvidenceTierExplicitlySet = true;
+                f.EvidenceBasis = "Audit/SS Utility — known screenshare or forensic diagnostic tool (excluded from cheat risk score).";
+                if (!f.DetectionName.Contains("Audit/SS Utility", StringComparison.OrdinalIgnoreCase))
+                    f.DetectionName = $"Audit/SS Utility: {f.DetectionName}";
+                continue;
+            }
+
+            // 3. Ephemeral temp installers/updaters (.exe only, never .dll/.jar, never cheat-matched, never within 2h of javaw start).
+            if (f.RuleId is "HIST-SRUM-DELETED-EXE" or "EXEC-PREFETCH-DELETED-TARGET" or "EXEC-BAM-CHEAT" or
+                    "EXEC-PCA-LOG-CHEAT" or "EXEC-AMCACHE-CHEAT" or "HIST-USN-DELETION-TRACE" &&
+                f.EvidenceTier != EvidenceTier.VerifiedProof &&
+                !string.IsNullOrWhiteSpace(f.FilePath) &&
+                f.FilePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                CheatDetectionDatabase.MatchFileName(f.FilePath) == null &&
+                CheatDetectionDatabase.IsTempInstallerOrUpdater(f.FilePath))
+            {
+                bool ranNearMcSession = latestJavawStartUtc.HasValue && f.ObservedTimestamp.HasValue &&
+                    Math.Abs((f.ObservedTimestamp.Value.ToUniversalTime() - latestJavawStartUtc.Value.ToUniversalTime()).TotalHours) <= 2.0;
+
+                if (!ranNearMcSession)
+                {
+                    f.Severity = Severity.Informational;
+                    f.Classification = FindingClassification.Informational;
+                    f.EvidenceTier = EvidenceTier.ContextualReview;
+                    f.EvidenceTierExplicitlySet = true;
+                    f.EvidenceBasis = "Informational — ephemeral temp installer/updater outside Minecraft session window with no cheat signature.";
+                    f.Interpretation = $"{f.Interpretation} [Auto-downgraded: ephemeral temp installer/updater outside MC session window.]";
+                }
+            }
+        }
+    }
+
     /// Also cross-checks deleted mods\*.jar (from Prefetch or USN) against the corresponding profile's latest.log / newest .log.gz.
     /// </summary>
     public static void EvaluateAndEmitPrefetchDeletedTargets(
@@ -4928,7 +5364,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
             foreach (string missingPath in missingPaths)
             {
-                string fileName = Path.GetFileName(missingPath);
+                string fileName = CrossPlatformFileName(missingPath);
                 bool isModJar = missingPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) &&
                                 missingPath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase);
                 bool isTempDll = missingPath.Contains(@"\appdata\local\temp\", StringComparison.OrdinalIgnoreCase) &&
@@ -4989,10 +5425,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                           (string.Equals(Path.GetFileName(f.FilePath), fileName, StringComparison.OrdinalIgnoreCase) ||
                            string.Equals(f.FilePath, missingPath, StringComparison.OrdinalIgnoreCase))) ||
                          (!string.IsNullOrEmpty(f.FindingTitle) &&
-                          System.Text.RegularExpressions.Regex.IsMatch(
-                              f.FindingTitle,
-                              $@"(?<![A-Za-z0-9_]){System.Text.RegularExpressions.Regex.Escape(fileName)}(?![A-Za-z0-9_])",
-                              System.Text.RegularExpressions.RegexOptions.IgnoreCase))));
+                          CheatDetectionDatabase.ContainsBoundedToken(f.FindingTitle, fileName))));
                 if (hasCheatMatch)
                     reasons.Add($"matches a known cheat indicator/artifact for '{fileName}'");
 
@@ -5150,7 +5583,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             // Guardrail #1: never escalate Modrinth/CurseForge hash-verified mods or known benign native wrappers
             if (modItem != null && modItem.Verified)
                 continue;
-            string modIdAndName = $"{modItem?.ModId} {modItem?.Name} {Path.GetFileName(jarPath)}".ToLowerInvariant();
+            string modIdAndName = $"{modItem?.ModId} {modItem?.Name} {CrossPlatformFileName(jarPath)}".ToLowerInvariant();
             if (benignNativeWrappers.Any(tok => modIdAndName.Contains(tok, StringComparison.Ordinal)))
                 continue;
 
@@ -5170,7 +5603,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 string dllPath = dllF.FilePath ?? string.Empty;
                 if (string.IsNullOrWhiteSpace(dllPath) || existingEscalations.Contains(dllPath))
                     continue;
-                string dllNameLower = Path.GetFileNameWithoutExtension(dllPath).ToLowerInvariant();
+                string dllNameLower = CrossPlatformFileNameWithoutExtension(dllPath).ToLowerInvariant();
                 if (benignNativeWrappers.Any(tok => dllNameLower.Contains(tok, StringComparison.Ordinal)))
                     continue;
 

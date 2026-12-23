@@ -84,7 +84,7 @@ public class StandaloneForensicTests : IDisposable
 
         var renamedFinding = findings.FirstOrDefault(f => f.RuleId == "MOD-RENAMED-GENUINE" || f.RuleId == "INFO-RENAMED-MOD");
         Assert.NotNull(renamedFinding);
-        Assert.Equal("Low", renamedFinding.Severity);
+        Assert.Equal("Informational", renamedFinding.Severity);
         Assert.Contains("renamed", renamedFinding.Explanation, StringComparison.OrdinalIgnoreCase);
         // Ensure no cheat accusations
         Assert.DoesNotContain("cheat", renamedFinding.Explanation, StringComparison.OrdinalIgnoreCase);

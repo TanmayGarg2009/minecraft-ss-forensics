@@ -91,8 +91,8 @@ public static class KnowledgeBaseLoader
         var asm = typeof(KnowledgeBaseLoader).Assembly;
         return new KnowledgeBaseBundle
         {
-            BundleVersion = "4.0.0",
-            GeneratedAt = "2026-12-20",
+            BundleVersion = "5.0.0",
+            GeneratedAt = "2026-12-23",
             Bypasses = LoadJsonResource<BypassKnowledgeBaseDocument>(asm, "kb.bypasses.json") ?? new(),
             Cheats = LoadJsonResource<CheatsKnowledgeBaseDocument>(asm, "kb.cheats.json") ?? new(),
             OsGuides = LoadJsonResource<OsGuidesKnowledgeBaseDocument>(asm, "kb.os-guides.json") ?? new(),

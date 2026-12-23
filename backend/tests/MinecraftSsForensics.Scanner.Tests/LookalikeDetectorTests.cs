@@ -118,6 +118,6 @@ public class LookalikeDetectorTests
 
         Assert.Contains(findings, f => f.RuleId == "MOD-RENAMED-GENUINE");
         var finding = findings.First(f => f.RuleId == "MOD-RENAMED-GENUINE");
-        Assert.Equal("Low", finding.Severity);
+        Assert.Equal("Informational", finding.Severity);
     }
 }

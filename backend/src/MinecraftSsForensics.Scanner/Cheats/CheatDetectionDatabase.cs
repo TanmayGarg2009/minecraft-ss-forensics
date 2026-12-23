@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Text.RegularExpressions;
 using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.Cheats;
@@ -447,39 +446,287 @@ public static class CheatDetectionDatabase
     }
 
     /// <summary>
-    /// Match an archive or executable filename against known cheat signatures with strict word boundary handling.
+    /// Short or generic English/brand words that frequently appear in benign software or dev packages.
+    /// These ONLY trigger cheat matching when the path also carries Minecraft/mod context or a compound cheat token.
+    /// </summary>
+    public static readonly HashSet<string> GenericAmbiguousCheatWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "echo", "onyx", "rise", "flux", "drip", "raven", "nova", "aura",
+        "vape", "future", "impact", "meteor", "dream", "argon", "krypton",
+        "asteria", "boze", "mio", "entropy", "mirai", "kura", "opai", "marlow",
+        "moonlight", "phantom", "whiteout", "catlean", "novoline"
+    };
+
+    private static readonly HashSet<string> CompoundCheatQualifiers = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "client", "loader", "injector", "inject", "hack", "cheat", "bypass",
+        "autoclicker", "clicker", "macro", "helper", "ghost", "lite", "v4", "v3", "v2", "crack"
+    };
+
+    private static readonly HashSet<string> UnambiguousStandaloneExeStems = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "doomsday", "prestige", "psaclient", "vape", "vapelite", "vape_v4", "vape-loader", "kangaroo",
+        "drip", "driplite", "slinky", "slinky_library", "slinkyhook", "itami", "koid", "whiteout",
+        "novoware", "shadowclicker", "opautoclicker", "gsautoclicker", "vroomclicker", "mangoclicker",
+        "foxclicker", "cocaineclicker", "axenta", "vegaclicker", "wokclicker", "dopeclicker", "198macros"
+    };
+
+    private static readonly HashSet<string> KnownAuditToolTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "journalparser", "bamparser", "ocean", "sstool", "minecraftssforensics", "meowmodanalyzer",
+        "systeminformer", "processhacker", "winprefetchview", "browsinghistoryview", "usnjournalparser",
+        "echoac", "echo-ac", "echo_ac", "ss-tool", "ss_tool"
+    };
+
+    private static readonly HashSet<string> TempInstallerTokens = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "setup", "installer", "install", "update", "updater", "squirrel", "nsis",
+        "msiexec", "bootstrapper", "unins000", "uninstall", "vc_redist", "vcredist", "webview2"
+    };
+
+    /// <summary>
+    /// Deterministically tokenizes a filename stem on separators ('-', '_', '.', ' ', '(', ')', '[', ']', '/', '\')
+    /// into lowercase tokens without using regular expressions.
+    /// </summary>
+    public static List<string> TokenizeFileNameStem(string? fileNameOrStem)
+    {
+        var tokens = new List<string>();
+        if (string.IsNullOrWhiteSpace(fileNameOrStem)) return tokens;
+
+        int start = -1;
+        for (int i = 0; i <= fileNameOrStem.Length; i++)
+        {
+            bool isSep = i == fileNameOrStem.Length || IsTokenSeparator(fileNameOrStem[i]);
+            if (!isSep && start < 0)
+            {
+                start = i;
+            }
+            else if (isSep && start >= 0)
+            {
+                int len = i - start;
+                if (len > 0)
+                    tokens.Add(fileNameOrStem.Substring(start, len).ToLowerInvariant());
+                start = -1;
+            }
+        }
+        return tokens;
+    }
+
+    private static bool IsTokenSeparator(char c) =>
+        c is '-' or '_' or '.' or ' ' or '(' or ')' or '[' or ']' or '/' or '\\' or ':' or ';' or ',' or '+' or '!' or '@';
+
+    /// <summary>
+    /// Zero-regex case-insensitive ASCII boundary check verifying neither adjacent character is alphanumeric.
+    /// </summary>
+    public static bool ContainsBoundedToken(ReadOnlySpan<char> text, ReadOnlySpan<char> token)
+    {
+        if (token.IsEmpty || text.Length < token.Length) return false;
+        int searchFrom = 0;
+        while (searchFrom <= text.Length - token.Length)
+        {
+            int rel = text[searchFrom..].IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (rel < 0) return false;
+            int idx = searchFrom + rel;
+            bool leftOk = idx == 0 || !char.IsAsciiLetterOrDigit(text[idx - 1]);
+            int after = idx + token.Length;
+            bool rightOk = after >= text.Length || !char.IsAsciiLetterOrDigit(text[after]);
+            if (leftOk && rightOk) return true;
+            searchFrom = idx + 1;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Deterministic wildcard matcher supporting '*' without regular expressions.
+    /// </summary>
+    public static bool MatchesSimpleWildcard(ReadOnlySpan<char> text, ReadOnlySpan<char> pattern)
+    {
+        int t = 0, p = 0, starIdx = -1, matchIdx = 0;
+        while (t < text.Length)
+        {
+            if (p < pattern.Length && char.ToLowerInvariant(pattern[p]) == char.ToLowerInvariant(text[t]))
+            {
+                t++; p++;
+            }
+            else if (p < pattern.Length && pattern[p] == '*')
+            {
+                starIdx = p++;
+                matchIdx = t;
+            }
+            else if (starIdx != -1)
+            {
+                p = starIdx + 1;
+                t = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        while (p < pattern.Length && pattern[p] == '*') p++;
+        return p == pattern.Length;
+    }
+
+    /// <summary>
+    /// Returns true when a file path or filename carries Minecraft/mod/launcher context.
+    /// </summary>
+    public static bool HasMinecraftOrModContext(string? pathOrFileName)
+    {
+        if (string.IsNullOrWhiteSpace(pathOrFileName)) return false;
+        string p = pathOrFileName.ToLowerInvariant().Replace('/', '\\');
+        if (p.EndsWith(".jar", StringComparison.Ordinal)) return true;
+        return p.Contains(@"\mods\", StringComparison.Ordinal) ||
+               p.Contains(@"\.minecraft\", StringComparison.Ordinal) ||
+               p.Contains(@"\.sklauncher\", StringComparison.Ordinal) ||
+               p.Contains(@"\modrinthapp\", StringComparison.Ordinal) ||
+               p.Contains(@"\prismlauncher\", StringComparison.Ordinal) ||
+               p.Contains(@"\multimc\", StringComparison.Ordinal) ||
+               p.Contains(@"\lunarclient\", StringComparison.Ordinal) ||
+               p.Contains(@"\badlion\", StringComparison.Ordinal) ||
+               p.Contains(@"\feather\", StringComparison.Ordinal) ||
+               p.Contains(@"\atlauncher\", StringComparison.Ordinal) ||
+               p.Contains("javaw", StringComparison.Ordinal) ||
+               p.Contains("minecraft", StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Identifies known screenshare/forensic audit tools so they are classified as Informational ("Audit/SS Utility").
+    /// </summary>
+    public static bool IsKnownAuditOrSsTool(string? pathOrName)
+    {
+        if (string.IsNullOrWhiteSpace(pathOrName)) return false;
+        string lower = pathOrName.ToLowerInvariant();
+        if (lower.Contains("journal parser", StringComparison.Ordinal) ||
+            lower.Contains("bam parser", StringComparison.Ordinal) ||
+            lower.Contains("minecraft ss forensics", StringComparison.Ordinal) ||
+            lower.Contains("minecraftssforensics", StringComparison.Ordinal) ||
+            lower.Contains("meowmodanalyzer", StringComparison.Ordinal) ||
+            lower.Contains("sstool", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string leaf = ExtractLeafName(lower);
+        string stem = StripLastExtension(leaf);
+        foreach (string t in TokenizeFileNameStem(stem))
+        {
+            if (KnownAuditToolTokens.Contains(t))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Identifies likely ephemeral temp installers/updaters (never overrides explicit cheat hashes or signatures).
+    /// </summary>
+    public static bool IsTempInstallerOrUpdater(string? pathOrName)
+    {
+        if (string.IsNullOrWhiteSpace(pathOrName)) return false;
+        string lower = pathOrName.ToLowerInvariant().Replace('/', '\\');
+        bool inTemp = lower.Contains(@"\appdata\local\temp\", StringComparison.Ordinal) ||
+                      lower.Contains(@"\windows\temp\", StringComparison.Ordinal);
+        string leaf = ExtractLeafName(lower);
+        string stem = StripLastExtension(leaf);
+        bool hasInstallerToken = false;
+        foreach (string t in TokenizeFileNameStem(stem))
+        {
+            if (TempInstallerTokens.Contains(t))
+            {
+                hasInstallerToken = true;
+                break;
+            }
+        }
+        if (!hasInstallerToken && !HasMinecraftOrModContext(lower) &&
+            (leaf.EndsWith(".exe", StringComparison.Ordinal) || inTemp))
+        {
+            hasInstallerToken =
+                stem.EndsWith("setup", StringComparison.Ordinal) ||
+                stem.EndsWith("installer", StringComparison.Ordinal) ||
+                stem.EndsWith("updater", StringComparison.Ordinal) ||
+                stem.EndsWith("bootstrapper", StringComparison.Ordinal) ||
+                stem.EndsWith("uninstall", StringComparison.Ordinal);
+        }
+        return hasInstallerToken || (inTemp && !HasMinecraftOrModContext(lower));
+    }
+
+    private static string ExtractLeafName(string path)
+    {
+        int sep = path.LastIndexOfAny(new[] { '\\', '/' });
+        return sep >= 0 ? path[(sep + 1)..] : path;
+    }
+
+    private static string StripLastExtension(string leaf)
+    {
+        int dot = leaf.LastIndexOf('.');
+        return dot > 0 ? leaf[..dot] : leaf;
+    }
+
+    /// <summary>
+    /// Zero-regex, boundary- and context-aware filename/path matcher.
+    /// Exact/compound cheat identifiers match on filename tokens anywhere; short/generic words
+    /// (echo, onyx, rise, flux, drip, raven, nova, aura, vape, future, impact, meteor) ONLY trigger
+    /// with Minecraft/mod context or a compound cheat qualifier token (e.g., loader/client/injector).
     /// </summary>
     public static CheatSignature? MatchFileName(string fileName)
     {
         if (string.IsNullOrWhiteSpace(fileName)) return null;
         string normalized = NormalizeUnicodeEvasion(fileName);
-        string clean = Path.GetFileName(normalized).ToLowerInvariant();
-        string nameWithoutExt = Path.GetFileNameWithoutExtension(clean);
+        if (IsKnownAuditOrSsTool(normalized)) return null;
+
+        string clean = ExtractLeafName(normalized).ToLowerInvariant();
+        string nameWithoutExt = StripLastExtension(clean);
+        var tokens = TokenizeFileNameStem(nameWithoutExt);
+        if (tokens.Count == 0) return null;
+
+        bool hasMcContext = HasMinecraftOrModContext(normalized);
+        bool hasQualifier = tokens.Any(t => CompoundCheatQualifiers.Contains(t));
+        bool isExeOrDll = clean.EndsWith(".exe", StringComparison.Ordinal) || clean.EndsWith(".dll", StringComparison.Ordinal);
 
         foreach (var sig in Signatures)
         {
             foreach (var k in sig.KnownFileNames)
             {
-                if (clean.Equals(k, StringComparison.OrdinalIgnoreCase))
+                string kLower = k.ToLowerInvariant();
+                string kStem = StripLastExtension(kLower.Replace("*", ""));
+                if (string.IsNullOrEmpty(kStem)) continue;
+
+                bool isAmbiguous = GenericAmbiguousCheatWords.Contains(kStem);
+                bool allowUnscopedExact = isExeOrDll && UnambiguousStandaloneExeStems.Contains(kStem) &&
+                                          !kStem.Equals("echo", StringComparison.Ordinal) &&
+                                          !kStem.Equals("onyx", StringComparison.Ordinal) &&
+                                          !kStem.Equals("rise", StringComparison.Ordinal) &&
+                                          !kStem.Equals("flux", StringComparison.Ordinal) &&
+                                          !kStem.Equals("raven", StringComparison.Ordinal) &&
+                                          !kStem.Equals("nova", StringComparison.Ordinal) &&
+                                          !kStem.Equals("aura", StringComparison.Ordinal) &&
+                                          !kStem.Equals("future", StringComparison.Ordinal) &&
+                                          !kStem.Equals("impact", StringComparison.Ordinal) &&
+                                          !kStem.Equals("meteor", StringComparison.Ordinal);
+
+                // Gate ambiguous short words unless MC/mod context, compound qualifier, or explicit unambiguous standalone client exe
+                if (isAmbiguous && !hasMcContext && !hasQualifier && !allowUnscopedExact)
+                    continue;
+
+                if (clean.Equals(kLower, StringComparison.Ordinal))
                     return sig;
 
-                if (k.Contains('*'))
+                if (kLower.Contains('*') && MatchesSimpleWildcard(clean, kLower))
                 {
-                    string pattern = "^" + Regex.Escape(k).Replace("\\*", ".*") + "$";
-                    if (Regex.IsMatch(clean, pattern, RegexOptions.IgnoreCase))
+                    if (!isAmbiguous || hasMcContext || hasQualifier || allowUnscopedExact)
                         return sig;
                 }
 
-                string kStem = Path.GetFileNameWithoutExtension(k.Replace("*", "")).ToLowerInvariant();
-                if (string.IsNullOrEmpty(kStem)) continue;
-
-                if (nameWithoutExt.Equals(kStem, StringComparison.OrdinalIgnoreCase))
+                // Exact stem match or exact token match (zero substring false positives!)
+                if (nameWithoutExt.Equals(kStem, StringComparison.Ordinal))
                     return sig;
 
-                if (nameWithoutExt.StartsWith(kStem + "-", StringComparison.OrdinalIgnoreCase) ||
-                    nameWithoutExt.StartsWith(kStem + "_", StringComparison.OrdinalIgnoreCase) ||
-                    nameWithoutExt.StartsWith(kStem + "client", StringComparison.OrdinalIgnoreCase) ||
-                    nameWithoutExt.StartsWith(kStem + "v", StringComparison.OrdinalIgnoreCase))
+                if (tokens.Contains(kStem, StringComparer.Ordinal))
+                    return sig;
+
+                if (!isAmbiguous &&
+                    (nameWithoutExt.StartsWith(kStem + "-", StringComparison.Ordinal) ||
+                     nameWithoutExt.StartsWith(kStem + "_", StringComparison.Ordinal) ||
+                     nameWithoutExt.StartsWith(kStem + "client", StringComparison.Ordinal)))
                 {
                     return sig;
                 }

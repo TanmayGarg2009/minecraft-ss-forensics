@@ -84,6 +84,13 @@ public class StandaloneReport
     // 18b2. Discovered Minecraft accounts (usernames/UUIDs/types/launchers only; zero tokens)
     public List<AltAccountRecord> AltAccounts { get; set; } = new();
 
+    // 18b3. v5.0.0 Deep Evidence Sections (strictly additive schema fields)
+    public List<SessionLogSummaryRecord> SessionLogCorrelations { get; set; } = new();
+    public List<MetaspaceProcessAuditRecord> MetaspaceAudits { get; set; } = new();
+    public List<RecoveredDeletedArtifactRecord> RecoveredArtifacts { get; set; } = new();
+    public List<AmcacheEntryRecord> AmcacheEntries { get; set; } = new();
+    public List<SrumEntryRecord> SrumEntries { get; set; } = new();
+
     // 18c. Correlated software assessments
     public List<CorrelatedSoftwareAssessment> CorrelatedAssessments { get; set; } = new();
 
@@ -158,6 +165,25 @@ public class StandaloneReport
         SummaryCounts.VerifiedMods = ModInventory.Count(m => m.Verified);
         SummaryCounts.UnverifiedMods = ModInventory.Count(m => !m.Verified);
         SummaryCounts.ProhibitedMods = ModInventory.Count(m => m.GameplayPolicy != null && m.GameplayPolicy.StartsWith("PROHIBITED", StringComparison.OrdinalIgnoreCase));
+
+        DateTimeOffset refNow = ScanStartedAt != default ? ScanStartedAt : DateTimeOffset.UtcNow;
+        DateTimeOffset? javawStart = RunningProcesses
+            .Where(p => p.ProcessName.StartsWith("java", StringComparison.OrdinalIgnoreCase) && p.StartTime.HasValue)
+            .Select(p => (DateTimeOffset?)p.StartTime!.Value.ToUniversalTime())
+            .OrderByDescending(t => t)
+            .FirstOrDefault();
+
+        foreach (var f in Findings)
+        {
+            EvidenceTierClassifier.ApplyTierAndRecency(f, refNow, javawStart);
+        }
+
+        SummaryCounts.VerifiedProofFindings = Findings.Count(f => f.EvidenceTier == EvidenceTier.VerifiedProof);
+        SummaryCounts.HistoricalLeadFindings = Findings.Count(f => f.EvidenceTier == EvidenceTier.UnverifiedHistoricalLead);
+        SummaryCounts.AntiForensicAnomalyFindings = Findings.Count(f => f.EvidenceTier == EvidenceTier.AntiForensicAnomaly);
+        SummaryCounts.ContextualReviewFindings = Findings.Count(f => f.EvidenceTier == EvidenceTier.ContextualReview);
+        SummaryCounts.RecoveredDeletedCount = RecoveredArtifacts.Count;
+        SummaryCounts.MetaspaceOrphanClassCount = MetaspaceAudits.Sum(a => a.OrphanGameClasses.Count);
     }
 }
 
@@ -426,6 +452,14 @@ public class ReportSummaryCounts
     public int VerifiedMods { get; set; }
     public int UnverifiedMods { get; set; }
     public int ProhibitedMods { get; set; }
+
+    // v5.0.0 two-tier evidence & deep telemetry metrics
+    public int VerifiedProofFindings { get; set; }
+    public int HistoricalLeadFindings { get; set; }
+    public int AntiForensicAnomalyFindings { get; set; }
+    public int ContextualReviewFindings { get; set; }
+    public int RecoveredDeletedCount { get; set; }
+    public int MetaspaceOrphanClassCount { get; set; }
 }
 
 public class InvestigationVerdict

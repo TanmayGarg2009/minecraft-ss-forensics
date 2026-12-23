@@ -323,10 +323,9 @@ public class HistoricalEvidenceScanner
 
                                     if (suspiciousLoadedHit == null)
                                     {
-                                        var modCheat = CheatDetectionDatabase.MatchFileName(resolvedLoaded);
-                                        string? modInd = modCheat == null ? CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(resolvedLoaded) : null;
-                                        if (modCheat != null || modInd != null)
-                                            suspiciousLoadedHit = $"{resolvedLoaded} ({modCheat?.Name ?? modInd})";
+                                        string? matchedName = MatchPrefetchReferencedFileCheat(resolvedLoaded);
+                                        if (matchedName != null)
+                                            suspiciousLoadedHit = $"{resolvedLoaded} ({matchedName})";
                                     }
                                 }
                             }
@@ -489,7 +488,8 @@ public class HistoricalEvidenceScanner
 
         if (isTempDll)
         {
-            string dllName = Path.GetFileName(lower);
+            int sep = lower.LastIndexOfAny(new[] { '\\', '/' });
+            string dllName = sep >= 0 ? lower[(sep + 1)..] : lower;
             string[] benignPrefixes =
             {
                 "lwjgl", "jna", "libopus", "opus", "sqlite", "openal", "freetype",
@@ -881,7 +881,11 @@ public class HistoricalEvidenceScanner
                          lower.Contains("diagtrack") || lower.Contains("dusmsvc") || lower.Contains("svchost"));
 
                     bool isTargetedDeletion =
-                        (lower.Contains("remove-item") || System.Text.RegularExpressions.Regex.IsMatch(lower, @"\b(del|erase|rd|rmdir)\s+")) &&
+                        (lower.Contains("remove-item", StringComparison.Ordinal) ||
+                         ContainsCommandWordWithArg(lower, "del") ||
+                         ContainsCommandWordWithArg(lower, "erase") ||
+                         ContainsCommandWordWithArg(lower, "rd") ||
+                         ContainsCommandWordWithArg(lower, "rmdir")) &&
                         (lower.Contains("prefetch") || lower.Contains(".minecraft") || lower.Contains(".sklauncher") ||
                          lower.Contains("consolehost") || lower.Contains(@"\temp") || lower.Contains(@"\downloads") ||
                          lower.Contains(".jar") || lower.Contains(".dll") || lower.Contains(".exe") ||
@@ -889,7 +893,7 @@ public class HistoricalEvidenceScanner
 
                     if (lower.Contains("fsutil") || lower.Contains("deletejournal") || lower.Contains("wevtutil") ||
                         lower.Contains("vssadmin") || lower.Contains("shadowcopy") || lower.Contains("wbadmin") ||
-                        isSuspiciousTaskKill || System.Text.RegularExpressions.Regex.IsMatch(lower, @"\bsubst\s+[a-z]:") ||
+                        isSuspiciousTaskKill || ContainsSubstDriveCommand(lower) ||
                         lower.Contains("vape") || lower.Contains("slinky") || lower.Contains("doomsday") ||
                         lower.Contains("shadowclicker") || lower.Contains("set-mppreference") ||
                         lower.Contains("add-mppreference") || lower.Contains("exclusionpath") ||
@@ -1044,11 +1048,8 @@ public class HistoricalEvidenceScanner
                 if (wideHit != null && seen.Add(wideHit))
                     hits.Add($"indicator '{wideHit}'");
 
-                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(
-                             wide, @"[A-Za-z]:\\[^\x00-\x1F""<>|*?]{3,160}\\AppData\\Local\\Temp\\[^\x00-\x1F""<>|*?\\]{2,80}\.dll",
-                             System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                foreach (string dllName in ExtractTempDllNamesFromText(wide))
                 {
-                    string dllName = Path.GetFileName(m.Value);
                     if (!dllName.StartsWith("jna", StringComparison.OrdinalIgnoreCase) &&
                         !dllName.StartsWith("lwjgl", StringComparison.OrdinalIgnoreCase) &&
                         !dllName.StartsWith("libopus", StringComparison.OrdinalIgnoreCase) &&
@@ -1223,6 +1224,214 @@ public class HistoricalEvidenceScanner
         }
     }
 
+    private static readonly HashSet<string> PrefetchExecutableOrModExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".jar", ".sys", ".ps1", ".bat", ".cmd"
+    };
+
+    private static readonly string[] BenignDevPackagePathSegments =
+    {
+        @"\wally\index\",
+        @"\.cargo\registry\",
+        @"\node_modules\",
+        @"\.nuget\packages\",
+        @"\pip\cache\"
+    };
+
+    public static bool ShouldSkipPrefetchReferencedPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return true;
+
+        foreach (var seg in BenignDevPackagePathSegments)
+        {
+            if (path.Contains(seg, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        string normalized = path.Replace('/', '\\');
+        int sep = normalized.LastIndexOf('\\');
+        string leaf = sep >= 0 ? normalized[(sep + 1)..] : normalized;
+        int dot = leaf.LastIndexOf('.');
+        if (dot <= 0) return true;
+        string ext = leaf[dot..];
+        return !PrefetchExecutableOrModExtensions.Contains(ext);
+    }
+
+    private static bool ContainsCommandWordWithArg(string lower, string word)
+    {
+        int from = 0;
+        while (from <= lower.Length - word.Length - 1)
+        {
+            int idx = lower.IndexOf(word, from, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            bool leftOk = idx == 0 || !char.IsAsciiLetterOrDigit(lower[idx - 1]);
+            int after = idx + word.Length;
+            bool rightOk = after < lower.Length && char.IsWhiteSpace(lower[after]);
+            if (leftOk && rightOk) return true;
+            from = idx + 1;
+        }
+        return false;
+    }
+
+    private static bool ContainsSubstDriveCommand(string lower)
+    {
+        int from = 0;
+        while (from <= lower.Length - 8)
+        {
+            int idx = lower.IndexOf("subst", from, StringComparison.Ordinal);
+            if (idx < 0) return false;
+            bool leftOk = idx == 0 || !char.IsAsciiLetterOrDigit(lower[idx - 1]);
+            int p = idx + 5;
+            if (leftOk && p < lower.Length && char.IsWhiteSpace(lower[p]))
+            {
+                while (p < lower.Length && char.IsWhiteSpace(lower[p])) p++;
+                if (p + 1 < lower.Length && char.IsAsciiLetter(lower[p]) && lower[p + 1] == ':')
+                    return true;
+            }
+            from = idx + 1;
+        }
+        return false;
+    }
+
+    private static List<string> ExtractTempDllNamesFromText(string text)
+    {
+        var results = new List<string>();
+        const string marker = @"\AppData\Local\Temp\";
+        int from = 0;
+        while (from < text.Length && results.Count < 16)
+        {
+            int idx = text.IndexOf(marker, from, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) break;
+            int nameStart = idx + marker.Length;
+            int end = nameStart;
+            while (end < text.Length && end - nameStart < 84)
+            {
+                char c = text[end];
+                if (c < 0x20 || c is '"' or '<' or '>' or '|' or '*' or '?' or '\\' or '/')
+                    break;
+                end++;
+            }
+            string candidate = text[nameStart..end];
+            if (candidate.Length >= 6 && candidate.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                results.Add(candidate);
+            from = Math.Max(idx + marker.Length, end);
+        }
+        return results;
+    }
+
+    public static bool IsSrumOrEseTransactionLog(ReadOnlySpan<char> fileName)
+    {
+        if (fileName.Length < 10) return false;
+        int dot = fileName.LastIndexOf('.');
+        if (dot <= 0) return false;
+        ReadOnlySpan<char> ext = fileName[dot..];
+        if (!ext.Equals(".log", StringComparison.OrdinalIgnoreCase) &&
+            !ext.Equals(".jrs", StringComparison.OrdinalIgnoreCase) &&
+            !ext.Equals(".chk", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> stem = fileName[..dot];
+        if (!stem.StartsWith("SRU", StringComparison.OrdinalIgnoreCase) &&
+            !stem.StartsWith("edb", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> tail = stem[3..];
+        if (tail.Equals("tmp", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (tail.StartsWith("res", StringComparison.OrdinalIgnoreCase))
+            tail = tail[3..];
+
+        if (tail.Length != 5) return false;
+        for (int i = 0; i < 5; i++)
+        {
+            if (!char.IsAsciiHexDigit(tail[i]))
+                return false;
+        }
+        return true;
+    }
+
+    public static string? MatchPrefetchReferencedFileCheat(string resolvedPath)
+    {
+        if (ShouldSkipPrefetchReferencedPath(resolvedPath))
+            return null;
+
+        string normalized = resolvedPath.Replace('/', '\\');
+        int sep = normalized.LastIndexOf('\\');
+        string fileName = sep >= 0 ? normalized[(sep + 1)..] : normalized;
+        int dot = fileName.LastIndexOf('.');
+        string stem = dot > 0 ? fileName[..dot] : fileName;
+
+        var modCheat = CheatDetectionDatabase.MatchFileName(normalized);
+        if (modCheat != null)
+            return modCheat.Name;
+
+        string? ind = CheatDetectionDatabase.MatchHighSpecificityMemoryIndicator(stem);
+        if (ind != null && CheatDetectionDatabase.ContainsBoundedToken(stem, ind))
+            return ind;
+
+        return null;
+    }
+
+    private static readonly string[] BenignSystemLogDirs =
+    {
+        @"\windows\system32\sru\",
+        @"\windows\softwaredistribution\datastore\logs\",
+        @"\programdata\microsoft\search\data\applications\windows\"
+    };
+
+    private static readonly HashSet<string> SecureWipeTargetExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jar", ".dll", ".exe", ".zip", ".7z", ".rar", ".sys", ".ps1", ".bat", ".cmd", ".class"
+    };
+
+    public static bool IsBenignSystemRotationOrIrrelevant(string fileName, string? resolvedFullPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+            return true;
+
+        if (IsSrumOrEseTransactionLog(fileName))
+            return true;
+
+        if (!string.IsNullOrEmpty(resolvedFullPath))
+        {
+            foreach (var dir in BenignSystemLogDirs)
+            {
+                if (resolvedFullPath.Contains(dir, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        int dot = fileName.LastIndexOf('.');
+        if (dot <= 0) return true;
+        string ext = fileName[dot..];
+        return !SecureWipeTargetExtensions.Contains(ext);
+    }
+
+    private const uint USN_REASON_DATA_OVERWRITE = 0x00000001;
+    private const uint USN_REASON_DATA_TRUNCATION = 0x00000004;
+    private const uint USN_REASON_FILE_DELETE = 0x00000200;
+    private const uint USN_REASON_RENAME_OLD_NAME = 0x00001000;
+    private const uint USN_REASON_RENAME_NEW_NAME = 0x00002000;
+
+    /// <summary>
+    /// Detects secure-wipe / anti-forensic self-destruct sequences on a single NTFS FileReferenceNumber:
+    /// DATA_OVERWRITE (0x01) + optional DATA_TRUNCATION (0x04) or RENAME_OLD/NEW chain immediately
+    /// preceding or coalesced with FILE_DELETE (0x0200).
+    /// </summary>
+    public static bool IsSecureWipeSequence(uint priorReasonMask, uint deleteReasonFlags)
+    {
+        uint combined = priorReasonMask | deleteReasonFlags;
+        if ((deleteReasonFlags & USN_REASON_FILE_DELETE) == 0) return false;
+        bool hasOverwrite = (combined & USN_REASON_DATA_OVERWRITE) != 0;
+        bool hasTruncateOrRename = (combined & (USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) != 0;
+        return hasOverwrite && hasTruncateOrRename;
+    }
+
     private static void ScanSingleVolumeUsnJournal(string sysDrive, bool isPrimarySystemVolume, List<HistoricalArtifactRecord> records)
     {
         IntPtr hVol = CreateFileW(@"\\.\" + sysDrive, 0x80000000u /* GENERIC_READ */, 7 /* RW|D */, IntPtr.Zero, 3 /* OPEN_EXISTING */, 0, IntPtr.Zero);
@@ -1310,6 +1519,8 @@ public class HistoricalEvidenceScanner
             var structuredScopedEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 40 structured events
             var structuredPriorityEvents = new List<UsnDeletedFileEvent>(); // Ring buffer keeping NEWEST 30 structured mods/mc events
             var tamperedJavaPfEvents = new List<string>(); // Post-boot JAVA/JAVAW .pf delete/rename/BASIC_INFO_CHANGE
+            var secureWipeEvents = new List<string>();
+            var frnPriorReasons = new Dictionary<(ulong Low, ulong High), uint>();
             var parentPathCache = new Dictionary<(ulong Low, ulong High), string>();
             DateTime? latestScopedEventUtc = null;
             DateTime? latestRecordSeenUtc = null;
@@ -1318,8 +1529,9 @@ public class HistoricalEvidenceScanner
             var readParams = new READ_USN_JOURNAL_DATA_V0
             {
                 StartUsn = journal.FirstUsn, // Strictly valid USN offset; never guess NextUsn - delta
-                // Skip ultra-high-volume FILE_CREATE/DATA_OVERWRITE so forward scan reaches NextUsn reliably.
-                ReasonMask = USN_REASON_DATA_TRUNCATION |
+                // Include DATA_OVERWRITE solely for monitored-extension secure-wipe FRN tracking (fast-skipped for others).
+                ReasonMask = USN_REASON_DATA_OVERWRITE |
+                             USN_REASON_DATA_TRUNCATION |
                              USN_REASON_FILE_DELETE |
                              USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME |
                              USN_REASON_BASIC_INFO_CHANGE | USN_REASON_HARD_LINK_CHANGE | USN_REASON_STREAM_CHANGE,
@@ -1412,9 +1624,44 @@ public class HistoricalEvidenceScanner
                                     tamperedJavaPfEvents.Add(pfEntry);
                             }
 
-                            // Fast-skip BASIC_INFO_CHANGE noise on non-.pf records before string/FRN work
+                            // Fast-skip BASIC_INFO_CHANGE noise on non-.pf records and DATA_OVERWRITE-only noise on non-monitored files
                             bool onlyBasicInfoChange = (reasonFlags & ~USN_REASON_BASIC_INFO_CHANGE) == 0;
-                            if (onlyBasicInfoChange)
+                            bool onlyOverwrite = (reasonFlags & ~USN_REASON_DATA_OVERWRITE) == 0;
+                            if (onlyBasicInfoChange || (onlyOverwrite && !isMonitoredExt && !isLogExt))
+                            {
+                                offset += (int)((recLen + 7) & ~7u);
+                                continue;
+                            }
+
+                            // Track FRN secure-wipe state (DATA_OVERWRITE + TRUNCATION/RENAME -> FILE_DELETE) strictly on cheat-relevant extensions
+                            if (!IsBenignSystemRotationOrIrrelevant(name) && tsUtc >= cheatCutoffUtc)
+                            {
+                                (ulong FrnLow, ulong FrnHigh) frnKey = majorVer == 3
+                                    ? (BitConverter.ToUInt64(managed, offset + 8), BitConverter.ToUInt64(managed, offset + 16))
+                                    : (BitConverter.ToUInt64(managed, offset + 8), 0UL);
+                                frnPriorReasons.TryGetValue(frnKey, out uint priorMask);
+                                if ((reasonFlags & USN_REASON_FILE_DELETE) != 0 && IsSecureWipeSequence(priorMask, reasonFlags))
+                                {
+                                    (ulong Low, ulong High) wipeParentKey = majorVer == 3
+                                        ? (BitConverter.ToUInt64(managed, offset + 24), BitConverter.ToUInt64(managed, offset + 32))
+                                        : (BitConverter.ToUInt64(managed, offset + 16), 0UL);
+                                    string wipeParentPath = ResolveParentDirectoryPath(hVol, majorVer == 3, wipeParentKey, parentPathCache, pathBuf);
+                                    string wipeFullPath = string.IsNullOrEmpty(wipeParentPath) ? name : $"{wipeParentPath}\\{name}";
+                                    if (!IsBenignSystemRotationOrIrrelevant(name, wipeFullPath) && secureWipeEvents.Count < 12)
+                                    {
+                                        string wipeNote = $"{wipeFullPath} [OVERWRITE+TRUNC/RENAME->DELETE @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
+                                        if (!secureWipeEvents.Contains(wipeNote))
+                                            secureWipeEvents.Add(wipeNote);
+                                    }
+                                    frnPriorReasons.Remove(frnKey);
+                                }
+                                else if (frnPriorReasons.Count < 16_384 &&
+                                         (reasonFlags & (USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_TRUNCATION | USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) != 0)
+                                {
+                                    frnPriorReasons[frnKey] = priorMask | reasonFlags;
+                                }
+                            }
+                            if (onlyOverwrite)
                             {
                                 offset += (int)((recLen + 7) & ~7u);
                                 continue;
@@ -1549,6 +1796,18 @@ public class HistoricalEvidenceScanner
                     Path = sysDrive,
                     Timestamp = earliestTimestampSeen,
                     Description = $"NTFS USN Journal on {sysDrive} starts post-boot at {ForensicTimeFormatter.FormatIstDateTime(earliestTimestampSeen.Value)} (<1 MB active span); possible recent journal deletion/recreation.",
+                    IsDeletedIndicator = true
+                });
+            }
+
+            if (secureWipeEvents.Count > 0)
+            {
+                records.Add(new HistoricalArtifactRecord
+                {
+                    Source = "UsnJournal",
+                    Path = sysDrive,
+                    Timestamp = latestRecordSeenUtc ?? DateTime.UtcNow,
+                    Description = $"USN Journal on {sysDrive} detected secure-wipe deletion sequence (DATA_OVERWRITE + TRUNCATION/RENAME -> FILE_DELETE on same FRN): {string.Join("; ", secureWipeEvents)}.",
                     IsDeletedIndicator = true
                 });
             }

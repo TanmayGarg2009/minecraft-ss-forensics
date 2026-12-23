@@ -1,7 +1,11 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
+using MinecraftSsForensics.Scanner.Cheats;
+using MinecraftSsForensics.Scanner.Models;
 
 namespace MinecraftSsForensics.Scanner.Process;
 
@@ -90,8 +94,88 @@ public static class AuthenticodeTrustValidator
         [MarshalAs(UnmanagedType.LPStruct)] Guid pgActionID,
         IntPtr pWVTData);
 
+    private static readonly ConcurrentDictionary<string, (long LastWriteTicks, long Length, AuthenticodeVerificationResult Result)> VerificationCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] TrustedPublisherTokens =
+    {
+        "Microsoft", "Intel", "NVIDIA", "Advanced Micro Devices", "AMD",
+        "Google", "Discord", "Roblox", "Valve", "JetBrains",
+        "REALiX", "HWiNFO", "Logitech", "Razer", "Corsair"
+    };
+
+    public static bool IsTrustedPublisherSubject(string? signerSubject)
+    {
+        if (string.IsNullOrWhiteSpace(signerSubject)) return false;
+        foreach (string pub in TrustedPublisherTokens)
+        {
+            if (signerSubject.Contains(pub, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>
-    /// Audits the Authenticode signature and trust chain of the specified executable or driver file.
+    /// Returns true ONLY when the file exists, has a valid trusted Authenticode signature from an
+    /// approved publisher, and is NOT on the known vulnerable BYOVD driver blocklist.
+    /// </summary>
+    public static bool IsTrustedSignedNonBlockedBinary(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return false;
+
+        string lower = filePath.ToLowerInvariant();
+        if (CheatDetectionDatabase.KnownReviewDrivers.Any(d => d.IsByovd && lower.Contains(d.Token, StringComparison.Ordinal)))
+            return false;
+
+        var res = VerifyFileTrust(filePath);
+        return res.IsSigned && res.IsTrusted && IsTrustedPublisherSubject(res.SignerSubject);
+    }
+
+    /// <summary>
+    /// Systemically downgrades non-BYOVD, non-explicit-cheat findings on validly Authenticode-signed
+    /// binaries from trusted publishers to Informational.
+    /// </summary>
+    public static bool TryDowngradeTrustedSignedBinaryFinding(FindingRecord finding)
+    {
+        if (finding == null || string.IsNullOrWhiteSpace(finding.FilePath))
+            return false;
+        if (finding.Classification == FindingClassification.ConfirmedCheatArtifact &&
+            finding.RuleId is "CHEAT-BYTECODE-CLASS" or "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "HIST-DEFENDER-EVENT-DETECTION")
+            return false;
+        if (finding.RuleId.StartsWith("KERNEL-BYOVD", StringComparison.OrdinalIgnoreCase) ||
+            finding.RuleId is "PROC-COW-TEXT-PATCH" or "HIST-USN-SECURE-WIPE")
+            return false;
+
+        string fp = finding.FilePath;
+        if (!(fp.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+              fp.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+              fp.EndsWith(".sys", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        if (!File.Exists(fp))
+            return false;
+
+        string lower = fp.ToLowerInvariant();
+        if (CheatDetectionDatabase.KnownReviewDrivers.Any(d => d.IsByovd && lower.Contains(d.Token, StringComparison.Ordinal)))
+            return false;
+
+        var trust = VerifyFileTrust(fp);
+        if (!trust.IsSigned || !trust.IsTrusted || !IsTrustedPublisherSubject(trust.SignerSubject))
+            return false;
+
+        finding.Severity = Severity.Informational;
+        finding.Classification = FindingClassification.Informational;
+        finding.EvidenceTier = EvidenceTier.ContextualReview;
+        finding.EvidenceTierExplicitlySet = true;
+        finding.EvidenceBasis = $"Informational — valid Authenticode signature from trusted publisher ({trust.SignerSubject}).";
+        finding.Interpretation = $"{finding.Interpretation} [Auto-downgraded: validly signed by '{trust.SignerSubject}'.]";
+        return true;
+    }
+
+    /// <summary>
+    /// Audits the Authenticode signature and trust chain of the specified executable or driver file
+    /// (cached by normalized path + LastWriteTimeUtc + Length for fast repeat scans).
     /// </summary>
     public static AuthenticodeVerificationResult VerifyFileTrust(string filePath)
     {
@@ -102,6 +186,23 @@ public static class AuthenticodeTrustValidator
             result.StatusExplanation = "File does not exist or path is empty.";
             return result;
         }
+
+        string cacheKey = filePath;
+        long writeTicks = 0;
+        long fileLen = 0;
+        try
+        {
+            cacheKey = Path.GetFullPath(filePath);
+            var fi = new FileInfo(cacheKey);
+            writeTicks = fi.LastWriteTimeUtc.Ticks;
+            fileLen = fi.Length;
+            if (VerificationCache.TryGetValue(cacheKey, out var cached) &&
+                cached.LastWriteTicks == writeTicks && cached.Length == fileLen)
+            {
+                return cached.Result;
+            }
+        }
+        catch { }
 
         if (!OperatingSystem.IsWindows())
         {
@@ -265,6 +366,9 @@ public static class AuthenticodeTrustValidator
                 }
             }
         }
+
+        if (writeTicks > 0)
+            VerificationCache[cacheKey] = (writeTicks, fileLen, result);
 
         return result;
     }

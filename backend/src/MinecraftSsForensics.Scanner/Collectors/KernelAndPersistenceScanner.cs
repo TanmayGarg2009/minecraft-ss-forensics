@@ -296,16 +296,18 @@ public static class KernelAndPersistenceScanner
         try
         {
             const string channel = "Microsoft-Windows-CodeIntegrity/Operational";
-            const string xpath = "*[System[(EventID=3001 or EventID=3002 or EventID=3004 or EventID=3033 or EventID=3077)]]";
+            const string xpath = "*[System[(EventID=3001 or EventID=3002 or EventID=3004 or EventID=3033 or EventID=3076 or EventID=3077 or EventID=3089)]]";
             var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
             using var reader = new EventLogReader(query);
 
             DateTime cutoffUtc = DateTime.UtcNow.AddDays(-10);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var activityHashes = new Dictionary<Guid, string>();
+            var pendingHashFindings = new List<(Guid ActivityId, FindingRecord Finding)>();
             int inspected = 0;
             EventRecord? rec;
 
-            while ((rec = reader.ReadEvent()) != null && inspected < 120)
+            while ((rec = reader.ReadEvent()) != null && inspected < 200)
             {
                 using (rec)
                 {
@@ -315,6 +317,16 @@ public static class KernelAndPersistenceScanner
 
                     string xml = string.Empty;
                     try { xml = rec.ToXml(); } catch { continue; }
+
+                    if (rec.Id == 3089 && rec.ActivityId.HasValue)
+                    {
+                        string sha256 = ExtractXmlDataField(xml, "SHA256 Hash") ?? ExtractXmlDataField(xml, "SHA256FlatHash") ?? string.Empty;
+                        string sha1 = ExtractXmlDataField(xml, "SHA1 Hash") ?? string.Empty;
+                        string hashVal = !string.IsNullOrWhiteSpace(sha256) ? $"SHA256:{sha256}" : (!string.IsNullOrWhiteSpace(sha1) ? $"SHA1:{sha1}" : string.Empty);
+                        if (hashVal.Length > 0) activityHashes[rec.ActivityId.Value] = hashVal;
+                        continue;
+                    }
+
                     string filePath = ExtractXmlDataField(xml, "FileNameBuffer") ??
                                       ExtractXmlDataField(xml, "FileName") ?? string.Empty;
                     string procPath = ExtractXmlDataField(xml, "ProcessNameBuffer") ?? string.Empty;
@@ -335,7 +347,7 @@ public static class KernelAndPersistenceScanner
                     }
 
                     bool isDriverEvent = rec.Id is 3001 or 3002 or 3004;
-                    bool isPolicyBlock = rec.Id == 3077;
+                    bool isPolicyBlock = rec.Id is 3076 or 3077;
                     var cheatSig = CheatDetectionDatabase.MatchFileName(filePath);
                     var reviewDrv = CheatDetectionDatabase.KnownReviewDrivers.FirstOrDefault(d =>
                         filePath.Contains(d.Token, StringComparison.OrdinalIgnoreCase));
@@ -350,36 +362,54 @@ public static class KernelAndPersistenceScanner
                     string ruleId = isDriverEvent
                         ? "KERNEL-CODEINTEGRITY-DRIVER-BLOCK"
                         : isPolicyBlock
-                            ? "KERNEL-CODEINTEGRITY-POLICY-BLOCK"
+                            ? (rec.Id == 3076 ? "HIST-CI-HASH-MATCH" : "KERNEL-CODEINTEGRITY-POLICY-BLOCK")
                             : "KERNEL-CODEINTEGRITY-IMAGE-BLOCK";
 
                     bool isCritical = cheatSig != null || (isDriverEvent && (reviewDrv.IsByovd || suspiciousLoc));
 
-                    findings.Add(new FindingRecord
+                    var finding = new FindingRecord
                     {
                         RuleId = ruleId,
-                        DetectionName = $"Code Integrity Blocked Unsigned/Invalid Binary (Event {rec.Id}): {Path.GetFileName(filePath)}",
-                        FindingTitle = $"Code Integrity Block (Event {rec.Id}): {Path.GetFileName(filePath)}",
+                        DetectionName = $"Code Integrity {(rec.Id == 3076 ? "Audit" : "Block")} (Event {rec.Id}): {Path.GetFileName(filePath)}",
+                        FindingTitle = $"Code Integrity {(rec.Id == 3076 ? "Audit" : "Block")} (Event {rec.Id}): {Path.GetFileName(filePath)}",
                         Category = FindingCategory.ProcessInjection,
                         EvidenceCategory = EvidenceCategory.Historical,
                         Classification = isCritical ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                        Severity = isCritical ? Severity.Critical : Severity.High,
+                        Severity = isCritical ? Severity.Critical : (rec.Id == 3076 ? Severity.Medium : Severity.High),
                         EvidenceStrength = EvidenceStrength.Strong,
                         Confidence = ConfidenceLevel.Certain,
                         DetectionMethod = DetectionMethod.HistoricalArtifact,
+                        EvidenceTier = EvidenceTier.VerifiedProof,
+                        EvidenceTierExplicitlySet = true,
                         EvidenceSource = "EventLog:CodeIntegrity/Operational",
                         FilePath = filePath,
                         ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
-                        Interpretation = $"Windows Code Integrity Event {rec.Id} recorded blocked/invalid image '{filePath}'" +
+                        Interpretation = $"Windows Code Integrity Event {rec.Id} recorded '{filePath}'" +
                             (!string.IsNullOrWhiteSpace(procPath) ? $" (process: '{Path.GetFileName(procPath)}')" : string.Empty) +
                             (tc.HasValue ? $" at {ForensicTimeFormatter.FormatIstDateTime(tc.Value)}." : "."),
                         AlternativeLegitimateExplanations = "Corrupted driver update or third-party overlay rejected by Protected Process Light.",
                         WhatIsProven = $"Official Windows Code Integrity log recorded Event {rec.Id} for '{filePath}'.",
-                        WhatIsNotProven = "Blocked load attempt does not prove the binary successfully ran in kernel mode.",
+                        WhatIsNotProven = "Blocked/audited load attempt does not prove the binary successfully ran in kernel mode.",
                         RecommendedReview = "Check whether the file still exists on disk and correlate with Event 7045 and USN deletions."
-                    });
+                    };
+                    findings.Add(finding);
+                    if (rec.ActivityId.HasValue)
+                        pendingHashFindings.Add((rec.ActivityId.Value, finding));
                 }
             }
+
+            foreach (var (actId, f) in pendingHashFindings)
+            {
+                if (activityHashes.TryGetValue(actId, out string? h))
+                {
+                    if (h.StartsWith("SHA256:", StringComparison.Ordinal))
+                        f.FileSha256 = h[7..].ToLowerInvariant();
+                    f.Interpretation += $" • Correlated Event 3089 hash: {h}.";
+                    f.EvidenceBasis = $"Verified Proof — CodeIntegrity Event correlated with Event 3089 cryptographic hash ({h}).";
+                }
+            }
+
+            CheckAppLockerAllowedEvents(findings);
         }
         catch (UnauthorizedAccessException)
         {
@@ -654,19 +684,75 @@ public static class KernelAndPersistenceScanner
     }
 
     [SupportedOSPlatform("windows")]
+    private static void CheckAppLockerAllowedEvents(List<FindingRecord> findings)
+    {
+        const string channel = "Microsoft-Windows-AppLocker/EXE and DLL";
+        try
+        {
+            var query = new EventLogQuery(channel, PathType.LogName, "*[System[(EventID=8002)]]") { ReverseDirection = true };
+            using var reader = new EventLogReader(query);
+            DateTime cutoffUtc = DateTime.UtcNow.AddDays(-14);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int inspected = 0;
+            EventRecord? rec;
+            while ((rec = reader.ReadEvent()) != null && inspected < 150 && seen.Count < 10)
+            {
+                using (rec)
+                {
+                    inspected++;
+                    DateTime? tc = rec.TimeCreated?.ToUniversalTime();
+                    if (tc.HasValue && tc.Value < cutoffUtc) break;
+                    string xml = string.Empty;
+                    try { xml = rec.ToXml(); } catch { continue; }
+                    string filePath = ExtractXmlDataField(xml, "FilePath") ?? string.Empty;
+                    string fileHash = ExtractXmlDataField(xml, "FileHash") ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(filePath)) continue;
+                    var cheatSig = CheatDetectionDatabase.MatchFileName(filePath);
+                    if (cheatSig == null) continue;
+                    if (!seen.Add(filePath)) continue;
+
+                    findings.Add(new FindingRecord
+                    {
+                        RuleId = "HIST-CI-HASH-MATCH",
+                        DetectionName = $"AppLocker Event 8002 Allowed Binary: {cheatSig.Name}",
+                        FindingTitle = $"AppLocker Event 8002: {Path.GetFileName(filePath)}",
+                        Category = FindingCategory.ExecutionArtifacts,
+                        EvidenceCategory = EvidenceCategory.Historical,
+                        Classification = FindingClassification.ConfirmedCheatArtifact,
+                        Severity = Severity.High,
+                        EvidenceStrength = EvidenceStrength.Strong,
+                        Confidence = ConfidenceLevel.Certain,
+                        DetectionMethod = DetectionMethod.HashMatch,
+                        EvidenceTier = EvidenceTier.VerifiedProof,
+                        EvidenceTierExplicitlySet = true,
+                        EvidenceBasis = "Verified Proof — AppLocker Event 8002 recorded execution path + SHA-256 hash.",
+                        EvidenceSource = "EventLog:AppLocker (8002)",
+                        FilePath = filePath,
+                        FileSha256 = string.IsNullOrWhiteSpace(fileHash) ? null : fileHash.ToLowerInvariant(),
+                        ObservedTimestamp = tc.HasValue ? new DateTimeOffset(tc.Value, TimeSpan.Zero) : null,
+                        Interpretation = $"AppLocker allowed execution of '{filePath}'" +
+                            (!string.IsNullOrWhiteSpace(fileHash) ? $" (SHA-256: {fileHash})." : ".")
+                    });
+                }
+            }
+        }
+        catch { }
+    }
+
+    [SupportedOSPlatform("windows")]
     private static void CheckSysmonOperationalEvents(List<FindingRecord> findings, List<string> limitations)
     {
         const string channel = "Microsoft-Windows-Sysmon/Operational";
         try
         {
-            const string xpath = "*[System[(EventID=6 or EventID=7 or EventID=8 or EventID=10 or EventID=11)]]";
+            const string xpath = "*[System[(EventID=1 or EventID=6 or EventID=7 or EventID=8 or EventID=10 or EventID=11)]]";
             var query = new EventLogQuery(channel, PathType.LogName, xpath) { ReverseDirection = true };
             using var reader = new EventLogReader(query);
             DateTime cutoffUtc = DateTime.UtcNow.AddDays(-10);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int inspected = 0, emitted = 0;
             EventRecord? rec;
-            while ((rec = reader.ReadEvent()) != null && inspected < 200 && emitted < 15)
+            while ((rec = reader.ReadEvent()) != null && inspected < 250 && emitted < 18)
             {
                 using (rec)
                 {
@@ -677,6 +763,7 @@ public static class KernelAndPersistenceScanner
                     string xml = string.Empty;
                     try { xml = rec.ToXml(); } catch { continue; }
                     string image = ExtractXmlDataField(xml, "Image") ?? string.Empty;
+                    string cmdLine = ExtractXmlDataField(xml, "CommandLine") ?? string.Empty;
                     string srcImage = ExtractXmlDataField(xml, "SourceImage") ?? string.Empty;
                     string tgtImage = ExtractXmlDataField(xml, "TargetImage") ?? string.Empty;
                     string imgLoaded = ExtractXmlDataField(xml, "ImageLoaded") ?? string.Empty;
@@ -687,7 +774,14 @@ public static class KernelAndPersistenceScanner
                     string? filePath = null;
                     Severity sev = Severity.Medium;
 
-                    if (rec.Id == 6 && (IsSuspiciousUserPath(imgLoaded) || CheatDetectionDatabase.KnownReviewDrivers.Any(d => imgLoaded.Contains(d.Token, StringComparison.OrdinalIgnoreCase))))
+                    if (rec.Id == 1 && AntiForensicScanner.IsWipeCommandLine(cmdLine, out string wipeTok))
+                    {
+                        ruleId = "HIST-CMDLINE-WIPE";
+                        title = $"Sysmon EID 1 Shadow/Log Wipe Command: {wipeTok}";
+                        filePath = image;
+                        sev = Severity.High;
+                    }
+                    else if (rec.Id == 6 && (IsSuspiciousUserPath(imgLoaded) || CheatDetectionDatabase.KnownReviewDrivers.Any(d => imgLoaded.Contains(d.Token, StringComparison.OrdinalIgnoreCase))))
                     {
                         ruleId = "SYSMON-DRIVER-LOAD";
                         title = $"Sysmon Driver Load (EID 6): {Path.GetFileName(imgLoaded)}";
