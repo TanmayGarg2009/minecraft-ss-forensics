@@ -6,7 +6,7 @@ No kernel drivers, process injection, remote code execution, OAuth/session token
 
 ## Getting Started
 
-### Option 1: Download & Verify Latest Release (`v5.1.0`)
+### Option 1: Download & Verify Latest Release (`v5.1.1`)
 
 **Windows (PowerShell — zero `.NET` runtime prerequisite):**
 

@@ -1750,28 +1750,48 @@ public class HistoricalEvidenceScanner
                                                   name.Equals("last-close.log", StringComparison.OrdinalIgnoreCase) ||
                                                   (name.Equals("latest.log", StringComparison.OrdinalIgnoreCase) && tag == "RenamedFrom")));
                                             if (isRoutineLogRotation)
-                                                continue;
-
-                                            string scopedEntry = $"{parentPath}\\{name} [{tag} @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
-                                            bool isPriorityMcPath =
-                                                parentPath.Contains(@"\mods", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\.minecraft", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\.sklauncher", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\oneclient", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\clusters\", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\instances\", StringComparison.OrdinalIgnoreCase);
-
-                                            if (isPriorityMcPath && (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
-                                                                     name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
-                                                                     name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-                                                                     isLogExt))
                                             {
-                                                if (!priorityModsEvents.Contains(scopedEntry))
+                                                // Skip routine launcher log rotation without breaking USN offset advancement
+                                            }
+                                            else
+                                            {
+                                                string scopedEntry = $"{parentPath}\\{name} [{tag} @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
+                                                bool isPriorityMcPath =
+                                                    parentPath.Contains(@"\mods", StringComparison.OrdinalIgnoreCase) ||
+                                                    parentPath.Contains(@"\.minecraft", StringComparison.OrdinalIgnoreCase) ||
+                                                    parentPath.Contains(@"\.sklauncher", StringComparison.OrdinalIgnoreCase) ||
+                                                    parentPath.Contains(@"\oneclient", StringComparison.OrdinalIgnoreCase) ||
+                                                    parentPath.Contains(@"\clusters\", StringComparison.OrdinalIgnoreCase) ||
+                                                    parentPath.Contains(@"\instances\", StringComparison.OrdinalIgnoreCase);
+
+                                                if (isPriorityMcPath && (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                                                                         name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                                                                         name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                                                                         isLogExt))
                                                 {
-                                                    if (priorityModsEvents.Count >= 15) priorityModsEvents.RemoveAt(0);
-                                                    priorityModsEvents.Add(scopedEntry);
-                                                    if (structuredPriorityEvents.Count >= 30) structuredPriorityEvents.RemoveAt(0);
-                                                    structuredPriorityEvents.Add(new UsnDeletedFileEvent
+                                                    if (!priorityModsEvents.Contains(scopedEntry))
+                                                    {
+                                                        if (priorityModsEvents.Count >= 15) priorityModsEvents.RemoveAt(0);
+                                                        priorityModsEvents.Add(scopedEntry);
+                                                        if (structuredPriorityEvents.Count >= 30) structuredPriorityEvents.RemoveAt(0);
+                                                        structuredPriorityEvents.Add(new UsnDeletedFileEvent
+                                                        {
+                                                            FullPath = $"{parentPath}\\{name}",
+                                                            FileName = name,
+                                                            ActionTag = tag,
+                                                            TimestampUtc = tsUtc
+                                                        });
+                                                        if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
+                                                            latestScopedEventUtc = tsUtc;
+                                                    }
+                                                }
+                                                else if (!scopedFolderEvents.Contains(scopedEntry))
+                                                {
+                                                    // Sliding ring buffer keeps NEWEST 20 events instead of oldest 15!
+                                                    if (scopedFolderEvents.Count >= 20) scopedFolderEvents.RemoveAt(0);
+                                                    scopedFolderEvents.Add(scopedEntry);
+                                                    if (structuredScopedEvents.Count >= 40) structuredScopedEvents.RemoveAt(0);
+                                                    structuredScopedEvents.Add(new UsnDeletedFileEvent
                                                     {
                                                         FullPath = $"{parentPath}\\{name}",
                                                         FileName = name,
@@ -1781,22 +1801,6 @@ public class HistoricalEvidenceScanner
                                                     if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
                                                         latestScopedEventUtc = tsUtc;
                                                 }
-                                            }
-                                            else if (!scopedFolderEvents.Contains(scopedEntry))
-                                            {
-                                                // Sliding ring buffer keeps NEWEST 20 events instead of oldest 15!
-                                                if (scopedFolderEvents.Count >= 20) scopedFolderEvents.RemoveAt(0);
-                                                scopedFolderEvents.Add(scopedEntry);
-                                                if (structuredScopedEvents.Count >= 40) structuredScopedEvents.RemoveAt(0);
-                                                structuredScopedEvents.Add(new UsnDeletedFileEvent
-                                                {
-                                                    FullPath = $"{parentPath}\\{name}",
-                                                    FileName = name,
-                                                    ActionTag = tag,
-                                                    TimestampUtc = tsUtc
-                                                });
-                                                if (latestScopedEventUtc == null || tsUtc > latestScopedEventUtc)
-                                                    latestScopedEventUtc = tsUtc;
                                             }
                                         }
                                     }

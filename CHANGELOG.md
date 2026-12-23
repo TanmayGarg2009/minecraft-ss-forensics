@@ -4,6 +4,13 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [5.1.1] - 2026-12-24
+
+### Hotfix — USN Journal Infinite Loop on Routine Log Rotation
+- Fixed a critical infinite loop in `HistoricalEvidenceScanner` where skipping routine launcher log-rotation records (`latest.log`, `previous.log`, `last-close.log`) executed `continue;` before advancing the USN record `offset`, causing scans to hang permanently at `75%` when running as Administrator.
+
+---
+
 ## [5.1.0] - 2026-12-23
 
 ### Real-World Multi-Launcher Discovery, Per-Instance "Hack Loaded?" Verdict & False-Positive Fixes

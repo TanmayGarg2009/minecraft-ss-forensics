@@ -134,7 +134,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "5.1.0",
+            ScannerVersion = "5.1.1",
             ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
