@@ -267,18 +267,19 @@ public static class HotSpotMetaspaceScanner
     public static List<string> EnumerateLoadedClasses(
         IProcessMemoryReader reader,
         HotSpotStructLayout layout,
-        int maxClasses = 35_000,
-        int maxLoaders = 256)
+        int maxClasses = 60_000,
+        int maxLoaders = 8_192)
     {
-        var classes = new List<string>(2048);
+        var classes = new List<string>(4096);
         var seenLoaders = new HashSet<ulong>();
         var seenKlasses = new HashSet<ulong>();
         var seenNames = new HashSet<string>(StringComparer.Ordinal);
+        var sw = Stopwatch.StartNew();
 
         if (!TryReadUInt64(reader, layout.ClassLoaderDataGraphHeadAddress, out ulong cldPtr) || cldPtr == 0)
             return classes;
 
-        for (int loaderIdx = 0; loaderIdx < maxLoaders && cldPtr != 0; loaderIdx++)
+        for (int loaderIdx = 0; loaderIdx < maxLoaders && cldPtr != 0 && sw.ElapsedMilliseconds < 2_500; loaderIdx++)
         {
             if (!seenLoaders.Add(cldPtr)) break;
 

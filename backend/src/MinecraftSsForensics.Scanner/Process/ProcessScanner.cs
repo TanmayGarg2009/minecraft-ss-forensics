@@ -375,7 +375,15 @@ public class ProcessScanner : IProcessScanner
                             path.Contains(@"\bin\natives", StringComparison.OrdinalIgnoreCase) ||
                             path.Contains(@"\natives\", StringComparison.OrdinalIgnoreCase);
 
-                        if (isTemp || isInstanceNativesDir)
+                        bool isLauncherManagedNative =
+                            path.Contains(@"\metadata\natives\", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\polyplus\natives\", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\.djl.ai\", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\onnxruntime-java", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\eos-natives-", StringComparison.OrdinalIgnoreCase) ||
+                            path.Contains(@"\eos-jni-shim-", StringComparison.OrdinalIgnoreCase);
+
+                        if (isTemp || isInstanceNativesDir || isLauncherManagedNative)
                         {
                             var (isNativeLib, explanation) = CheckJavaNativeProvenance(path, name);
                             modInfo.IsRecognizedJavaNativeLibrary = isNativeLib;
@@ -398,14 +406,25 @@ public class ProcessScanner : IProcessScanner
                             var pe = PeBinaryAnalyzer.AnalyzeFile(path);
                             if (pe.IsValidPe)
                             {
+                                // Bare SetThreadContext (used by MinGW libwinpthread-1.dll & ImGui bindings) is NOT injection evidence alone.
+                                // Require JNI/JVMTI attach imports OR >=2 real cross-process injection APIs (or WriteProcessMemory/CreateRemoteThread/VirtualAllocEx).
+                                var strongInjectionApis = pe.InjectionImports
+                                    .Where(api => !api.Equals("SetThreadContext", StringComparison.OrdinalIgnoreCase))
+                                    .ToList();
+                                bool hasInjectionPair = strongInjectionApis.Count >= 2 ||
+                                    (strongInjectionApis.Any(a => a.Equals("WriteProcessMemory", StringComparison.OrdinalIgnoreCase) || a.Equals("NtWriteVirtualMemory", StringComparison.OrdinalIgnoreCase)) &&
+                                     pe.InjectionImports.Count >= 2);
+
                                 modInfo.JvmAttachOrHookImports.AddRange(pe.JvmAttachImports);
-                                modInfo.JvmAttachOrHookImports.AddRange(pe.InjectionImports);
+                                if (hasInjectionPair)
+                                    modInfo.JvmAttachOrHookImports.AddRange(pe.InjectionImports);
+
                                 modInfo.NativeHookStrings.AddRange(pe.NativeHookStrings);
                                 modInfo.MatchedPeCheatStrings.AddRange(pe.MatchedCheatStrings);
-                                if (pe.JvmAttachImports.Count > 0 || pe.NativeHookStrings.Count > 0 || pe.MatchedCheatStrings.Count > 0)
+                                if (modInfo.JvmAttachOrHookImports.Count > 0 || pe.NativeHookStrings.Count > 0 || pe.MatchedCheatStrings.Count > 0)
                                 {
                                     modInfo.ProvenanceAssessment =
-                                        $"Unsigned non-runtime DLL in Minecraft process contains native hook/JNI or cheat indicators: {string.Join(", ", pe.JvmAttachImports.Concat(pe.NativeHookStrings).Concat(pe.MatchedCheatStrings).Distinct())}.";
+                                        $"Unsigned non-runtime DLL in Minecraft process contains native hook/JNI or cheat indicators: {string.Join(", ", modInfo.JvmAttachOrHookImports.Concat(pe.NativeHookStrings).Concat(pe.MatchedCheatStrings).Distinct())}.";
                                 }
                             }
                         }
@@ -514,24 +533,44 @@ public class ProcessScanner : IProcessScanner
                 return (true, $"Pattern-matched Java native library ({cleanName}) with verified PE export symbol ({peResult.MatchedJavaSymbol})");
             }
 
-            // Recognize extracted audio/compression mod natives (e.g. Simple Voice Chat libopus4j/rnnoise/speex/lame, zstd-jni, lz4)
+            // Recognize extracted audio/compression/mod-runtime natives (VoiceChat, C2ME math, DJL/ONNX, EOS, shader compilers, MinGW runtimes)
             // ONLY if clean of JNI attach/injection/hook/cheat markers.
+            // Deliberately excludes imgui-java*.dll so cheat JARs embedding ImGui still correlate & escalate!
+            string lowerPath = filePath.ToLowerInvariant().Replace('/', '\\');
             bool isVoiceOrCompressionNative =
                 KnownAudioOrCompressionNativeNames.Contains(cleanName) ||
                 cleanName.StartsWith("zstd-jni", StringComparison.OrdinalIgnoreCase) ||
                 cleanName.StartsWith("lz4-java", StringComparison.OrdinalIgnoreCase) ||
-                cleanName.StartsWith("sqlite-", StringComparison.OrdinalIgnoreCase);
+                cleanName.StartsWith("sqlite-", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Contains("c2me-opts-natives-", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("libwinpthread-1.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("libgcc_s_seh-1.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("libstdc++-6.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("tokenizers.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("onnxruntime.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("onnxruntime4j_jni.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("eos_jni.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("EOSSDK-Win64-Shipping.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("shaderc.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("spirv-cross.dll", StringComparison.OrdinalIgnoreCase) ||
+                cleanName.Equals("plusrenderer_ffi.dll", StringComparison.OrdinalIgnoreCase) ||
+                lowerPath.Contains(@"\metadata\natives\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\polyplus\natives\", StringComparison.Ordinal) ||
+                lowerPath.Contains(@"\.djl.ai\tokenizers\", StringComparison.Ordinal);
 
-            if (isVoiceOrCompressionNative)
+            if (isVoiceOrCompressionNative && !cleanName.Contains("imgui", StringComparison.OrdinalIgnoreCase))
             {
                 var pe = PeBinaryAnalyzer.AnalyzeFile(filePath);
+                var strongInj = pe.InjectionImports
+                    .Where(api => !api.Equals("SetThreadContext", StringComparison.OrdinalIgnoreCase))
+                    .ToList();
                 if (pe.IsValidPe &&
                     pe.JvmAttachImports.Count == 0 &&
-                    pe.InjectionImports.Count == 0 &&
+                    strongInj.Count < 2 &&
                     pe.NativeHookStrings.Count == 0 &&
                     pe.MatchedCheatStrings.Count == 0)
                 {
-                    return (true, $"Recognized Java mod/runtime native library ({cleanName}) with zero JNI attach or injection markers");
+                    return (true, $"Recognized launcher/mod native runtime library ({cleanName}) with zero JNI attach or injection markers");
                 }
                 return (false, $"Native DLL '{cleanName}' failed security check: contains JNI attach, hook, injection, or cheat indicators.");
             }

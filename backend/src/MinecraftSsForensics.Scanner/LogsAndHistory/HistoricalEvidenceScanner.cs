@@ -525,7 +525,25 @@ public class HistoricalEvidenceScanner
                upperName.StartsWith("CMD.EXE") || upperName.StartsWith("POWERSHELL") ||
                upperName.StartsWith("PWSH") || upperName.StartsWith("REG.EXE") ||
                upperName.StartsWith("SC.EXE") || upperName.StartsWith("WMI") ||
-               upperName.StartsWith("MSMPENG") || upperName.StartsWith("STEAM");
+               upperName.StartsWith("MSMPENG") || upperName.StartsWith("STEAM") ||
+               upperName.StartsWith("DATAEXCHANGEHOST") || upperName.StartsWith("DLLHOST") ||
+               upperName.StartsWith("PHOTOS") || upperName.StartsWith("SYSTEMSETTINGS") ||
+               upperName.StartsWith("WERFAULT") || upperName.StartsWith("SHELLEXPERIENCEHOST") ||
+               upperName.StartsWith("STARTMENUEXPERIENCEHOST") || upperName.StartsWith("APPLICATIONFRAMEHOST") ||
+               upperName.StartsWith("BACKGROUNDTASKHOST") || upperName.StartsWith("WIDGETS") ||
+               upperName.StartsWith("NANAZIP") || upperName.StartsWith("7ZFM") ||
+               upperName.StartsWith("WINRAR") || upperName.StartsWith("WINZIP") ||
+               upperName.StartsWith("ONECLIENT") || upperName.StartsWith("MODRINTH") ||
+               upperName.StartsWith("PRISMLAUNCHER") || upperName.StartsWith("MULTIMC") ||
+               upperName.StartsWith("SKLAUNCHER") || upperName.StartsWith("LUNAR") ||
+               upperName.StartsWith("BADLION") || upperName.StartsWith("FEATHER") ||
+               upperName.StartsWith("CURSEFORGE") || upperName.StartsWith("OVERWOLF") ||
+               upperName.StartsWith("ATLAUNCHER") || upperName.StartsWith("GDLAUNCHER") ||
+               upperName.StartsWith("TLAUNCHER") || upperName.StartsWith("XMCL") ||
+               upperName.StartsWith("HMCL") || upperName.StartsWith("PCL2") ||
+               upperName.StartsWith("SALWYRR") || upperName.StartsWith("CRYSTAL") ||
+               upperName.StartsWith("BRAVE") || upperName.StartsWith("OPERA") ||
+               upperName.StartsWith("SETUPHOST") || upperName.StartsWith("NOTEPAD");
     }
 
     [SupportedOSPlatform("windows")]
@@ -1724,11 +1742,24 @@ public class HistoricalEvidenceScanner
                                         string parentPath = ResolveParentDirectoryPath(hVol, majorVer == 3, parentKey, parentPathCache, pathBuf);
                                         if (IsForensicallySensitiveDirectory(parentPath))
                                         {
+                                            // Ignore routine launcher log rotation (e.g., OneClient hotwire\logs\previous.log, last-close.log, latest.log rename)
+                                            bool isRoutineLogRotation =
+                                                (parentPath.Contains(@"\hotwire\logs", StringComparison.OrdinalIgnoreCase) && isLogExt) ||
+                                                (parentPath.EndsWith(@"\logs", StringComparison.OrdinalIgnoreCase) &&
+                                                 (name.Equals("previous.log", StringComparison.OrdinalIgnoreCase) ||
+                                                  name.Equals("last-close.log", StringComparison.OrdinalIgnoreCase) ||
+                                                  (name.Equals("latest.log", StringComparison.OrdinalIgnoreCase) && tag == "RenamedFrom")));
+                                            if (isRoutineLogRotation)
+                                                continue;
+
                                             string scopedEntry = $"{parentPath}\\{name} [{tag} @ {ForensicTimeFormatter.FormatIstDateTime(tsUtc)}]";
                                             bool isPriorityMcPath =
                                                 parentPath.Contains(@"\mods", StringComparison.OrdinalIgnoreCase) ||
                                                 parentPath.Contains(@"\.minecraft", StringComparison.OrdinalIgnoreCase) ||
-                                                parentPath.Contains(@"\.sklauncher", StringComparison.OrdinalIgnoreCase);
+                                                parentPath.Contains(@"\.sklauncher", StringComparison.OrdinalIgnoreCase) ||
+                                                parentPath.Contains(@"\oneclient", StringComparison.OrdinalIgnoreCase) ||
+                                                parentPath.Contains(@"\clusters\", StringComparison.OrdinalIgnoreCase) ||
+                                                parentPath.Contains(@"\instances\", StringComparison.OrdinalIgnoreCase);
 
                                             if (isPriorityMcPath && (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
                                                                      name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||

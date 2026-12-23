@@ -676,6 +676,7 @@ public static class RawMftScanner
 
         int nonResidentRecoveredCount = 0;
         int metadataOnlyEmitted = 0;
+        int benignResidentEmitted = 0;
 
         // Prioritize candidates whose filenames match known cheat signatures so caps never drop high-value leads.
         foreach (RawMftRecordInfo rec in deletedCandidates.OrderByDescending(c => CheatDetectionDatabase.MatchFileName(c.FileName) != null))
@@ -687,10 +688,20 @@ public static class RawMftScanner
             if (!IsHighValuePath(fullPath, targetDirsOnDrive))
                 continue;
 
-            bool isTimestomped = rec.SiCreatedUtc.HasValue && rec.FnCreatedUtc.HasValue &&
-                                 (rec.FnCreatedUtc.Value - rec.SiCreatedUtc.Value).TotalHours > 24.0;
+            // Avoid false-positive [TIMESTOMP] floods on normal Windows file copies / OS upgrades (e.g. Windows.old)
+            // where $FN Created reflects copy/upgrade date while $SI Created preserves the original timestamp.
+            bool inMinecraftFolder = fullPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) ||
+                                     fullPath.Contains(@"\.minecraft\", StringComparison.OrdinalIgnoreCase) ||
+                                     fullPath.Contains(@"\clusters\", StringComparison.OrdinalIgnoreCase) ||
+                                     fullPath.Contains(@"\instances\", StringComparison.OrdinalIgnoreCase);
+            bool zeroedSubSecond = rec.SiCreatedUtc.HasValue && (rec.SiCreatedUtc.Value.UtcTicks % TimeSpan.TicksPerSecond) == 0;
+            bool modifiedBeforeCreated = rec.SiModifiedUtc.HasValue && rec.SiCreatedUtc.HasValue &&
+                                         rec.SiModifiedUtc.Value < rec.SiCreatedUtc.Value.AddMinutes(-5);
+            bool mcSiPredatesFn = inMinecraftFolder && rec.SiCreatedUtc.HasValue && rec.FnCreatedUtc.HasValue &&
+                                  (rec.FnCreatedUtc.Value - rec.SiCreatedUtc.Value).TotalHours > 24.0;
+            bool isTimestomped = zeroedSubSecond || modifiedBeforeCreated || mcSiPredatesFn;
             string timestompNote = isTimestomped
-                ? $" [TIMESTOMP: $SI Created {rec.SiCreatedUtc!.Value:u} predates $FN Created {rec.FnCreatedUtc!.Value:u}]"
+                ? $" [TIMESTOMP ANOMALY: {(zeroedSubSecond ? "zeroed sub-second $SI" : modifiedBeforeCreated ? "$SI Modified predates $SI Created" : "$SI Created predates $FN Created in MC folder")}]"
                 : string.Empty;
 
             CheatSignature? cheatNameSig = CheatDetectionDatabase.MatchFileName(rec.FileName);
@@ -703,21 +714,27 @@ public static class RawMftScanner
                 (string sha256, string sha512) = HashBytes(rec.ResidentData);
                 var (isCheat, matched, detail) = InspectRecoveredBytes(rec.ResidentData, ext, isResident: true);
 
-                recovered.Add(new RecoveredDeletedArtifactRecord
+                if (isCheat || cheatNameSig != null || isTimestomped || benignResidentEmitted < 25)
                 {
-                    Source = "RawMFT-Resident",
-                    OriginalPath = fullPath,
-                    FileName = rec.FileName,
-                    FileSizeBytes = rec.LogicalSizeBytes,
-                    BytesRecovered = true,
-                    VolumeTrimEnabled = volumeTrimEnabled,
-                    Sha256 = sha256,
-                    Sha512 = sha512,
-                    DeletedOrModifiedUtc = observedUtc,
-                    VerificationSummary = $"Recovered resident $DATA ({rec.ResidentData.Length} B) from $MFT record #{rec.RecordNumber}. {detail}{timestompNote}",
-                    MatchedCheatOrBehavior = matched ?? cheatNameSig?.Name,
-                    IsVerifiedOnModCatalog = false
-                });
+                    if (!isCheat && cheatNameSig == null && !isTimestomped)
+                        benignResidentEmitted++;
+
+                    recovered.Add(new RecoveredDeletedArtifactRecord
+                    {
+                        Source = "RawMFT-Resident",
+                        OriginalPath = fullPath,
+                        FileName = rec.FileName,
+                        FileSizeBytes = rec.LogicalSizeBytes,
+                        BytesRecovered = true,
+                        VolumeTrimEnabled = volumeTrimEnabled,
+                        Sha256 = sha256,
+                        Sha512 = sha512,
+                        DeletedOrModifiedUtc = observedUtc,
+                        VerificationSummary = $"Recovered resident $DATA ({rec.ResidentData.Length} B) from $MFT record #{rec.RecordNumber}. {detail}{timestompNote}",
+                        MatchedCheatOrBehavior = matched ?? cheatNameSig?.Name,
+                        IsVerifiedOnModCatalog = false
+                    });
+                }
 
                 if (isCheat)
                 {

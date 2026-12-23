@@ -685,6 +685,115 @@ public class V5ForensicHardeningTests
         Assert.True(doomsdayScore.ScorePercent >= 90, $"Expected Doomsday VSS recovery >=90%, got {doomsdayScore.ScorePercent}%");
     }
 
+    [Fact]
+    public void RealWorldReportRegressions_OneClientDiscovery_WindowsOld_Installers_Metaspace_And_HackLoadedVerdict()
+    {
+        // 1. Dynamic sibling launcher discovery (OneClient / arbitrary custom launcher clusters/*)
+        string root = Path.Combine(Path.GetTempPath(), "mcssf_oneclient_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string javaExe = Path.Combine(root, "metadata", "java", "jdk-25", "bin", "javaw.exe");
+            string clusterMods = Path.Combine(root, "clusters", "1.21.11 FABRIC", "mods");
+            string clusterLogs = Path.Combine(root, "clusters", "1.21.11 FABRIC", "logs");
+            Directory.CreateDirectory(Path.GetDirectoryName(javaExe)!);
+            Directory.CreateDirectory(clusterMods);
+            Directory.CreateDirectory(clusterLogs);
+            File.WriteAllText(Path.Combine(clusterLogs, "latest.log"), "[12:00:00] [main/INFO]: Loading Minecraft 1.21.11 with Fabric Loader 0.18.1\n");
+
+            var locator = new InstallationLocator(appData: Path.Combine(root, "empty_roaming"), localAppData: Path.Combine(root, "empty_local"), userProfile: root);
+            var sibs = locator.DiscoverSiblingInstancesFromRuntimeHints(new[] { javaExe });
+            var found = Assert.Single(sibs);
+            Assert.Contains("1.21.11 FABRIC", found.Name);
+            Assert.Equal("1.21.11", found.GameVersion);
+            Assert.Equal("Fabric", found.Loader);
+        }
+        finally
+        {
+            try { Directory.Delete(root, true); } catch { }
+        }
+
+        // 2. Stray prefix byte stripped cleanly from Explorer memory path snippet
+        Assert.Equal(@"c:\windows.old\users\admin\downloads\prestige launcher.exe",
+            ServiceMemoryForensics.StripLeadingGarbageBeforeDrivePath(@"Bc:\windows.old\users\admin\downloads\prestige launcher.exe"));
+        Assert.Equal(@"C:\Users\Test\file.exe",
+            ServiceMemoryForensics.StripLeadingGarbageBeforeDrivePath(@"C:\Users\Test\file.exe"));
+
+        // 3. Glued/prefixed installer & GPU driver names detected cleanly without regex
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\PowerToysUserSetup-0.102.3290.0-x64.exe"));
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\SetupExitLag-5.25.0-x64.exe"));
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\475.14-desktop-win10-win11-64bit-international-dch-whql.exe"));
+        Assert.False(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\prestige-0.1.0.exe"));
+
+        // 4. Windows.old leftover + external download MUST NOT push score to 99% or mark active instance "YES"
+        var scanNow = new DateTimeOffset(2026, 12, 23, 18, 0, 0, TimeSpan.Zero);
+        var report = new StandaloneReport
+        {
+            ScanStartedAt = scanNow,
+            MinecraftInstallations = new List<MinecraftInstallationInfo>
+            {
+                new()
+                {
+                    InstanceId = "inst-1",
+                    Name = "1.21.11 FABRIC",
+                    LauncherType = "OneClient",
+                    RootPath = @"C:\Users\Player\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11 FABRIC",
+                    ModsPath = @"C:\Users\Player\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11 FABRIC\mods",
+                    IsAccessible = true
+                }
+            },
+            ModInventory = new List<DiscoveredModItem>
+            {
+                new() { MinecraftInstanceId = "inst-1", FileName = "sodium.jar", Verified = true, GameplayPolicy = "ALLOWED" },
+                new() { MinecraftInstanceId = "inst-1", FileName = "lithium.jar", Verified = true, GameplayPolicy = "ALLOWED" }
+            },
+            Findings = new List<FindingRecord>
+            {
+                new()
+                {
+                    RuleId = "MEM-EXPLORER-CHEAT-TRACE",
+                    FindingTitle = "[Windows.old] Explorer Memory Trace: Prestige Client",
+                    FilePath = @"C:\Windows.old\Users\Administrator\Downloads\Prestige Launcher.exe",
+                    Severity = Severity.Medium,
+                    Classification = FindingClassification.NeedsReview,
+                    EvidenceTier = EvidenceTier.UnverifiedHistoricalLead,
+                    EvidenceTierExplicitlySet = true
+                },
+                new()
+                {
+                    RuleId = "BROWSER-CHEAT-DOWNLOAD",
+                    FindingTitle = "Browser Download History Match: doomsdayclient.com",
+                    FilePath = @"C:\Users\Player\Downloads\yak79frd.jar",
+                    Severity = Severity.Medium,
+                    Classification = FindingClassification.StrongIndicator,
+                    ObservedTimestamp = scanNow.AddDays(-4)
+                }
+            }
+        };
+
+        StandaloneScannerEngine.EvaluateInstanceHackLoadedVerdicts(report);
+        Assert.Equal("NO - CLEAN", report.MinecraftInstallations[0].HackLoadedStatus);
+        Assert.Contains("external/previous-OS", report.MinecraftInstallations[0].HackLoadedReason, StringComparison.OrdinalIgnoreCase);
+
+        var score = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry: false);
+        Assert.True(score.ScorePercent < 30, $"Expected Windows.old + external download <30%, got {score.ScorePercent}%");
+        Assert.Equal(0, score.ActiveSessionRiskPercent);
+        Assert.NotNull(score.ScoreBreakdown);
+        Assert.NotEmpty(score.ScoreBreakdown!);
+
+        // 5. Contrast: real cheat bytecode inside instance MUST report "YES - VERIFIED LOADED"
+        report.Findings.Add(new FindingRecord
+        {
+            RuleId = "CHEAT-BYTECODE-CLASS",
+            FindingTitle = "Cheat Bytecode: Prestige Client",
+            MinecraftInstanceId = "inst-1",
+            FilePath = @"C:\Users\Player\AppData\Roaming\Polyfrost\OneClient\clusters\1.21.11 FABRIC\mods\fake.jar",
+            Severity = Severity.Critical,
+            Classification = FindingClassification.ConfirmedCheatArtifact
+        });
+        StandaloneScannerEngine.EvaluateInstanceHackLoadedVerdicts(report);
+        Assert.Equal("YES - VERIFIED LOADED", report.MinecraftInstallations[0].HackLoadedStatus);
+    }
+
     // ---- Helpers ----
 
     private static void WriteGz(string path, string text)

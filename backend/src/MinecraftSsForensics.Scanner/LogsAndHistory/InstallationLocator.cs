@@ -93,6 +93,44 @@ public class InstallationLocator
             "AtLauncherInstancesDirectory", "High");
         AddDirectoryInstances(Path.Combine(_appData, "GDLauncher", "instances"), "GDLauncher", candidates,
             "GdLauncherInstancesDirectory", "Medium");
+        AddDirectoryInstances(Path.Combine(_appData, "gdlauncher_carbon", "instances"), "GDLauncher Carbon", candidates,
+            "GdLauncherCarbonInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_appData, "gdlauncher_next", "data", "instances"), "GDLauncher Next", candidates,
+            "GdLauncherNextInstancesDirectory", "High");
+
+        // Polyfrost OneClient (clusters/<instance>/mods + shared .minecraft)
+        string oneClientRoot = Path.Combine(_appData, "Polyfrost", "OneClient");
+        if (Directory.Exists(oneClientRoot))
+        {
+            AddDirectoryInstances(Path.Combine(oneClientRoot, "clusters"), "OneClient", candidates,
+                "OneClientClustersDirectory", "High");
+            AddDirectoryInstances(Path.Combine(oneClientRoot, "instances"), "OneClient", candidates,
+                "OneClientInstancesDirectory", "High");
+            string oneClientMc = Path.Combine(oneClientRoot, ".minecraft");
+            if (Directory.Exists(oneClientMc))
+            {
+                var inst = CreateInstance("OneClient Shared (.minecraft)", "OneClient", oneClientMc,
+                    "OneClientSharedDirectory", "Medium");
+                ReadVersionMetadata(inst);
+                candidates.Add(inst);
+            }
+        }
+
+        // Additional widely used third-party launchers
+        AddDirectoryInstances(Path.Combine(_appData, "xmcl", "instances"), "XMCL", candidates, "XmclInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_localAppData, "xmcl", "instances"), "XMCL", candidates, "XmclInstancesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_appData, ".hmcl", "versions"), "HMCL", candidates, "HmclVersionsDirectory", "Medium");
+        AddDirectoryInstances(Path.Combine(_userProfile, ".hmcl", "versions"), "HMCL", candidates, "HmclVersionsDirectory", "Medium");
+        AddDirectoryInstances(Path.Combine(_appData, "Salwyrr", "instances"), "Salwyrr", candidates, "SalwyrrInstancesDirectory", "Medium");
+        AddDirectoryInstances(Path.Combine(_appData, "Crystal-Launcher", "instances"), "Crystal Launcher", candidates, "CrystalLauncherDirectory", "Medium");
+        AddDirectoryInstances(Path.Combine(_appData, "ModrinthApp", "profiles"), "Modrinth App", candidates, "ModrinthProfilesDirectory", "High");
+        AddDirectoryInstances(Path.Combine(_appData, "PCL2", "versions"), "PCL2", candidates, "Pcl2VersionsDirectory", "Medium");
+
+        // Non-default fixed drives (common when users install CurseForge/Prism/Modrinth/OneClient on D:\, E:\, etc.)
+        if (OperatingSystem.IsWindows())
+        {
+            AddMultiDriveShallowLauncherRoots(candidates);
+        }
 
         string tlauncherLegacy = Path.Combine(_appData, ".tlauncher", "legacy", "Minecraft", "game");
         if (Directory.Exists(tlauncherLegacy))
@@ -105,6 +143,9 @@ public class InstallationLocator
         string labymod = Path.Combine(_appData, ".labymod");
         if (Directory.Exists(labymod))
             candidates.Add(CreateInstance("LabyMod", "LabyMod", labymod, "LabyModDefaultDirectory", "Medium"));
+        string labymodV4 = Path.Combine(_appData, "LabyMod");
+        if (Directory.Exists(labymodV4))
+            candidates.Add(CreateInstance("LabyMod v4", "LabyMod", labymodV4, "LabyModDefaultDirectory", "Medium"));
 
         // Cross-platform macOS & Linux launcher roots (discovered dynamically from user profile / XDG)
         AddCrossPlatformInstallations(candidates);
@@ -136,6 +177,10 @@ public class InstallationLocator
                 "AtLauncherInstancesDirectory", "High");
             AddDirectoryInstances(Path.Combine(macAppSupport, "gdlauncher_next", "instances"), "GDLauncher", candidates,
                 "GdLauncherInstancesDirectory", "Medium");
+            AddDirectoryInstances(Path.Combine(macAppSupport, "Polyfrost", "OneClient", "clusters"), "OneClient", candidates,
+                "OneClientClustersDirectory", "High");
+            AddDirectoryInstances(Path.Combine(macAppSupport, "xmcl", "instances"), "XMCL", candidates,
+                "XmclInstancesDirectory", "High");
             string macSk = Path.Combine(macAppSupport, "sklauncher", "instances");
             AddDirectoryInstances(macSk, "SKlauncher", candidates, "SkLauncherInstancesDirectory", "High");
             string macFeather = Path.Combine(macAppSupport, "feather");
@@ -205,16 +250,167 @@ public class InstallationLocator
     {
         string launcher = !string.IsNullOrWhiteSpace(launcherHint)
             ? launcherHint
-            : gameDirectory.Contains(".sklauncher", StringComparison.OrdinalIgnoreCase) ? "SKlauncher"
-            : gameDirectory.Contains("PrismLauncher", StringComparison.OrdinalIgnoreCase) ? "Prism Launcher"
-            : gameDirectory.Contains("Modrinth", StringComparison.OrdinalIgnoreCase) ? "Modrinth App"
-            : gameDirectory.Contains("CurseForge", StringComparison.OrdinalIgnoreCase) ? "CurseForge"
-            : "RunningProcess";
+            : InferLauncherType(gameDirectory);
 
         string name = $"{Path.GetFileName(gameDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))} (Active Session)";
         var inst = CreateInstance(name, launcher, gameDirectory, "ActiveProcessCommandLine", "Certain");
         ReadVersionMetadata(inst);
         return inst;
+    }
+
+    /// <summary>
+    /// Dynamically discovers instances from arbitrary custom/unlisted launchers by walking up from a
+    /// running javaw.exe path or --gameDir and checking sibling clusters/, instances/, profiles/,
+    /// modpacks/, and versions/ folders, plus any real mods/ directories referenced by Prefetch or open handles.
+    /// Zero hardcoded usernames or drive letters.
+    /// </summary>
+    public List<DiscoveredInstallation> DiscoverSiblingInstancesFromRuntimeHints(
+        IEnumerable<string?> seedPaths,
+        IEnumerable<string>? referencedModPaths = null)
+    {
+        var discovered = new List<DiscoveredInstallation>();
+        var visitedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string[] containerNames = { "clusters", "instances", "profiles", "modpacks", "versions" };
+
+        foreach (string? raw in seedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            string current;
+            try { current = Path.GetFullPath(raw).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+            catch { continue; }
+            if (File.Exists(current))
+                current = Path.GetDirectoryName(current) ?? string.Empty;
+
+            for (int depth = 0; depth < 6 && !string.IsNullOrWhiteSpace(current); depth++)
+            {
+                string leaf = Path.GetFileName(current);
+                if (leaf.Equals("AppData", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Roaming", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Local", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Users", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Program Files", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
+                    leaf.Equals("Windows", StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (visitedRoots.Add(current))
+                {
+                    string launcher = InferLauncherType(current);
+                    foreach (string container in containerNames)
+                    {
+                        string containerDir = Path.Combine(current, container);
+                        if (!Directory.Exists(containerDir)) continue;
+
+                        try
+                        {
+                            foreach (string sub in Directory.EnumerateDirectories(containerDir).Take(48))
+                            {
+                                string gameDir = FindGameDirectory(sub, "minecraft", ".minecraft", sub);
+                                bool looksLikeInstance = Directory.Exists(Path.Combine(gameDir, "mods")) ||
+                                                         Directory.Exists(Path.Combine(gameDir, "logs")) ||
+                                                         File.Exists(Path.Combine(gameDir, "options.txt")) ||
+                                                         File.Exists(Path.Combine(sub, "cluster.json")) ||
+                                                         File.Exists(Path.Combine(sub, "profile.json")) ||
+                                                         File.Exists(Path.Combine(sub, "instance.cfg"));
+                                if (!looksLikeInstance) continue;
+
+                                var inst = CreateInstance(Path.GetFileName(sub), launcher == "RunningProcess" ? Path.GetFileName(current) : launcher,
+                                    gameDir, $"RuntimeSiblingDiscovery:{container}", "High");
+                                ReadVersionMetadata(inst);
+                                discovered.Add(inst);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                string? parent = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current, StringComparison.OrdinalIgnoreCase))
+                    break;
+                current = parent;
+            }
+        }
+
+        if (referencedModPaths != null)
+        {
+            foreach (string rawPath in referencedModPaths)
+            {
+                if (string.IsNullOrWhiteSpace(rawPath)) continue;
+                string normalized = rawPath.Replace('/', '\\');
+                int modsIdx = normalized.IndexOf(@"\mods\", StringComparison.OrdinalIgnoreCase);
+                if (modsIdx <= 2) continue;
+
+                string gameDir = normalized[..modsIdx];
+                if (!Directory.Exists(gameDir) || !Directory.Exists(Path.Combine(gameDir, "mods")))
+                    continue;
+                if (!visitedRoots.Add(gameDir))
+                    continue;
+
+                string instName = Path.GetFileName(gameDir.TrimEnd('\\', '/'));
+                if (string.IsNullOrWhiteSpace(instName) || instName.Equals(".minecraft", StringComparison.OrdinalIgnoreCase))
+                    instName = $"{Path.GetFileName(Path.GetDirectoryName(gameDir) ?? "Minecraft")} (.minecraft)";
+
+                var inst = CreateInstance(instName, InferLauncherType(gameDir), gameDir, "ReferencedModsPathDiscovery", "High");
+                ReadVersionMetadata(inst);
+                discovered.Add(inst);
+            }
+        }
+
+        return DeduplicateAndRefresh(discovered);
+    }
+
+    private static string InferLauncherType(string path) =>
+        path.Contains("OneClient", StringComparison.OrdinalIgnoreCase) || path.Contains("Polyfrost", StringComparison.OrdinalIgnoreCase) ? "OneClient"
+        : path.Contains(".sklauncher", StringComparison.OrdinalIgnoreCase) ? "SKlauncher"
+        : path.Contains("PrismLauncher", StringComparison.OrdinalIgnoreCase) ? "Prism Launcher"
+        : path.Contains("MultiMC", StringComparison.OrdinalIgnoreCase) ? "MultiMC"
+        : path.Contains("Modrinth", StringComparison.OrdinalIgnoreCase) ? "Modrinth App"
+        : path.Contains("theseus", StringComparison.OrdinalIgnoreCase) ? "Modrinth App"
+        : path.Contains("CurseForge", StringComparison.OrdinalIgnoreCase) ? "CurseForge"
+        : path.Contains("ATLauncher", StringComparison.OrdinalIgnoreCase) ? "ATLauncher"
+        : path.Contains("GDLauncher", StringComparison.OrdinalIgnoreCase) ? "GDLauncher"
+        : path.Contains("xmcl", StringComparison.OrdinalIgnoreCase) ? "XMCL"
+        : path.Contains(".hmcl", StringComparison.OrdinalIgnoreCase) ? "HMCL"
+        : path.Contains("PCL2", StringComparison.OrdinalIgnoreCase) ? "PCL2"
+        : path.Contains("Salwyrr", StringComparison.OrdinalIgnoreCase) ? "Salwyrr"
+        : path.Contains("Lunar", StringComparison.OrdinalIgnoreCase) ? "Lunar Client"
+        : path.Contains("Feather", StringComparison.OrdinalIgnoreCase) ? "Feather"
+        : path.Contains("Badlion", StringComparison.OrdinalIgnoreCase) ? "Badlion"
+        : path.Contains("LabyMod", StringComparison.OrdinalIgnoreCase) ? "LabyMod"
+        : path.Contains("tlauncher", StringComparison.OrdinalIgnoreCase) ? "TLauncher"
+        : "RunningProcess";
+
+    private void AddMultiDriveShallowLauncherRoots(List<DiscoveredInstallation> candidates)
+    {
+        try
+        {
+            string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+            foreach (var drive in DriveInfo.GetDrives())
+            {
+                if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
+                string root = drive.RootDirectory.FullName;
+                if (string.Equals(root, sysDrive, StringComparison.OrdinalIgnoreCase)) continue;
+
+                AddDirectoryInstances(Path.Combine(root, "CurseForge", "minecraft", "Instances"), "CurseForge", candidates, "SecondaryDriveCurseForge", "High");
+                AddModrinthProfiles(Path.Combine(root, "ModrinthApp", "profiles"), candidates);
+                AddPrismInstances(Path.Combine(root, "PrismLauncher", "instances"), "Prism Launcher", candidates);
+                AddPrismInstances(Path.Combine(root, "MultiMC", "instances"), "MultiMC", candidates);
+                AddDirectoryInstances(Path.Combine(root, "ATLauncher", "instances"), "ATLauncher", candidates, "SecondaryDriveAtLauncher", "High");
+                AddDirectoryInstances(Path.Combine(root, "GDLauncher", "instances"), "GDLauncher", candidates, "SecondaryDriveGdLauncher", "Medium");
+                AddDirectoryInstances(Path.Combine(root, "Polyfrost", "OneClient", "clusters"), "OneClient", candidates, "SecondaryDriveOneClient", "High");
+                string gamesMc = Path.Combine(root, "Games", "Minecraft");
+                if (Directory.Exists(gamesMc))
+                {
+                    if (Directory.Exists(Path.Combine(gamesMc, "mods")))
+                        candidates.Add(CreateInstance($"Minecraft ({root.TrimEnd('\\')})", "Custom", gamesMc, "SecondaryDriveGames", "Medium"));
+                    else
+                        AddDirectoryInstances(gamesMc, "Custom", candidates, "SecondaryDriveGames", "Low");
+                }
+            }
+        }
+        catch { }
     }
 
     private void ReadOfficialLauncherProfiles(string minecraftRoot, List<DiscoveredInstallation> candidates)
@@ -508,21 +704,74 @@ public class InstallationLocator
 
     private static void ReadVersionMetadata(DiscoveredInstallation instance)
     {
-        string versionFile = Path.Combine(instance.GameDirectory, "versions");
-        if (!Directory.Exists(versionFile)) return;
-        try
+        // 1. Check versions/*.json
+        string versionDir = Path.Combine(instance.GameDirectory, "versions");
+        if (Directory.Exists(versionDir))
         {
-            foreach (string metadata in Directory.EnumerateFiles(versionFile, "*.json", SearchOption.AllDirectories).Take(64))
+            try
             {
-                using var document = JsonDocument.Parse(File.ReadAllText(metadata), new JsonDocumentOptions { MaxDepth = 24 });
-                if (document.RootElement.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
-                    instance.GameVersion ??= id.GetString();
-                break;
+                foreach (string metadata in Directory.EnumerateFiles(versionDir, "*.json", SearchOption.AllDirectories).Take(64))
+                {
+                    using var document = JsonDocument.Parse(File.ReadAllText(metadata), new JsonDocumentOptions { MaxDepth = 24 });
+                    if (document.RootElement.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                        instance.GameVersion ??= id.GetString();
+                    break;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                instance.AvailabilityNote = $"Version metadata unavailable: {ex.GetType().Name}";
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+
+        // 2. Check OneClient cluster.json / Modrinth profile.json / instance folder name
+        foreach (string metaName in new[] { "cluster.json", "profile.json" })
         {
-            instance.AvailabilityNote = $"Version metadata unavailable: {ex.GetType().Name}";
+            string metaPath = Path.Combine(instance.GameDirectory, metaName);
+            if (!File.Exists(metaPath))
+            {
+                string? parent = Path.GetDirectoryName(instance.GameDirectory);
+                if (!string.IsNullOrEmpty(parent))
+                    metaPath = Path.Combine(parent, metaName);
+            }
+            if (!File.Exists(metaPath)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(metaPath), new JsonDocumentOptions { MaxDepth = 24 });
+                var r = doc.RootElement;
+                instance.GameVersion ??= GetString(r, "mc_version") ?? GetString(r, "game_version") ?? GetString(r, "gameVersion");
+                instance.Loader ??= GetString(r, "mod_loader") ?? GetString(r, "loader");
+                instance.LoaderVersion ??= GetString(r, "loader_version") ?? GetString(r, "loaderVersion");
+            }
+            catch { }
+        }
+
+        // 3. Infer MC version & loader from logs/latest.log header line (first 30 lines)
+        string latestLog = Path.Combine(instance.LogsPath, "latest.log");
+        if ((instance.GameVersion == null || instance.Loader == null) && File.Exists(latestLog))
+        {
+            try
+            {
+                int linesRead = 0;
+                foreach (string line in File.ReadLines(latestLog))
+                {
+                    if (++linesRead > 30) break;
+                    int loadingIdx = line.IndexOf("Loading Minecraft ", StringComparison.OrdinalIgnoreCase);
+                    if (loadingIdx >= 0)
+                    {
+                        string tail = line[(loadingIdx + "Loading Minecraft ".Length)..].Trim();
+                        string[] parts = tail.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                        if (parts.Length >= 1 && instance.GameVersion == null)
+                            instance.GameVersion = parts[0];
+                        if (tail.Contains("Fabric", StringComparison.OrdinalIgnoreCase)) instance.Loader ??= "Fabric";
+                        else if (tail.Contains("Quilt", StringComparison.OrdinalIgnoreCase)) instance.Loader ??= "Quilt";
+                        else if (tail.Contains("NeoForge", StringComparison.OrdinalIgnoreCase)) instance.Loader ??= "NeoForge";
+                        else if (tail.Contains("Forge", StringComparison.OrdinalIgnoreCase)) instance.Loader ??= "Forge";
+                        break;
+                    }
+                }
+            }
+            catch { }
         }
     }
 

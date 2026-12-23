@@ -173,12 +173,20 @@ public static class StandaloneHtmlExporter
         sb.AppendLine("            <div class=\"gauge-info\">");
         sb.AppendLine("              <h2 class=\"panel-title\">Cheating Likelihood Estimate</h2>");
         sb.AppendLine($"              <p class=\"panel-sub\">{E(!string.IsNullOrWhiteSpace(report.Verdict.LikelihoodSummary) ? report.Verdict.LikelihoodSummary : report.Verdict.Recommendation)}</p>");
+        sb.AppendLine($"              <p class=\"panel-sub mono\" style=\"margin-top:6px\">Active Instance Risk: <strong>{report.Verdict.ActiveSessionRiskPercent}%</strong> &middot; Historical / External Risk: <strong>{report.Verdict.HistoricalExternalRiskPercent}%</strong></p>");
         if (report.Verdict.LikelihoodFactors.Count > 0)
         {
             sb.AppendLine("              <ul class=\"factor-list\">");
             foreach (var factor in report.Verdict.LikelihoodFactors)
                 sb.AppendLine($"                <li>{E(factor)}</li>");
             sb.AppendLine("              </ul>");
+        }
+        if (report.Verdict.ScoreBreakdown.Count > 0)
+        {
+            sb.AppendLine("              <details style=\"margin-top:8px\"><summary style=\"cursor:pointer;font-size:12px;color:#93c5fd\">Why this score? Exact point breakdown</summary><ul class=\"factor-list\" style=\"margin-top:6px\">");
+            foreach (var b in report.Verdict.ScoreBreakdown)
+                sb.AppendLine($"                <li class=\"mono\">{E(b)}</li>");
+            sb.AppendLine("              </ul></details>");
         }
         sb.AppendLine("            </div>");
         sb.AppendLine("          </div>");
@@ -221,7 +229,44 @@ public static class StandaloneHtmlExporter
         AppendKpiTile(sb, "Session Logs (.log.gz)", report.SessionLogCorrelations.Count.ToString(), "");
         sb.AppendLine("        </div>");
 
-        // 2b. Key Critical / High Alerts right on Overview when detected
+        // 2b. Per-Instance "Did a Hack Load in This Instance?" Verdict Table
+        sb.AppendLine("        <div class=\"panel\" style=\"margin-bottom:16px\">");
+        sb.AppendLine("          <div class=\"panel-head\">");
+        sb.AppendLine($"            <div><h2 class=\"panel-title\">Did a Hack Load in Each Instance? ({report.MinecraftInstallations.Count})</h2><p class=\"panel-sub\">Separates cheats actually loaded in a Minecraft instance from external downloads or previous Windows installs (e.g., Windows.old)</p></div>");
+        sb.AppendLine("            <button type=\"button\" class=\"btn-link no-print\" onclick=\"jumpTab('tab-mods')\">Inspect mods &rarr;</button>");
+        sb.AppendLine("          </div>");
+        if (report.MinecraftInstallations.Count == 0)
+        {
+            sb.AppendLine("          <div class=\"empty-state\">No Minecraft instances were detected in known launcher roots or running processes.</div>");
+        }
+        else
+        {
+            sb.AppendLine("          <div class=\"table-scroll\"><table class=\"tbl\"><thead><tr><th>Instance</th><th>Loader / Version</th><th>Mods (Total / Verified)</th><th>Active?</th><th>Hack Loaded?</th><th>Evidence Summary</th></tr></thead><tbody>");
+            foreach (var inst in report.MinecraftInstallations)
+            {
+                string loadedPill = inst.HackLoadedStatus.StartsWith("YES", StringComparison.OrdinalIgnoreCase)
+                    ? "pill-danger"
+                    : inst.HackLoadedStatus.StartsWith("POSSIBLE", StringComparison.OrdinalIgnoreCase)
+                        ? "pill-warn"
+                        : inst.HackLoadedStatus.StartsWith("UNVERIFIED", StringComparison.OrdinalIgnoreCase)
+                            ? "pill-muted"
+                            : "pill-ok";
+                string verLabel = $"{inst.Loader ?? "Unknown"} {inst.GameVersion ?? ""}".Trim();
+                string activeLabel = inst.IsActiveProcessInstance ? $"YES (PID {inst.ActiveProcessId})" : "No";
+                sb.AppendLine("            <tr>");
+                sb.AppendLine($"              <td><strong>{E(inst.Name)}</strong><br/><span class=\"mono text-muted\">{E(inst.LauncherType)}</span></td>");
+                sb.AppendLine($"              <td class=\"mono\">{E(verLabel)}</td>");
+                sb.AppendLine($"              <td class=\"mono\">{inst.ModsInspected} / {inst.VerifiedModsCount}</td>");
+                sb.AppendLine($"              <td><span class=\"pill {(inst.IsActiveProcessInstance ? "pill-ok" : "pill-muted")}\">{E(activeLabel)}</span></td>");
+                sb.AppendLine($"              <td><span class=\"pill {loadedPill}\">{E(inst.HackLoadedStatus)}</span></td>");
+                sb.AppendLine($"              <td>{E(inst.HackLoadedReason)}</td>");
+                sb.AppendLine("            </tr>");
+            }
+            sb.AppendLine("          </tbody></table></div>");
+        }
+        sb.AppendLine("        </div>");
+
+        // 2c. Key Critical / High Alerts right on Overview when detected
         var topAlerts = report.Findings
             .Where(f => f.Severity >= Severity.High && f.Classification != FindingClassification.Informational)
             .OrderByDescending(f => f.Severity)

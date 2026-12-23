@@ -732,28 +732,36 @@ public class RegistryScanner
                     Significance = $"ShimCache retains historical path matching '{label}'"
                 });
 
+                bool isWindowsOld = cleanPath.Contains(@"\windows.old\", StringComparison.OrdinalIgnoreCase);
                 findings.Add(new FindingRecord
                 {
                     RuleId = "REG-SHIMCACHE-CHEAT",
-                    DetectionName = $"Windows ShimCache (AppCompatCache) Trace: {label}",
-                    FindingTitle = $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}" + (existsOnDisk ? string.Empty : " (Deleted)"),
+                    DetectionName = isWindowsOld
+                        ? $"Previous OS Install (Windows.old) ShimCache Trace: {label}"
+                        : $"Windows ShimCache (AppCompatCache) Trace: {label}",
+                    FindingTitle = (isWindowsOld ? "[Windows.old] " : string.Empty) +
+                        $"Windows ShimCache Trace: {Path.GetFileName(cleanPath)}" + (existsOnDisk ? string.Empty : " (Deleted)"),
                     Category = FindingCategory.RegistryArtifact,
                     EvidenceCategory = EvidenceCategory.Historical,
                     Classification = FindingClassification.NeedsReview,
-                    Severity = existsOnDisk ? Severity.Medium : Severity.High,
-                    EvidenceStrength = EvidenceStrength.Moderate,
+                    Severity = isWindowsOld ? Severity.Medium : (existsOnDisk ? Severity.Medium : Severity.High),
+                    EvidenceStrength = isWindowsOld ? EvidenceStrength.Weak : EvidenceStrength.Moderate,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.HistoricalArtifact,
                     EvidenceTier = EvidenceTier.UnverifiedHistoricalLead,
                     EvidenceTierExplicitlySet = true,
-                    EvidenceBasis = "Unverified Historical Lead (filename/path only in ShimCache; cannot rule out a renamed benign file without Amcache SHA-1 or recovered bytes).",
+                    EvidenceBasis = isWindowsOld
+                        ? "Previous OS Install (Windows.old) — leftover path from prior Windows installation; not active in current Minecraft instance."
+                        : "Unverified Historical Lead (filename/path only in ShimCache; cannot rule out a renamed benign file without Amcache SHA-1 or recovered bytes).",
                     SoftwareState = SoftwareEvidenceState.SoftwarePresent,
                     EvidenceSource = "Registry (AppCompatCache/ShimCache)",
                     FilePath = cleanPath,
                     IsInScanWindow = false,
                     Interpretation = $"Windows kernel AppCompatCache (ShimCache) contains '{cleanPath}' matching '{label}'" +
-                        (existsOnDisk ? " (file still present)." : " (file no longer exists on disk — deleted)."),
-                    AlternativeLegitimateExplanations = "File was browsed/executed earlier or could have been a benign renamed executable.",
+                        (isWindowsOld ? " (inside C:\\Windows.old — previous OS install, not current active instance)." : existsOnDisk ? " (file still present)." : " (file no longer exists on disk — deleted)."),
+                    AlternativeLegitimateExplanations = isWindowsOld
+                        ? "Retained in Windows.old from an earlier Windows OS installation prior to upgrade/reset."
+                        : "File was browsed/executed earlier or could have been a benign renamed executable.",
                     WhatIsProven = $"Path '{cleanPath}' is recorded in HKLM AppCompatCache.",
                     WhatIsNotProven = "ShimCache alone proves compatibility/presence tracking, not exact match-time execution or file content."
                 });

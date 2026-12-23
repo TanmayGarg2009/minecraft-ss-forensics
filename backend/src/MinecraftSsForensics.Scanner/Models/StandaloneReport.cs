@@ -216,6 +216,13 @@ public class MinecraftInstallationInfo
     public bool IsAccessible { get; set; }
     public string? AvailabilityNote { get; set; }
     public string InspectionStatus { get; set; } = "Pending";
+    public bool IsActiveProcessInstance { get; set; }
+    public int? ActiveProcessId { get; set; }
+    public int VerifiedModsCount { get; set; }
+    public int UnverifiedModsCount { get; set; }
+    public int ProhibitedModsCount { get; set; }
+    public string HackLoadedStatus { get; set; } = "UNVERIFIED - INCOMPLETE";
+    public string HackLoadedReason { get; set; } = "Scan pending.";
 }
 
 public class JavaRuntimeInfo
@@ -472,9 +479,12 @@ public class InvestigationVerdict
 
     public string OverallAssessment { get; set; } = NoProhibitedIndicators;
     public int LikelihoodScorePercent { get; set; } = 0;
+    public int ActiveSessionRiskPercent { get; set; } = 0;
+    public int HistoricalExternalRiskPercent { get; set; } = 0;
     public string LikelihoodBand { get; set; } = "Very Low";
     public string LikelihoodSummary { get; set; } = string.Empty;
     public List<string> LikelihoodFactors { get; set; } = new();
+    public List<string> ScoreBreakdown { get; set; } = new();
     public string Recommendation { get; set; } = "No known prohibited indicators detected within the scanner's tested coverage.";
     public List<string> KeyTakeaways { get; set; } = new();
     public List<string> UnansweredQuestions { get; set; } = new();

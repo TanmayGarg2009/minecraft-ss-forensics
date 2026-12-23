@@ -134,7 +134,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "5.0.0",
+            ScannerVersion = "5.1.0",
             ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
@@ -190,18 +190,68 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     }),
                     StringComparer.OrdinalIgnoreCase);
 
+                var seedPaths = new List<string?>();
+                var openJarPaths = new List<string>();
+
                 foreach (var p in preScannedProcesses)
                 {
-                    if (!p.IsGameProcess || string.IsNullOrWhiteSpace(p.GameDirectory))
+                    if (!p.IsGameProcess)
                         continue;
 
-                    string fullGd;
-                    try { fullGd = Path.GetFullPath(p.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
-                    catch { fullGd = p.GameDirectory; }
-
-                    if (knownDirs.Add(fullGd))
+                    if (!string.IsNullOrWhiteSpace(p.ExecutablePath))
+                        seedPaths.Add(p.ExecutablePath);
+                    if (!string.IsNullOrWhiteSpace(p.GameDirectory))
                     {
-                        discoveredInstallations.Add(_installationLocator.CreateRuntimeDiscoveredInstance(fullGd));
+                        seedPaths.Add(p.GameDirectory);
+                        string fullGd;
+                        try { fullGd = Path.GetFullPath(p.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                        catch { fullGd = p.GameDirectory; }
+
+                        if (knownDirs.Add(fullGd))
+                        {
+                            discoveredInstallations.Add(_installationLocator.CreateRuntimeDiscoveredInstance(fullGd));
+                        }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(p.ClientJarPath))
+                        seedPaths.Add(p.ClientJarPath);
+
+                    foreach (var mp in p.AdditionalModsPaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(mp))
+                        {
+                            seedPaths.Add(mp);
+                            openJarPaths.Add(mp);
+                        }
+                    }
+
+                    foreach (var lp in p.OpenLogPaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(lp))
+                            seedPaths.Add(lp);
+                    }
+
+                    foreach (var oh in p.OpenHandleJarPaths)
+                    {
+                        if (!string.IsNullOrWhiteSpace(oh))
+                        {
+                            openJarPaths.Add(oh);
+                            seedPaths.Add(oh);
+                        }
+                    }
+                }
+
+                // Dynamically discover sibling clusters/instances/profiles/modpacks for ANY launcher (e.g. OneClient, custom launchers)
+                if (seedPaths.Count > 0 || openJarPaths.Count > 0)
+                {
+                    foreach (var sib in _installationLocator.DiscoverSiblingInstancesFromRuntimeHints(seedPaths, openJarPaths))
+                    {
+                        string fullSib;
+                        try { fullSib = Path.GetFullPath(sib.GameDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+                        catch { fullSib = sib.GameDirectory; }
+
+                        if (knownDirs.Add(fullSib))
+                            discoveredInstallations.Add(sib);
                     }
                 }
             }
@@ -395,6 +445,16 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                     foreach (var jar in EnumerateFilesBounded(inst.ModsPath, maxDepth: 3, p => p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase), maxFiles: 400))
                     {
                         modJars.Add((Path: jar, Instance: inst));
+                    }
+
+                    // Also inspect Polyfrost OneClient Hotwire overlay JARs (hotwire\added\*.jar) if present
+                    string hotwireAdded = Path.Combine(inst.GameDirectory, "hotwire", "added");
+                    if (Directory.Exists(hotwireAdded))
+                    {
+                        foreach (var jar in EnumerateFilesBounded(hotwireAdded, maxDepth: 2, p => p.EndsWith(".jar", StringComparison.OrdinalIgnoreCase), maxFiles: 250))
+                        {
+                            modJars.Add((Path: jar, Instance: inst));
+                        }
                     }
 
                     // Inspect disabled, zipped, or disguised ZIP/PE files up to depth 2 inside mods/
@@ -3533,16 +3593,17 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // v3.3.2: Smart escalation & session-log cross-check for deleted Prefetch/USN mod JARs and Temp DLLs.
         EvaluateAndEmitPrefetchDeletedTargets(report, pendingPrefetchDeletedRecords, usnDeletedEvents, latestJavawStartUtc);
 
-        // v5.0.0: Enrich deleted mod JAR findings with multi-session .log.gz corroboration notes
+        // v5.0.0: Enrich deleted mod JAR findings with multi-session .log.gz corroboration notes (only if not already cross-checked!)
         if (report.SessionLogCorrelations.Count > 0)
         {
             foreach (var f in report.Findings.Where(x =>
                 x.RuleId is "EXEC-PREFETCH-DELETED-TARGET" or "RECOVERED-MFT-METADATA-ONLY" &&
                 !string.IsNullOrWhiteSpace(x.FilePath) &&
-                x.FilePath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase)))
+                x.FilePath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) &&
+                !x.Interpretation.Contains("Session log cross-check", StringComparison.OrdinalIgnoreCase)))
             {
                 string corr = SessionLogCorrelator.CorrelateDeletedJarToSessions(f.FilePath!, f.ObservedTimestamp, report.SessionLogCorrelations);
-                if (!string.IsNullOrWhiteSpace(corr) && !f.Interpretation.Contains(corr, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrWhiteSpace(corr))
                     f.Interpretation += $" • Session log cross-check: {corr}";
             }
         }
@@ -3631,12 +3692,18 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         // Build chronological forensic timeline across processes, findings, and execution history
         PopulateTimelineEvents(report);
 
-        // Compute calibrated cheating likelihood score
+        // v5.1.0: Determine explicit per-instance "Hack Loaded in Instance?" verdict
+        EvaluateInstanceHackLoadedVerdicts(report);
+
+        // Compute calibrated cheating likelihood score with transparent breakdown
         var likelihood = CheatingLikelihoodCalculator.Evaluate(report, hasUnavailableRequiredTelemetry);
         report.Verdict.LikelihoodScorePercent = likelihood.ScorePercent;
+        report.Verdict.ActiveSessionRiskPercent = likelihood.ActiveSessionRiskPercent;
+        report.Verdict.HistoricalExternalRiskPercent = likelihood.HistoricalExternalRiskPercent;
         report.Verdict.LikelihoodBand = likelihood.Band;
         report.Verdict.LikelihoodSummary = likelihood.Summary;
         report.Verdict.LikelihoodFactors = likelihood.Factors.ToList();
+        report.Verdict.ScoreBreakdown = likelihood.ScoreBreakdown?.ToList() ?? new List<string>();
 
         // Cryptographic Seal
         report.ReportIntegrityHash = ReportIntegrityValidator.ComputeReportSeal(report);
@@ -5203,6 +5270,116 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
     }
 
     /// <summary>
+    /// Computes an explicit per-instance "Did a hack load in this instance?" verdict separating
+    /// live/installed instance evidence from external/historical traces (e.g., Windows.old or Edge downloads).
+    /// </summary>
+    public static void EvaluateInstanceHackLoadedVerdicts(StandaloneReport report)
+    {
+        if (report?.MinecraftInstallations == null)
+            return;
+
+        var activeJavaws = report.RunningProcesses
+            .Where(p => p.ProcessName.StartsWith("java", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        var externalHistoricalHits = report.Findings
+            .Where(f => f.Classification != FindingClassification.Informational &&
+                        f.Severity >= Severity.Medium &&
+                        (f.RuleId is "BROWSER-CHEAT-DOWNLOAD" or "HIST-SEARCHINDEX-HIT" or "REG-SHIMCACHE-CHEAT" or "MEM-EXPLORER-CHEAT-TRACE" or "MEM-DPS-CHEAT-TRACE"))
+            .ToList();
+
+        foreach (var inst in report.MinecraftInstallations)
+        {
+            var instMods = report.ModInventory
+                .Where(m => string.Equals(m.MinecraftInstanceId, inst.InstanceId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            inst.ModsInspected = instMods.Count;
+            inst.VerifiedModsCount = instMods.Count(m => m.Verified);
+            inst.UnverifiedModsCount = instMods.Count(m => !m.Verified);
+            inst.ProhibitedModsCount = instMods.Count(m => m.GameplayPolicy.StartsWith("PROHIBITED", StringComparison.OrdinalIgnoreCase));
+
+            var matchedProc = activeJavaws.FirstOrDefault(p =>
+            {
+                if (!string.IsNullOrWhiteSpace(inst.RootPath) &&
+                    !string.IsNullOrWhiteSpace(p.SanitizedCommandLine) &&
+                    p.SanitizedCommandLine.Contains(inst.RootPath, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (!string.IsNullOrWhiteSpace(inst.RootPath) &&
+                    !string.IsNullOrWhiteSpace(p.ExecutablePath) &&
+                    inst.RootPath.Contains("OneClient", StringComparison.OrdinalIgnoreCase) &&
+                    p.ExecutablePath.Contains("OneClient", StringComparison.OrdinalIgnoreCase) &&
+                    instMods.Count > 0)
+                    return true;
+                return false;
+            });
+
+            if (matchedProc != null)
+            {
+                inst.IsActiveProcessInstance = true;
+                inst.ActiveProcessId = matchedProc.ProcessId;
+            }
+
+            string rootLower = (inst.RootPath ?? string.Empty).ToLowerInvariant();
+            string modsLower = (inst.ModsPath ?? string.Empty).ToLowerInvariant();
+
+            var instFindings = report.Findings.Where(f =>
+                f.Classification != FindingClassification.Informational &&
+                (string.Equals(f.MinecraftInstanceId, inst.InstanceId, StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrEmpty(rootLower) && !string.IsNullOrEmpty(f.FilePath) && f.FilePath.StartsWith(rootLower, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrEmpty(modsLower) && !string.IsNullOrEmpty(f.FilePath) && f.FilePath.StartsWith(modsLower, StringComparison.OrdinalIgnoreCase)) ||
+                 (matchedProc != null && f.ProcessId == matchedProc.ProcessId))).ToList();
+
+            var verifiedLoadedHits = instFindings.Where(f =>
+                f.RuleId is "CHEAT-BYTECODE-CLASS" or "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or
+                    "PROC-METASPACE-ORPHAN-CLASS" or "PROC-MANUAL-MAPPED-PE" or "PROC-ZEROED-PE-HEADER" or
+                    "PROC-COW-TEXT-PATCH" or "PROC-INJECTED-JNI-DLL" or "MOD-SINGLE-FEATURE-REACH" or
+                    "MOD-SINGLE-FEATURE-TIMER-SPEED" or "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER" or
+                    "MOD-PROHIBITED-POLICY" or "CHEAT-LOGGZ-HISTORY" or "CHEAT-LOG-LATEST-MATCH").ToList();
+
+            var reviewHits = instFindings.Where(f =>
+                f.Severity >= Severity.Medium &&
+                f.RuleId is "MOD-EMBEDDED-EXECUTABLE" or "MOD-RESOURCEPACK-XRAY" or "MOD-ACTIVE-XRAY-RESOURCEPACK" or
+                    "MOD-BEHAVIORAL-COMBAT-CLIENT" or "PROC-SUSP-TEMP-MODULE" or "PROC-UNBACKED-THREAD" or
+                    "PROC-PEB-UNLINKED-DLL" or "EXEC-PREFETCH-DELETED-TARGET").ToList();
+
+            string extNote = externalHistoricalHits.Count > 0
+                ? $" ({externalHistoricalHits.Count} external/previous-OS lead(s) found outside this instance — see History tab.)"
+                : string.Empty;
+
+            if (verifiedLoadedHits.Count > 0)
+            {
+                inst.HackLoadedStatus = "YES - VERIFIED LOADED";
+                inst.HackLoadedReason = $"Confirmed cheat/injection evidence in instance: {string.Join(", ", verifiedLoadedHits.Select(h => h.FindingTitle).Distinct().Take(3))}.";
+            }
+            else if (reviewHits.Count > 0)
+            {
+                inst.HackLoadedStatus = "POSSIBLE - REVIEW";
+                inst.HackLoadedReason = $"Suspicious item(s) tied to instance (not confirmed cheat bytecode): {string.Join(", ", reviewHits.Select(h => h.FindingTitle).Distinct().Take(3))}.{extNote}";
+            }
+            else if (!inst.IsAccessible || (matchedProc != null && matchedProc.ModuleStatus != ModuleEnumerationStatus.Complete))
+            {
+                inst.HackLoadedStatus = "UNVERIFIED - INCOMPLETE";
+                inst.HackLoadedReason = !inst.IsAccessible
+                    ? $"Instance directory was inaccessible ({inst.AvailabilityNote ?? "restricted"})."
+                    : "Active JVM module enumeration was incomplete; cannot rule out hidden loaded modules.";
+            }
+            else if (instMods.Count == 0 && matchedProc != null)
+            {
+                inst.HackLoadedStatus = "UNVERIFIED - NO MODS FOUND";
+                inst.HackLoadedReason = $"Active javaw.exe PID {matchedProc.ProcessId} mapped here, but 0 JARs were found in mods/ (check launcher cluster path or vanilla session).{extNote}";
+            }
+            else
+            {
+                inst.HackLoadedStatus = "NO - CLEAN";
+                inst.HackLoadedReason = instMods.Count > 0
+                    ? $"Inspected {instMods.Count} mod JAR(s) ({inst.VerifiedModsCount} hash-verified) with zero cheat bytecode, injection, or cheat-log matches.{extNote}"
+                    : $"No mods installed and no cheat/injection evidence tied to this instance.{extNote}";
+            }
+        }
+    }
+
+    /// <summary>
     /// Systemic post-correlation false-positive hygiene pass:
     /// 1) Auto-downgrades validly Authenticode-signed trusted-publisher binaries (excluding BYOVD and explicit cheat/injection proof).
     /// 2) Classifies known screenshare/audit tools as Informational ("Audit/SS Utility").
@@ -5454,18 +5631,31 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 string logCrossCheckNote = isModJar
                     ? CrossCheckDeletedJarAgainstSessionLogs(missingPath, report, sessionLogCache)
                     : string.Empty;
+                bool listedInSessionLog = logCrossCheckNote.Contains("WAS listed in", StringComparison.OrdinalIgnoreCase);
+
+                // If the deleted JAR was literally listed as a loaded mod in Fabric/Forge's own log AND the only
+                // escalation reason was an unrelated Temp DLL in the same 60-min window, do NOT scream High/Tampering!
+                bool onlyUnrelatedTempDll = reasons.Count == 1 && pairedTempDll;
+                bool downgradeListedMod = listedInSessionLog && onlyUnrelatedTempDll && !hasCheatMatch;
 
                 Severity severity;
                 FindingClassification classification;
                 EvidenceStrength strength;
                 string escalationSummary;
 
-                if (hasCorroboration)
+                if (hasCorroboration && !downgradeListedMod)
                 {
                     severity = Severity.High;
                     classification = FindingClassification.StrongIndicator;
                     strength = EvidenceStrength.Strong;
                     escalationSummary = $"Escalated to High (Anti-Forensic Tampering): {string.Join("; ", reasons)}.";
+                }
+                else if (downgradeListedMod)
+                {
+                    severity = Severity.Medium;
+                    classification = FindingClassification.NeedsReview;
+                    strength = EvidenceStrength.Weak;
+                    escalationSummary = "Listed in loader's own session mod list; unrelated Temp DLL cleanup in the same window does not prove self-destruct cheating — categorized as Needs Review.";
                 }
                 else if (isUpdatedModSibling)
                 {

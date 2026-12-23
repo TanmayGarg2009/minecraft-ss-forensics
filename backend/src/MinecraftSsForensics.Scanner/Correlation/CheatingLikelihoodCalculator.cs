@@ -9,7 +9,10 @@ public sealed record CheatingLikelihoodResult(
     int ScorePercent,
     string Band,
     string Summary,
-    IReadOnlyList<string> Factors);
+    IReadOnlyList<string> Factors,
+    int ActiveSessionRiskPercent = 0,
+    int HistoricalExternalRiskPercent = 0,
+    IReadOnlyList<string>? ScoreBreakdown = null);
 
 /// <summary>
 /// Computes a calibrated 0-99% cheating likelihood estimate using corroborated evidence weights.
@@ -28,6 +31,7 @@ public static class CheatingLikelihoodCalculator
 
         var primaryFactors = new List<string>();
         var contextFactors = new List<string>();
+        var scoreBreakdown = new List<string>();
 
         int runtimeBucket = 0;
         int artifactBucket = 0;
@@ -63,6 +67,19 @@ public static class CheatingLikelihoodCalculator
             if (IsInformationalNonCheat(f))
                 continue;
 
+            bool isWindowsOldLeftover = f.FindingTitle.StartsWith("[Windows.old]", StringComparison.OrdinalIgnoreCase) ||
+                                      (f.FilePath?.Contains(@"\windows.old\", StringComparison.OrdinalIgnoreCase) ?? false);
+            if (isWindowsOldLeftover)
+            {
+                if (seenClusters.Add($"WINOLD:{f.RuleId}:{f.FilePath ?? f.FindingTitle}"))
+                {
+                    executionBucket += 6;
+                    primaryFactors.Add($"+[Previous OS Install: Windows.old] {f.RuleId}: {f.FindingTitle}");
+                    scoreBreakdown.Add($"+6 pts [Windows.old Leftover] {f.RuleId}: {f.FindingTitle}");
+                }
+                continue;
+            }
+
             EvidenceTierClassifier.ApplyTierAndRecency(f, referenceNow, javawStartUtc);
             double recencyMult = EvidenceTierClassifier.GetRecencyMultiplier(f.RecencyBucket);
             bool isRecent7dOrActive = f.RecencyBucket is RecencyBucket.ActiveSession or RecencyBucket.Under24Hours or RecencyBucket.Under7Days;
@@ -83,6 +100,7 @@ public static class CheatingLikelihoodCalculator
                 {
                     corroboratingVerifiedSignals++;
                     primaryFactors.Add($"+[Verified Proof] Live Minecraft runtime ({f.RuleId}): {f.FindingTitle}");
+                    scoreBreakdown.Add($"+{(firstInCluster ? 48 : 4)} pts [Active/Runtime] {f.RuleId}: {f.FindingTitle}");
                 }
             }
             else if (f.RuleId.Equals("PROC-CHEAT-PROCESS-RUNNING", StringComparison.OrdinalIgnoreCase))
@@ -162,6 +180,7 @@ public static class CheatingLikelihoodCalculator
                     string ageLabel = EvidenceTierClassifier.FormatBucketLabel(f.RecencyBucket);
                     string tierTag = isVerifiedTier ? "Verified Proof" : "Historical Lead";
                     primaryFactors.Add($"+[{tierTag}, {ageLabel}] {f.RuleId}: {f.FindingTitle}");
+                    scoreBreakdown.Add($"+{(int)Math.Round(basePts * effMult)} pts [{(inMinecraftDir ? "Instance" : "External")}, {tierTag}, {ageLabel}] {f.RuleId}: {f.FindingTitle}");
                 }
             }
             else if (IsDisguisedOrCloakedPayload(f))
@@ -201,6 +220,7 @@ public static class CheatingLikelihoodCalculator
                     string ageLabel = EvidenceTierClassifier.FormatBucketLabel(f.RecencyBucket);
                     string tierTag = isFilenameOnlyLead ? "Filename Lead" : EvidenceTierClassifier.FormatTierLabel(f.EvidenceTier);
                     primaryFactors.Add($"+[{tierTag}, {ageLabel}] {f.RuleId}: {f.FindingTitle}");
+                    scoreBreakdown.Add($"+{scaledPts} pts [History/External, {tierTag}, {ageLabel}] {f.RuleId}: {f.FindingTitle}");
                 }
             }
             else if (IsAntiForensicSignal(f))
@@ -253,6 +273,16 @@ public static class CheatingLikelihoodCalculator
         bool hasAnyVerifiedProof = hasDirectMinecraftRuntime || hasActiveCheatProcess || hasConfirmedCheatBytecodeInMc ||
                                    hasHistoricalCheatLogInMc || hasVerifiedProofInMc || hasVerifiedProofHistorical || hasVerifiedRecentProof;
         bool hasHighConfidenceAntiForensic = tamperBucket >= 12;
+
+        // Also record exact bucket subtotals if scoreBreakdown is sparse
+        if (scoreBreakdown.Count == 0 && rawScore > 0)
+        {
+            if (runtimeBucket > 0) scoreBreakdown.Add($"+{runtimeBucket} pts [Active Runtime]");
+            if (artifactBucket > 0) scoreBreakdown.Add($"+{artifactBucket} pts [Artifacts/Mods]");
+            if (executionBucket > 0) scoreBreakdown.Add($"+{executionBucket} pts [Execution/History]");
+            if (tamperBucket > 0) scoreBreakdown.Add($"+{tamperBucket} pts [Anti-Forensic]");
+            if (contextBucket > 0) scoreBreakdown.Add($"+{contextBucket} pts [Contextual Review]");
+        }
 
         // Strict v5.0.0 corroboration-based scoring:
         // - Uncorroborated weak/circumstantial signals (filename-only MRU/LNK/USN/Prefetch/ShimCache,
@@ -322,7 +352,22 @@ public static class CheatingLikelihoodCalculator
             factors.Add("No suspicious indicators or cheat artifacts matched inside inspected scope.");
         }
 
-        return new CheatingLikelihoodResult(finalScore, band, summary, factors.Take(8).ToList());
+        int activeRiskPct = Math.Clamp(runtimeBucket + (hasConfirmedCheatBytecodeInMc ? Math.Min(artifactBucket, 60) : 0), 0, 99);
+        int histExternalPct = Math.Clamp(executionBucket + tamperBucket + contextBucket + (hasConfirmedCheatBytecodeInMc ? 0 : artifactBucket), 0, 99);
+        if (!hasAnyVerifiedProof && !hasHighConfidenceAntiForensic)
+        {
+            activeRiskPct = Math.Min(activeRiskPct, 29);
+            histExternalPct = Math.Min(histExternalPct, 29);
+        }
+
+        return new CheatingLikelihoodResult(
+            finalScore,
+            band,
+            summary,
+            factors.Take(8).ToList(),
+            activeRiskPct,
+            histExternalPct,
+            scoreBreakdown.Take(12).ToList());
     }
 
     private static string BuildSummary(

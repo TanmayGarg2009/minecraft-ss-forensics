@@ -536,6 +536,9 @@ public class BrowserHistoryScanner
                             VisitCount = 1
                         });
 
+                        bool isHighConfidenceDeletedDownload = matchesDeletedArtifact &&
+                            (intoMinecraftFolder || fileCandidate.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                             fileCandidate.EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
                         findings.Add(new FindingRecord
                         {
                             RuleId = "BROWSER-DELETED-OR-MC-DOWNLOAD",
@@ -543,9 +546,9 @@ public class BrowserHistoryScanner
                             FindingTitle = $"Browser Download ({reasonLabel}): {fileCandidate}",
                             Category = FindingCategory.BrowserHistory,
                             EvidenceCategory = EvidenceCategory.Historical,
-                            Classification = matchesDeletedArtifact ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
-                            Severity = matchesDeletedArtifact ? Severity.High : Severity.Medium,
-                            EvidenceStrength = matchesDeletedArtifact ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                            Classification = isHighConfidenceDeletedDownload ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
+                            Severity = isHighConfidenceDeletedDownload ? Severity.High : (matchedKeyword != null || intoMinecraftFolder ? Severity.Medium : Severity.Low),
+                            EvidenceStrength = isHighConfidenceDeletedDownload ? EvidenceStrength.Strong : EvidenceStrength.Weak,
                             Confidence = ConfidenceLevel.High,
                             DetectionMethod = DetectionMethod.HistoricalArtifact,
                             EvidenceSource = $"Browser Downloads ({browserName})",

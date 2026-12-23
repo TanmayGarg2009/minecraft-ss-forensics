@@ -58,7 +58,7 @@ public static class ConsoleReportRenderer
             _ => ConsoleColor.Green
         };
         output.Write(" Cheat Risk  : ");
-        WriteLineColored(output, $"{report.Verdict.LikelihoodScorePercent}% ({report.Verdict.LikelihoodBand})", likelihoodColor, color);
+        WriteLineColored(output, $"{report.Verdict.LikelihoodScorePercent}% ({report.Verdict.LikelihoodBand})  [Active Instance: {report.Verdict.ActiveSessionRiskPercent}% | External/History: {report.Verdict.HistoricalExternalRiskPercent}%]", likelihoodColor, color);
 
         var verdictColor = report.Verdict.OverallAssessment switch
         {
@@ -83,6 +83,23 @@ public static class ConsoleReportRenderer
         output.WriteLine($" Categories: Injection={activeInj} | Confirmed={confCheat} | Tampering={tamperCnt} | Review={reviewCnt}");
         output.WriteLine($" Evidence  : VerifiedProof={report.SummaryCounts.VerifiedProofFindings} | HistoricalLead(FilenameOnly)={report.SummaryCounts.HistoricalLeadFindings} | AntiForensic={report.SummaryCounts.AntiForensicAnomalyFindings} | RecoveredVSS/MFT={report.SummaryCounts.RecoveredDeletedCount} | MetaspaceOrphans={report.SummaryCounts.MetaspaceOrphanClassCount}");
         WriteLineColored(output, new string('-', 68), ConsoleColor.DarkGray, color);
+
+        if (report.MinecraftInstallations.Count > 0)
+        {
+            output.WriteLine();
+            WriteLineColored(output, "INSTANCE VERDICTS — HACK LOADED IN INSTANCE?", ConsoleColor.Cyan, color);
+            foreach (var inst in report.MinecraftInstallations)
+            {
+                var instColor = inst.HackLoadedStatus.StartsWith("YES", StringComparison.OrdinalIgnoreCase) ? ConsoleColor.Red
+                    : inst.HackLoadedStatus.StartsWith("POSSIBLE", StringComparison.OrdinalIgnoreCase) ? ConsoleColor.Yellow
+                    : inst.HackLoadedStatus.StartsWith("UNVERIFIED", StringComparison.OrdinalIgnoreCase) ? ConsoleColor.Gray
+                    : ConsoleColor.Green;
+                string activeTag = inst.IsActiveProcessInstance ? $" [ACTIVE PID {inst.ActiveProcessId}]" : string.Empty;
+                output.Write($"  - {SanitizeForConsole(inst.Name)} ({SanitizeForConsole(inst.LauncherType)}){activeTag} | {inst.ModsInspected} mods -> ");
+                WriteLineColored(output, inst.HackLoadedStatus, instColor, color);
+                output.WriteLine($"    {SanitizeForConsole(inst.HackLoadedReason)}");
+            }
+        }
 
         if (report.RunningProcesses.Count > 0)
         {

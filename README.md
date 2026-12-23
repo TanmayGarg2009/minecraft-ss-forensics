@@ -6,7 +6,7 @@ No kernel drivers, process injection, remote code execution, OAuth/session token
 
 ## Getting Started
 
-### Option 1: Download & Verify Latest Release (`v5.0.0`)
+### Option 1: Download & Verify Latest Release (`v5.1.0`)
 
 **Windows (PowerShell — zero `.NET` runtime prerequisite):**
 
@@ -39,7 +39,7 @@ cd minecraft-ss-forensics
 .\build.ps1 -CrossPlatform
 ```
 
-Running `.\build.ps1 -CrossPlatform` restores NuGet packages, runs all 312 tests, publishes single-file binaries for `win-x64`, `osx-arm64`, `osx-x64`, and `linux-x64` (plus `MinecraftSsLauncher.exe`), exports `knowledge-base-bundle.json`, and generates `checksums.txt` / `checksums.sha256`.
+Running `.\build.ps1 -CrossPlatform` restores NuGet packages, runs all 313 tests, publishes single-file binaries for `win-x64`, `osx-arm64`, `osx-x64`, and `linux-x64` (plus `MinecraftSsLauncher.exe`), exports `knowledge-base-bundle.json`, and generates `checksums.txt` / `checksums.sha256`.
 
 ---
 
@@ -47,7 +47,8 @@ Running `.\build.ps1 -CrossPlatform` restores NuGet packages, runs all 312 tests
 
 1. **Single Consent Prompt** (`MinecraftSsForensics.exe`): Displays the exact local collection scope and privilege status (`Standard User` vs `Administrator`). Press `Enter` or `Y` to run—no gamemode menus or extra configuration questions.
 2. **Automatic Full Coverage**:
-   - Auto-discovers `.minecraft`, Prism Launcher, MultiMC, Modrinth App, CurseForge, Feather, Lunar, SKlauncher, ATLauncher, GDLauncher, TLauncher, Badlion, LabyMod, Flatpak/Snap roots, and any live `--gameDir` passed to a running `javaw.exe`.
+   - Auto-discovers `.minecraft`, **Polyfrost OneClient** (`clusters/*`, `hotwire/added`), Prism Launcher, MultiMC, Modrinth App, CurseForge, Feather, Lunar, SKlauncher, ATLauncher, GDLauncher (Carbon/Next), XMCL, HMCL, PCL2, Salwyrr, Crystal Launcher, TLauncher, Badlion, LabyMod, Flatpak/Snap roots, shallow secondary-drive roots (`D:\`, `E:\`, etc.), and dynamically walks sibling `clusters/`/`instances/`/`profiles/`/`modpacks/`/`versions/` from any running `javaw.exe` or open `.jar` handle.
+   - Evaluates an explicit **per-instance "Hack Loaded?" verdict** (`YES - VERIFIED LOADED`, `POSSIBLE - REVIEW`, `NO - CLEAN`, or `UNVERIFIED - INCOMPLETE`) separating active/installed cheats from external downloads or `Windows.old` leftovers, alongside **Active Instance Risk %** vs. **Historical / External Risk %** and an exact-point **Score Breakdown**.
    - Audits all installed JARs (including nested Jar-in-Jar, disabled/renamed files, disguised `MZ`/`PK` headers, and static dual-mapping bytecode/Mixin rules for `1.20.4–1.21.11` Intermediary and `26.1+` Mojmap) and checks exact hashes against Modrinth batch `/v2/version_files` (plus optional CurseForge `/v1/fingerprints/432` when `CURSEFORGE_API_KEY` or `--curseforge-key` is supplied).
    - Inspects `resourcepacks/` and `shaderpacks/` archives for cloaked `.jar`/`.class`/`.dll`/`.exe`/script payloads or X-Ray markers, plus instance subfolders (`config/`, `saves/`, `screenshots/`, `crash-reports/`).
    - Audits running `java`/`javaw`/macro processes for loaded DLLs, wiped PE headers, JVM `-javaagent`/`-Dfabric.addMods` flags, active AttachListener pipes, open kernel file handles, external memory handles, PEB-unlinked DLLs (Authenticode/DriverStore gated), unbacked threads, `wglSwapBuffers` hooks, **live HotSpot Metaspace class enumeration** (`gHotSpotVMStructs` dynamically resolved via read-only `ReadProcessMemory`), `MEM_IMAGE` Copy-on-Write `.text` scars, and (when elevated) read-only `DPS`/`PcaSvc`/`DcomLaunch`/`DWM`/`Explorer`/`CSRSS` traces.

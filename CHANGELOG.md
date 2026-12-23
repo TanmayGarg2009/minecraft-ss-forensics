@@ -4,6 +4,26 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [5.1.0] - 2026-12-23
+
+### Real-World Multi-Launcher Discovery, Per-Instance "Hack Loaded?" Verdict & False-Positive Fixes
+- **Universal Third-Party Launcher Discovery (`InstallationLocator`, `StandaloneScannerEngine`)**:
+  - Added native discovery for **Polyfrost OneClient** (`clusters\*\mods`, `hotwire\added\*.jar`), **GDLauncher Carbon/Next**, **XMCL**, **HMCL**, **PCL2**, **Salwyrr**, **Crystal Launcher**, **LabyMod v4**, and shallow multi-drive roots across all fixed Windows drives (`D:\`, `E:\`, etc.).
+  - Added `DiscoverSiblingInstancesFromRuntimeHints(...)` to walk upward from any running `javaw.exe` path, `--gameDir`, or open `.jar` handle and automatically discover sibling `clusters/`, `instances/`, `profiles/`, `modpacks/`, and `versions/` directories for arbitrary custom launchers.
+  - Enhanced `ReadVersionMetadata` to extract Minecraft version & loader (`Fabric`, `Quilt`, `NeoForge`, `Forge`) from `cluster.json`, `profile.json`, `versions/*.json`, and `logs/latest.log`.
+- **Per-Instance "Did a Hack Load in Each Instance?" Verdict & Transparent Score Breakdown (`StandaloneScannerEngine`, `CheatingLikelihoodCalculator`, `StandaloneHtmlExporter`, `ConsoleReportRenderer`)**:
+  - Computes explicit per-instance verdict (`YES - VERIFIED LOADED`, `POSSIBLE - REVIEW`, `NO - CLEAN`, or `UNVERIFIED - INCOMPLETE / NO MODS FOUND`) separating hacks actually loaded in a Minecraft instance from external downloads or previous OS installs (`Windows.old`).
+  - Splits risk display into **Active Instance Risk %** vs. **Historical / External Risk %** with an expandable exact-point **Score Breakdown** (`+N pts [...]`).
+- **Critical Real-World False-Positive Fixes**:
+  - **HotSpot Metaspace (`HotSpotMetaspaceScanner`)**: Raised `maxLoaders` from `256` to `8,192` (`maxClasses = 60,000`, `2.5s` cap) so heavily modded Fabric JDK 25 JVMs no longer truncate at 256 hidden lambda loaders.
+  - **JNI/Hook DLL Precision (`ProcessScanner`)**: Stopped flagging bare `SetThreadContext` (used by MinGW `libwinpthread-1.dll` / `imgui-java`) as `PROC-INJECTED-JNI-DLL` — now requires JNI/JVMTI attach imports, native hook markers, cheat strings, or `>= 2` real cross-process injection APIs. Recognized launcher/mod runtime native folders (`metadata\natives\`, `polyplus\natives\`, `.djl.ai`, `onnxruntime-java`, `eos-natives-`, `c2me-opts-natives-`) while keeping `imgui-java*.dll` un-whitelisted for cheat-JAR escalation correlation.
+  - **Prefetch JVM Loader Noise (`HistoricalEvidenceScanner`)**: Excluded built-in Windows shell/UWP/archive apps (`DataExchangeHost`, `DllHost`, `Photos`, `SystemSettings`, `WerFault`, `NanaZip`, `7zFM`, `WinRAR`, etc.) and legitimate Minecraft launchers (`OneClient`, `Modrinth`, `PrismLauncher`, `SKlauncher`, `Lunar`, `Feather`, `CurseForge`, etc.) from `EXEC-PREFETCH-JVM-LOADER`.
+  - **`Windows.old` Leftovers (`ServiceMemoryForensics`, `RegistryScanner`, `CheatingLikelihoodCalculator`)**: Properly tagged `\windows.old\` paths as `[Windows.old]` (`Medium` / `UnverifiedHistoricalLead`, never `Active Session` Critical), stripped stray prefix byte artifacts before drive paths, and capped them out of active-instance risk.
+  - **Installers, Browser Downloads, USN, `$MFT` & Duplicate Cross-Checks**: Extended zero-regex `IsTempInstallerOrUpdater` for glued installer/driver tokens (`PowerToysUserSetup`, `SetupExitLag`, `whql`, `dch`, `driver`), downgraded non-cheat/non-MC deleted browser downloads (e.g., `oCam`) to `Low`, filtered routine launcher log rotation (`hotwire\logs\`, `previous.log`, `last-close.log`) from `HIST-USN-SCOPED-DELETION`, fixed duplicate `Session log cross-check` notes and skipped High Temp-DLL escalation when a JAR was explicitly listed in the loader's mod list, and stopped flooding clean `$MFT` file-copy/OS-upgrade `$SI < $FN` dates as `[TIMESTOMP]`.
+  - Removed UTF-8 BOM from generated `.sha256` and `checksums.txt` manifests in `build.ps1`.
+
+---
+
 ## [5.0.0] - 2026-12-23
 
 ### Two-Tier Evidence Grading, Live HotSpot Metaspace, Dual-Mapping Bytecode Engine & Deep Recovery Forensics

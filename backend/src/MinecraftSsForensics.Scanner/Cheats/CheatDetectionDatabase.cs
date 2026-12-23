@@ -481,7 +481,8 @@ public static class CheatDetectionDatabase
     private static readonly HashSet<string> TempInstallerTokens = new(StringComparer.OrdinalIgnoreCase)
     {
         "setup", "installer", "install", "update", "updater", "squirrel", "nsis",
-        "msiexec", "bootstrapper", "unins000", "uninstall", "vc_redist", "vcredist", "webview2"
+        "msiexec", "bootstrapper", "unins000", "uninstall", "vc_redist", "vcredist", "webview2",
+        "whql", "dch", "redist", "driver"
     };
 
     /// <summary>
@@ -630,7 +631,11 @@ public static class CheatDetectionDatabase
         bool hasInstallerToken = false;
         foreach (string t in TokenizeFileNameStem(stem))
         {
-            if (TempInstallerTokens.Contains(t))
+            if (TempInstallerTokens.Contains(t) ||
+                (!HasMinecraftOrModContext(lower) && (leaf.EndsWith(".exe", StringComparison.Ordinal) || inTemp) &&
+                 (t.StartsWith("setup", StringComparison.Ordinal) || t.EndsWith("setup", StringComparison.Ordinal) ||
+                  t.EndsWith("installer", StringComparison.Ordinal) || t.EndsWith("updater", StringComparison.Ordinal) ||
+                  t.EndsWith("bootstrapper", StringComparison.Ordinal))))
             {
                 hasInstallerToken = true;
                 break;

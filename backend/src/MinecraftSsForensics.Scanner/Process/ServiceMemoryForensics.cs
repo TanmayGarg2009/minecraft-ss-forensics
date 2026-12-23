@@ -300,38 +300,78 @@ public static class ServiceMemoryForensics
                 };
 
                 bool isReviewOnly = hit.IsWiperTool || ruleId is "MEM-DWM-CLEAR-TRACE" or "MEM-DWM-MACRO-TRACE" or "MEM-DCOMLAUNCH-JAR-TRACE" or "MEM-DPS-LOCALHOST-TRACE";
-                bool isHighRisk = !isReviewOnly;
+                string cleanSnippet = StripLeadingGarbageBeforeDrivePath(PrivacyBoundary.RedactString(hit.RawSnippet));
+                bool isWindowsOld = cleanSnippet.Contains(@"\windows.old\", StringComparison.OrdinalIgnoreCase);
+                bool isHighRisk = !isReviewOnly && !isWindowsOld;
                 findings.Add(new FindingRecord
                 {
                     RuleId = ruleId,
-                    DetectionName = $"Live {hit.ServiceLabel} Memory Retains {(isReviewOnly ? "Forensic Trace" : "Cheat Client")}: {hit.MatchedClient}",
-                    FindingTitle = $"{hit.ServiceLabel} Memory Trace: {hit.MatchedClient}",
-                    Category = isReviewOnly ? FindingCategory.ExecutionArtifacts : FindingCategory.CheatArtifact,
+                    DetectionName = isWindowsOld
+                        ? $"Previous OS Install (Windows.old) {hit.ServiceLabel} Trace: {hit.MatchedClient}"
+                        : $"Live {hit.ServiceLabel} Memory Retains {(isReviewOnly ? "Forensic Trace" : "Cheat Client")}: {hit.MatchedClient}",
+                    FindingTitle = isWindowsOld
+                        ? $"[Windows.old] {hit.ServiceLabel} Memory Trace: {hit.MatchedClient}"
+                        : $"{hit.ServiceLabel} Memory Trace: {hit.MatchedClient}",
+                    Category = isReviewOnly || isWindowsOld ? FindingCategory.ExecutionArtifacts : FindingCategory.CheatArtifact,
                     EvidenceCategory = EvidenceCategory.Historical,
                     Classification = isHighRisk ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
-                    Severity = isHighRisk ? Severity.Critical : (ruleId is "MEM-DWM-CLEAR-TRACE" ? Severity.High : Severity.Medium),
-                    EvidenceStrength = EvidenceStrength.Strong,
+                    Severity = isWindowsOld ? Severity.Medium : (isHighRisk ? Severity.Critical : (ruleId is "MEM-DWM-CLEAR-TRACE" ? Severity.High : Severity.Medium)),
+                    EvidenceStrength = isWindowsOld ? EvidenceStrength.Weak : EvidenceStrength.Strong,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.RuntimeObservation,
-                    SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
+                    EvidenceTier = isWindowsOld ? EvidenceTier.UnverifiedHistoricalLead : (isHighRisk ? EvidenceTier.UnverifiedHistoricalLead : EvidenceTier.ContextualReview),
+                    EvidenceTierExplicitlySet = isWindowsOld,
+                    EvidenceBasis = isWindowsOld
+                        ? "Previous OS Install (Windows.old) — leftover string from prior Windows installation; not active in current Minecraft instance."
+                        : string.Empty,
+                    SoftwareState = isWindowsOld ? SoftwareEvidenceState.SoftwarePresent : SoftwareEvidenceState.SoftwareExecuted,
                     EvidenceSource = $"LiveServiceMemory:{hit.ServiceLabel} (PID {hit.ProcessId})",
                     ProcessId = hit.ProcessId,
                     ProcessName = hit.ServiceLabel,
-                    ObservedTimestamp = DateTimeOffset.UtcNow,
+                    ObservedTimestamp = isWindowsOld ? null : DateTimeOffset.UtcNow,
                     IsInScanWindow = false,
                     EvidenceClusterId = $"CLUSTER-SVC-{hit.MatchedClient.ToLowerInvariant().Replace(" ", "-")}",
-                    Interpretation = $"Read-only memory inspection of {hit.ServiceLabel} (PID {hit.ProcessId}) found execution trace matching '{hit.MatchedClient}': {PrivacyBoundary.RedactString(hit.RawSnippet)}. These service caches frequently survive Prefetch, Recycle Bin, and binary deletion.",
-                    AlternativeLegitimateExplanations = hit.IsWiperTool
-                        ? "Administrative disk/maintenance tool executed outside Minecraft."
-                        : "Historical execution during the current OS boot session prior to scan.",
+                    Interpretation = isWindowsOld
+                        ? $"Read-only memory inspection of {hit.ServiceLabel} (PID {hit.ProcessId}) found a leftover reference inside C:\\Windows.old (previous Windows install) matching '{hit.MatchedClient}': {cleanSnippet}. This is NOT evidence that it loaded in the current Minecraft session."
+                        : $"Read-only memory inspection of {hit.ServiceLabel} (PID {hit.ProcessId}) found execution trace matching '{hit.MatchedClient}': {cleanSnippet}. These service caches frequently survive Prefetch, Recycle Bin, and binary deletion.",
+                    AlternativeLegitimateExplanations = isWindowsOld
+                        ? "File remained inside C:\\Windows.old from a prior Windows OS installation or upgrade."
+                        : hit.IsWiperTool
+                            ? "Administrative disk/maintenance tool executed outside Minecraft."
+                            : "Historical execution during the current OS boot session prior to scan.",
                     WhatIsProven = $"{hit.ServiceLabel} RAM contains the matched string referencing '{hit.MatchedClient}'.",
-                    WhatIsNotProven = "Service memory trace proves prior execution/reference since OS boot, not active in-game injection right now.",
+                    WhatIsNotProven = isWindowsOld
+                        ? "Does NOT prove execution or loading inside the current Windows installation or active Minecraft instance."
+                        : "Service memory trace proves prior execution/reference since OS boot, not active in-game injection right now.",
                     RecommendedReview = "Correlate with Prefetch, PCA logs, BAM, and USN Journal deletions."
                 });
             }
         }
 
         return findings;
+    }
+
+    /// <summary>
+    /// Trims stray UTF-16/adjacent prefix byte before a Windows drive path (e.g., "Bc:\windows.old\..." -> "c:\windows.old\...").
+    /// </summary>
+    public static string StripLeadingGarbageBeforeDrivePath(string? snippet)
+    {
+        if (string.IsNullOrEmpty(snippet) || snippet.Length < 4)
+            return snippet ?? string.Empty;
+
+        for (int i = 0; i < Math.Min(4, snippet.Length - 2); i++)
+        {
+            if (char.IsAsciiLetter(snippet[i]) && snippet[i + 1] == ':' && (snippet[i + 2] == '\\' || snippet[i + 2] == '/'))
+            {
+                if (i > 0 && char.IsAsciiLetterOrDigit(snippet[i - 1]) &&
+                    (i == 1 || !char.IsAsciiLetterOrDigit(snippet[i - 2])))
+                {
+                    return snippet[i..];
+                }
+                return snippet;
+            }
+        }
+        return snippet;
     }
 
     private static List<ServiceMemoryTraceHit> ScanSingleProcessMemory(

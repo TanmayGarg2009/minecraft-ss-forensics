@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated build, test, and single-file publishing script for Minecraft SS Forensics v5.0.0.
+    Automated build, test, and single-file publishing script for Minecraft SS Forensics v5.1.0.
 .DESCRIPTION
     1. Verifies .NET 8.0 SDK availability.
     2. Restores all NuGet package dependencies.
@@ -13,7 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = "release/win-x64",
-    [string]$Version = "5.0.0",
+    [string]$Version = "5.1.0",
     [switch]$SkipTests,
     [switch]$CrossPlatform
 )
@@ -125,16 +125,17 @@ $targets = Get-ChildItem -Path $resolvedOutputDir -File | Where-Object {
     )
 } | Sort-Object Name
 
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 foreach ($file in $targets) {
     $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     $line = "$hash  $($file.Name)"
     $checksumLines += $line
-    Set-Content -Path (Join-Path $resolvedOutputDir "$($file.Name).sha256") -Value $line -Encoding utf8
+    [System.IO.File]::WriteAllText((Join-Path $resolvedOutputDir "$($file.Name).sha256"), "$line`n", $utf8NoBom)
     Write-Host "      $($file.Name) -> $hash" -ForegroundColor White
 }
 
-$checksumLines | Out-File -FilePath (Join-Path $resolvedOutputDir "checksums.sha256") -Encoding utf8
-$checksumLines | Out-File -FilePath (Join-Path $resolvedOutputDir "checksums.txt") -Encoding utf8
+[System.IO.File]::WriteAllText((Join-Path $resolvedOutputDir "checksums.sha256"), (($checksumLines -join "`n") + "`n"), $utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $resolvedOutputDir "checksums.txt"), (($checksumLines -join "`n") + "`n"), $utf8NoBom)
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Build and Publishing Completed Successfully!" -ForegroundColor Green
