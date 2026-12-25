@@ -3,7 +3,7 @@ set -eu
 
 REPO="TanmayGarg2009/minecraft-ss-forensics"
 BASE_URL="https://github.com/${REPO}/releases/latest/download"
-ASSET="MinecraftSsForensics-v5.1.1-linux-x64"
+ASSET="MinecraftSsForensics-v5.2.0-linux-x64"
 
 DEST_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/MinecraftSsForensics"
 mkdir -p "$DEST_DIR"
@@ -11,7 +11,7 @@ BIN_PATH="$DEST_DIR/MinecraftSsForensics"
 TMP_PATH="$BIN_PATH.download"
 
 echo "========================================================================"
-echo "  Minecraft SS Forensics - Verified Linux Launcher v5.1.1"
+echo "  Minecraft SS Forensics - Verified Linux Launcher v5.2.0"
 echo "========================================================================"
 echo "[1/4] Fetching SHA-256 manifest..."
 MANIFEST="$(curl -fsSL "$BASE_URL/checksums.txt" || curl -fsSL "$BASE_URL/checksums.sha256")"

@@ -171,7 +171,7 @@ public class V31ForensicEnhancementsTests : IDisposable
         var freecam = engine.EvaluateMod(new DiscoveredMod { FileName = "freecam.jar", Metadata = new ModMetadata { ModId = "freecam", ModName = "Freecam", ParseSuccess = true } }, verifiedModResult, unified);
 
         Assert.Equal(GameplayPolicy.ALLOWED, sodium.Policy);
-        Assert.Equal(GameplayPolicy.PROHIBITED, walksy.Policy);
+        Assert.Equal(GameplayPolicy.NEEDS_REVIEW, walksy.Policy);
         Assert.Equal(GameplayPolicy.PROHIBITED, freecam.Policy);
     }
 

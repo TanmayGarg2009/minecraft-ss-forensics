@@ -1573,13 +1573,15 @@ public class AntiForensicScanner
                 ? "after javaw.exe started"
                 : $"within {Math.Max(0, minsBeforeScan):F0} minute(s) before scan";
 
+        string svcFriendly = GetFriendlyServiceLabel(serviceName);
+
         if (isCoreService)
         {
             return new FindingRecord
             {
                 RuleId = "ANTIFORENSIC-SERVICE-RESTARTED",
-                DetectionName = $"Forensic Service Restarted Recently: {serviceName}",
-                FindingTitle = $"Service Restarted: {serviceName}",
+                DetectionName = $"Forensic Service Restarted Recently: {svcFriendly}",
+                FindingTitle = $"Service Restarted: {svcFriendly}",
                 Category = FindingCategory.ExecutionArtifacts,
                 EvidenceCategory = EvidenceCategory.Historical,
                 Classification = FindingClassification.StrongIndicator,
@@ -1589,10 +1591,10 @@ public class AntiForensicScanner
                 DetectionMethod = DetectionMethod.RuntimeObservation,
                 EvidenceSource = "ServiceControlManager",
                 ObservedTimestamp = serviceStartUtc,
-                Interpretation = $"Core forensic service '{serviceName}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}; OS boot {ForensicTimeFormatter.FormatIstDateTime(osBootUtc)}). Restarting DPS/PcaSvc/SysMain/EventLog flushes in-memory execution caches.",
+                Interpretation = $"Core forensic service '{svcFriendly}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}; OS boot {ForensicTimeFormatter.FormatIstDateTime(osBootUtc)}). Restarting DPS/PcaSvc/SysMain/EventLog flushes in-memory execution caches.",
                 WhyItMatters = "Restarting core Windows telemetry services after launching Minecraft or shortly before a screenshare clears volatile RAM traces (such as DPS and PcaSvc caches).",
                 AlternativeLegitimateExplanations = "Windows Update, crash recovery, or Windows Fast Startup resume anomaly.",
-                WhatIsProven = $"Service host process for '{serviceName}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
+                WhatIsProven = $"Service host process for '{svcFriendly}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
                 WhatIsNotProven = "Service restart alone does not establish intentional tampering without corroborating evidence.",
                 RecommendedReview = "Correlate restart timestamp with Event Log clears (104/1102), USN deletions, and PowerShell history."
             };
@@ -1602,8 +1604,8 @@ public class AntiForensicScanner
         return new FindingRecord
         {
             RuleId = "ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED",
-            DetectionName = $"Secondary Telemetry Service Restarted: {serviceName}",
-            FindingTitle = $"Secondary Service Restarted: {serviceName}",
+            DetectionName = $"Secondary Telemetry Service Restarted: {svcFriendly}",
+            FindingTitle = $"Secondary Service Restarted: {svcFriendly}",
             Category = FindingCategory.ExecutionArtifacts,
             EvidenceCategory = EvidenceCategory.Historical,
             Classification = FindingClassification.Informational,
@@ -1613,10 +1615,10 @@ public class AntiForensicScanner
             DetectionMethod = DetectionMethod.RuntimeObservation,
             EvidenceSource = "ServiceControlManager",
             ObservedTimestamp = serviceStartUtc,
-            Interpretation = $"Secondary telemetry service '{serviceName}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}). Informational only unless paired with other tampering.",
-            WhyItMatters = "Some clean-up scripts restart DiagTrack or DusmSvc alongside core services, though Windows also restarts them routinely.",
+            Interpretation = $"Secondary telemetry service '{svcFriendly}' started at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)} ({triggerReason}). Informational only unless paired with other tampering.",
+            WhyItMatters = "Some clean-up scripts restart DiagTrack (Diagnostics & Telemetry) or DusmSvc (Data Usage Monitor) alongside core services, though Windows also restarts them routinely.",
             AlternativeLegitimateExplanations = "Normal Windows background service recycling or Fast Startup resume.",
-            WhatIsProven = $"Service host process for '{serviceName}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
+            WhatIsProven = $"Service host process for '{svcFriendly}' began running at {ForensicTimeFormatter.FormatIstDateTime(serviceStartUtc)}.",
             WhatIsNotProven = "Does not indicate cheating or deliberate log wiping by itself."
         };
     }
@@ -1641,6 +1643,24 @@ public class AntiForensicScanner
 
         return DateTimeOffset.UtcNow.AddMilliseconds(-Environment.TickCount64);
     }
+
+    public static string GetFriendlyServiceLabel(string svcName) => svcName.ToLowerInvariant() switch
+    {
+        "diagtrack" => "DiagTrack (Windows Diagnostics & Telemetry)",
+        "dusmsvc" => "DusmSvc (Data Usage Monitor)",
+        "dps" => "DPS (Diagnostic Policy Service)",
+        "pcasvc" => "PcaSvc (Program Compatibility Assistant)",
+        "sysmain" => "SysMain (Windows Prefetch / Superfetch)",
+        "wsearch" => "WSearch (Windows Search Indexer)",
+        "eventlog" => "EventLog (Windows Event Logging)",
+        "schedule" => "Schedule (Windows Task Scheduler)",
+        "appinfo" => "Appinfo (Application Information / UAC)",
+        "cdpsvc" => "CDPSvc (Connected Devices Platform)",
+        "dcomlaunch" => "DcomLaunch (DCOM Server Launcher)",
+        "plugplay" => "PlugPlay (Plug and Play)",
+        "windefend" => "WinDefend (Microsoft Defender Antivirus)",
+        _ => svcName
+    };
 
     internal static void CheckCriticalTelemetryServices(
         List<FindingRecord> findings,
@@ -1714,11 +1734,12 @@ public class AntiForensicScanner
                             bool criticalEvent = svcName.Equals("EventLog", StringComparison.OrdinalIgnoreCase) ||
                                                  svcName.Equals("DcomLaunch", StringComparison.OrdinalIgnoreCase);
                             bool isDefender = svcName.Equals("WinDefend", StringComparison.OrdinalIgnoreCase);
+                            string svcFriendly = GetFriendlyServiceLabel(svcName);
                             findings.Add(new FindingRecord
                             {
                                 RuleId = isDefender ? "ANTIFORENSIC-DEFENDER-DISABLED" : "ANTIFORENSIC-TELEMETRY-SERVICE-STOPPED",
-                                DetectionName = $"Windows Forensic Telemetry Service Stopped: {svcName}",
-                                FindingTitle = $"Windows Service Stopped: {svcName}",
+                                DetectionName = $"Windows Service Stopped: {svcFriendly}",
+                                FindingTitle = $"Windows Service Stopped: {svcFriendly}",
                                 Category = FindingCategory.ExecutionArtifacts,
                                 EvidenceCategory = EvidenceCategory.Historical,
                                 Classification = criticalEvent ? FindingClassification.StrongIndicator : (isSecondary ? FindingClassification.Informational : FindingClassification.NeedsReview),
@@ -1727,10 +1748,10 @@ public class AntiForensicScanner
                                 Confidence = ConfidenceLevel.Certain,
                                 DetectionMethod = DetectionMethod.RuntimeObservation,
                                 EvidenceSource = "ServiceControlManager",
-                                Interpretation = $"Windows service '{svcName}' is currently STOPPED (dwCurrentState=1). Stopped SysMain/PcaSvc/DPS/EventLog/Schedule/Appinfo/PlugPlay/WinDefend limits execution telemetry or security protections.",
+                                Interpretation = $"Windows service '{svcFriendly}' is currently STOPPED (dwCurrentState=1). This service tracks Windows diagnostics, execution history, or security protections.",
                                 AlternativeLegitimateExplanations = isDefender
-                                    ? "Third-party antivirus software (Bitdefender, Malwarebytes, Kaspersky, etc.) normally disables WinDefend."
-                                    : "Windows debloat/gaming optimization scripts frequently stop SysMain, wsearch, DiagTrack, CDPSvc, or DPS.",
+                                    ? "Third-party antivirus software (Bitdefender, Malwarebytes, Kaspersky, etc.) normally disables Windows Defender."
+                                    : "Windows privacy/debloat tools and gaming optimization presets routinely disable DiagTrack (Diagnostics & Telemetry), DusmSvc (Data Usage Monitor), SysMain (Prefetch), or WSearch (Search Indexer).",
                                 WhatIsProven = $"Service '{svcName}' is in SERVICE_STOPPED state at scan time.",
                                 WhatIsNotProven = "A stopped service alone does NOT prove cheat execution or deliberate tampering.",
                                 RecommendedReview = "Check PowerShell history, third-party AV status, and Startup/Services start type."

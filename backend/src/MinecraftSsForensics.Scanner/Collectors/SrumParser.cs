@@ -625,8 +625,12 @@ public static class SrumParser
             bool ranNearMcSession = latestJavawStartUtc.HasValue && agg.LatestTimestampUtc.HasValue &&
                 Math.Abs((agg.LatestTimestampUtc.Value.ToUniversalTime() - latestJavawStartUtc.Value.ToUniversalTime()).TotalHours) <= 2.0;
             bool isExeFile = agg.FileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+            bool isNonMcDownloadsExe = !agg.IsCheatMatch && isExeFile && !ranNearMcSession &&
+                agg.AppPath.Contains(@"\downloads\", StringComparison.OrdinalIgnoreCase) &&
+                !agg.AppPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) &&
+                !agg.AppPath.Contains(@"\.minecraft\", StringComparison.OrdinalIgnoreCase);
             bool isTempInstaller = !agg.IsCheatMatch && isExeFile && !ranNearMcSession &&
-                CheatDetectionDatabase.IsTempInstallerOrUpdater(agg.AppPath);
+                (CheatDetectionDatabase.IsTempInstallerOrUpdater(agg.AppPath) || isNonMcDownloadsExe);
             bool isInformational = isAuditTool || isTempInstaller;
             bool hasNet = agg.BytesSent > 0 || agg.BytesReceived > 0;
             bool hasCpuOrIo = agg.ForegroundCycleTime > 0 || agg.BackgroundCycleTime > 0 ||

@@ -4,6 +4,20 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [5.2.0] - 2026-12-25
+
+### Major Clean-PC False-Positive Elimination (`rep_de72919ae19e` Audit)
+- **Package-Boundary Fix for `catlean` (`CheatDetectionDatabase`)**: Required dot/slash package boundaries (`thunder.catlean`, `me.catlean`, `net.catlean`, `com.catlean`, `catlean.`, `catlean/`) instead of bare substring `"catlean"`, stopping false `Critical` / `YES - VERIFIED LOADED` hits on **Polyfrost Polydium** (`org/polyfrost/polydium/client/VulkanAvailability.class`).
+- **Modrinth / CurseForge Hash-Verified Mod Hygiene (`StandaloneScannerEngine`, `LookalikeDetector`)**: Exact hash-verified official releases (e.g., **spark**, **Screencapper**, **UniLib**, **OneConfig**, **PolyPlus**) no longer trigger `High`/`Critical` `+64 pts` alerts for bundled native helpers (`attach_hotspot_windows.dll`), webhook/process APIs, nested JARs, multi-release packaging, or Java Agent manifests — downgraded cleanly to `Informational` (`0 pts`).
+- **VSS & Raw `$MFT` Recovery Precision (`VssSnapshotInspector`, `RawMftScanner`)**: Stopped flagging bare vanilla Mixin target hits (`class_1511`, `method_1536`, `getBoundingBox`) as `RECOVERED-VSS-CHEAT` / `RECOVERED-MFT-CHEAT` (`+64 pts` each on `better-ping-display`, `ridingmousefix`, `ShieldFixes`, `AnchorOptimizer`, `ClientSideCrystals`, `marlows-crystal-optimizer`). Now requires actual cheat signatures, high-confidence single-feature rules, or obfuscated behavioral combat traits.
+- **Crystal Optimizers Under `All Gamemodes` (`ModPolicyRegistry`)**: Changed `RULE-ALL-WALKSY` (`Marlow's Crystal Optimizer`, `Walksy Crystal Optimizer`) under the default **All Gamemodes** ruleset from `PROHIBITED` to `NEEDS_REVIEW` (*"Legitimate Modrinth optimization mod — NOT a hacked client; verify against your server's rules"*). Strict tournament banning remains available under the explicit `crystal-pvp-v1` policy.
+- **Inno Setup / Stremio / Installers (`FileDiscoveryScanner`, `CheatDetectionDatabase`, `SrumParser`)**: Skipped Inno Setup / NSIS temp installer stubs (`AppData\Local\Temp\is-*.tmp\`, `\_isetup\`, e.g., `StremioSetup-v5.0.31_x64.tmp`, `_setup64.tmp`) in `FILE-DISGUISED-PAYLOAD`, recognized common desktop/dev installers (`python`, `winrar`, `OneClient`, `Antigravity IDE`, `Steam`, `Chrome`, `Brave`, `Roblox`, `Spotify`, `EpicGames`, `Stremio`), and downgraded non-cheat deleted `Downloads\` EXEs outside `±2h` of `javaw.exe` in SRUM to `Informational`.
+- **Prefetch OS Apps & `wevtutil.exe` Scoring (`HistoricalEvidenceScanner`, `CheatingLikelihoodCalculator`, `StandaloneScannerEngine`)**: Excluded `PickerHost.exe` and other Windows shell/productivity apps from `EXEC-PREFETCH-JVM-LOADER`, routed `EXEC-ANTIFORENSIC-TOOL-RUN` into the bounded anti-forensic tamper bucket (instead of `+28 pts` execution cheat points), and clarified that Windows Update/installers routinely invoke `wevtutil.exe` (`Medium / NeedsReview` without Event Log clear `1102`/`104`).
+- **Plain-English Windows Service Names (`AntiForensicScanner`)**: Added human-readable labels for cryptic Windows acronyms (`DusmSvc (Data Usage Monitor)`, `DPS (Diagnostic Policy Service)`, `DiagTrack (Windows Diagnostics & Telemetry)`, `PcaSvc (Program Compatibility Assistant)`, `SysMain (Windows Prefetch / Superfetch)`, `WSearch (Windows Search Indexer)`, `CDPSvc`, `DcomLaunch`).
+- **Instance Verdict Precision**: Stopped isolated low-risk `EXEC-PREFETCH-DELETED-TARGET` mod-update records from turning `36/36` verified clean Modrinth profiles into `POSSIBLE - REVIEW`.
+
+---
+
 ## [5.1.1] - 2026-12-24
 
 ### Hotfix — USN Journal Infinite Loop on Routine Log Rotation

@@ -262,8 +262,8 @@ public static class CheatDetectionDatabase
             Category = "HackedClient",
             Aliases = new() { "BozeClient", "MioClient", "Catlean", "ThunderHack", "PlutoniumClient", "PhantomClient", "DreamClient", "EntropyClient", "Whiteout" },
             KnownFileNames = new() { "boze*.jar", "mioclient*.jar", "catlean*.jar", "thunderhack*.jar", "plutonium*.jar", "phantomclient*.jar", "dreamclient*.exe", "entropy*.exe", "whiteout*.exe" },
-            KnownPackagePrefixes = new() { "dev.boze", "me.mio", "catlean", "thunder.hack", "me.dec.phantom", "net.entropy" },
-            MemoryStrings = new() { "boze.dev", "mioclient", "catlean", "thunder.hack", "entropy.club", "whiteout.exe" },
+            KnownPackagePrefixes = new() { "dev.boze", "me.mio", "thunder.catlean", "me.catlean", "net.catlean", "com.catlean", "catlean.", "catlean/", "thunder.hack", "me.dec.phantom", "net.entropy" },
+            MemoryStrings = new() { "boze.dev", "mioclient", "catlean.su", "catlean/", "catlean.", "thunder.hack", "entropy.club", "whiteout.exe" },
             KnownDomains = new() { "boze.dev", "mioclient.me", "entropy.club", "dreamclient.xyz", "whiteout.lol" },
             Description = "Known commercial or community Minecraft hacked/ghost client family."
         }
@@ -482,8 +482,36 @@ public static class CheatDetectionDatabase
     {
         "setup", "installer", "install", "update", "updater", "squirrel", "nsis",
         "msiexec", "bootstrapper", "unins000", "uninstall", "vc_redist", "vcredist", "webview2",
-        "whql", "dch", "redist", "driver"
+        "whql", "dch", "redist", "driver", "dxwebsetup", "dxwsetup",
+        "winrar", "7zip", "python", "nodejs", "epicgames", "antigravity",
+        "rscode", "codesetup", "chrome", "brave", "firefox", "spotify",
+        "roblox", "steam", "oneclient", "modrinth", "stremio", "discord"
     };
+
+    /// <summary>
+    /// Detects Inno Setup / NSIS / Squirrel temporary installer directories (e.g. AppData\Local\Temp\is-KI45B.tmp\, \_isetup\).
+    /// </summary>
+    public static bool IsBenignInstallerTempPath(string? pathOrName)
+    {
+        if (string.IsNullOrWhiteSpace(pathOrName)) return false;
+        string lower = pathOrName.ToLowerInvariant().Replace('/', '\\');
+        if (HasMinecraftOrModContext(lower)) return false;
+        if (lower.Contains(@"\_isetup\", StringComparison.Ordinal)) return true;
+
+        int tempIdx = lower.IndexOf(@"\temp\", StringComparison.Ordinal);
+        if (tempIdx >= 0)
+        {
+            string afterTemp = lower[(tempIdx + 6)..];
+            int slash = afterTemp.IndexOf('\\');
+            string subDir = slash >= 0 ? afterTemp[..slash] : afterTemp;
+            if ((subDir.StartsWith("is-", StringComparison.Ordinal) || subDir.StartsWith("ns", StringComparison.Ordinal)) &&
+                subDir.EndsWith(".tmp", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// Deterministically tokenizes a filename stem on separators ('-', '_', '.', ' ', '(', ')', '[', ']', '/', '\')

@@ -794,6 +794,61 @@ public class V5ForensicHardeningTests
         Assert.Equal("YES - VERIFIED LOADED", report.MinecraftInstallations[0].HackLoadedStatus);
     }
 
+    [Fact]
+    public void RepDe72919ae19eRegressions_CatleanBoundary_InnoSetup_Policy_Wevtutil_And_FriendlyServices()
+    {
+        // 1. "catlean" MUST require package/dot/slash boundary (never false-flag Polyfrost Polydium!)
+        Assert.Null(CheatDetectionDatabase.MatchClassOrPackage("org/polyfrost/polydium/client/VulkanAvailability.class"));
+        Assert.Null(CheatDetectionDatabase.MatchClassOrPackage("concatlean"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("me/catlean/CatleanClient"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("thunder.catlean.Module"));
+
+        // 2. Inno Setup / NSIS temp installer paths (StremioSetup-*.tmp, _isetup\_setup64.tmp, nsh5ad9.tmp\SYSTEM.DLL)
+        Assert.True(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Player\AppData\Local\Temp\is-KI45B.tmp\StremioSetup-v5.0.31_x64.tmp"));
+        Assert.True(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Player\AppData\Local\Temp\is-AUU9S.tmp\_isetup\_setup64.tmp"));
+        Assert.True(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Player\AppData\Local\Temp\nsh5ad9.tmp\SYSTEM.DLL"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\Player\AppData\Local\Temp\nsh5ad9.tmp\SYSTEM.DLL"));
+        Assert.False(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\Player\AppData\Local\Temp\nsh5ad9.tmp\NSDIALOGS.DLL"));
+        Assert.True(HistoricalEvidenceScanner.IsCandidateDeletedModOrTempDll(@"C:\Users\Player\AppData\Local\Temp\unknown_payload.dll"));
+        Assert.False(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Player\AppData\Roaming\.minecraft\mods\hidden.tmp"));
+
+        // 3. Common desktop/dev installers recognized without regex
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\python-3.15.2-amd64.exe"));
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\winrar-x64-730.exe"));
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\OneClient_2.16.0_windows_x86_64.exe"));
+        Assert.True(CheatDetectionDatabase.IsTempInstallerOrUpdater(@"C:\Users\Player\Downloads\Antigravity IDE.exe"));
+
+        // 4. All Gamemodes policy must NOT mark Modrinth crystal optimizers as PROHIBITED hacked clients
+        var allModes = Policy.ModPolicyRegistry.CreateAllModesPolicy();
+        var walksyRule = allModes.Rules.First(r => r.RuleId == "RULE-ALL-WALKSY");
+        Assert.Equal(Policy.GameplayPolicy.NEEDS_REVIEW, walksyRule.Policy);
+
+        // 5. Plain-English Windows service labels (no cryptic raw acronyms like DusmSvc / DPS)
+        Assert.Contains("Data Usage Monitor", AntiForensicScanner.GetFriendlyServiceLabel("DusmSvc"));
+        Assert.Contains("Diagnostic Policy Service", AntiForensicScanner.GetFriendlyServiceLabel("DPS"));
+        Assert.Contains("Telemetry", AntiForensicScanner.GetFriendlyServiceLabel("DiagTrack"));
+
+        // 6. Isolated WEVTUTIL Prefetch hit stays in anti-forensic tamper bucket (NOT +28 pts execution cheat!)
+        var now = new DateTimeOffset(2026, 12, 25, 1, 30, 0, TimeSpan.Zero);
+        var wevtReport = new StandaloneReport
+        {
+            ScanStartedAt = now,
+            Findings = new List<FindingRecord>
+            {
+                new()
+                {
+                    RuleId = "EXEC-ANTIFORENSIC-TOOL-RUN",
+                    FindingTitle = "Prefetch Admin / Mount / Macro Tool: WEVTUTIL.EXE-1E154F39.pf",
+                    Severity = Severity.Medium,
+                    Classification = FindingClassification.NeedsReview,
+                    ObservedTimestamp = now.AddHours(-4)
+                }
+            }
+        };
+        var wevtScore = CheatingLikelihoodCalculator.Evaluate(wevtReport, hasUnavailableRequiredTelemetry: false);
+        Assert.True(wevtScore.ScorePercent < 30, $"Expected isolated WEVTUTIL Medium <30%, got {wevtScore.ScorePercent}%");
+    }
+
     // ---- Helpers ----
 
     private static void WriteGz(string path, string text)

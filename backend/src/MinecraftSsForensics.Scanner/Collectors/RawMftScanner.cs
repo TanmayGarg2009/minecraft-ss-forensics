@@ -981,11 +981,14 @@ public static class RawMftScanner
                     }
                 }
 
-                if (bc.HasAutomationCapabilities || bc.CombatMixinTargetHits.Count > 0)
+                bool hasStrongSingleFeature = bc.SingleFeatureRuleHits
+                    .Any(h => !string.Equals(h.RuleId, "MOD-LOOKALIKE-PACKAGE", StringComparison.OrdinalIgnoreCase));
+                bool hasStrongObfuscation = bc.MatchedObfuscators.Count > 0 || bc.DeepObfuscatedPathClassCount >= 3;
+                if (hasStrongSingleFeature || (bc.HasAutomationCapabilities && bc.CombatMixinTargetHits.Count > 0 && hasStrongObfuscation))
                 {
-                    string reason = bc.CombatMixinTargetHits.Count > 0
-                        ? $"Combat Mixin targets ({string.Join(", ", bc.CombatMixinTargetHits.Take(3))})"
-                        : "Automation/combat bytecode capability";
+                    string reason = hasStrongSingleFeature
+                        ? string.Join(", ", bc.SingleFeatureRuleHits.Select(h => h.RuleId).Distinct().Take(3))
+                        : "Obfuscated automation/combat bytecode capability";
                     return (true, reason, $"Carved JAR triggered bytecode rule: {reason}.", true);
                 }
 

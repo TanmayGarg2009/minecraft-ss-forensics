@@ -488,6 +488,9 @@ public class HistoricalEvidenceScanner
 
         if (isTempDll)
         {
+            if (CheatDetectionDatabase.IsBenignInstallerTempPath(lower))
+                return false;
+
             int sep = lower.LastIndexOfAny(new[] { '\\', '/' });
             string dllName = sep >= 0 ? lower[(sep + 1)..] : lower;
             string[] benignPrefixes =
@@ -543,7 +546,18 @@ public class HistoricalEvidenceScanner
                upperName.StartsWith("HMCL") || upperName.StartsWith("PCL2") ||
                upperName.StartsWith("SALWYRR") || upperName.StartsWith("CRYSTAL") ||
                upperName.StartsWith("BRAVE") || upperName.StartsWith("OPERA") ||
-               upperName.StartsWith("SETUPHOST") || upperName.StartsWith("NOTEPAD");
+               upperName.StartsWith("SETUPHOST") || upperName.StartsWith("NOTEPAD") ||
+               upperName.StartsWith("PICKERHOST") || upperName.StartsWith("SIHOST") ||
+               upperName.StartsWith("CONSENT") || upperName.StartsWith("MOUSOCOREWORKER") ||
+               upperName.StartsWith("CROSSDEVICE") || upperName.StartsWith("PHONEEXPERIENCEHOST") ||
+               upperName.StartsWith("CLIPCHAMP") || upperName.StartsWith("MSTEAMS") ||
+               upperName.StartsWith("TEAMS") || upperName.StartsWith("ZOOM") ||
+               upperName.StartsWith("OBS") || upperName.StartsWith("WINWORD") ||
+               upperName.StartsWith("EXCEL") || upperName.StartsWith("POWERPNT") ||
+               upperName.StartsWith("CALC") || upperName.StartsWith("SNIPPINGTOOL") ||
+               upperName.StartsWith("WINSTORE") || upperName.StartsWith("WINDOWSTERMINAL") ||
+               upperName.StartsWith("WT.EXE") || upperName.StartsWith("ANTIGRAVITY") ||
+               upperName.StartsWith("STREMIO");
     }
 
     [SupportedOSPlatform("windows")]

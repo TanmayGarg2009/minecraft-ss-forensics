@@ -126,13 +126,18 @@ public class LookalikeDetector
             if (mod.Metadata.HasSuspiciousEntrypoints)
             {
                 bool hasCheatSig = mod.Metadata.MatchedCheatSignatures.Count > 0;
+                bool isVerifiedRelease = ver.State == ModVerificationState.VERIFIED_EXACT_RELEASE && !hasCheatSig;
                 findings.Add(new LookalikeFinding
                 {
                     RuleId = "MOD-JAVA-AGENT-ENTRYPOINT",
-                    Title = $"Java Agent Instrumentation Defined in Mod Archive: '{mod.FileName}'",
-                    Severity = hasCheatSig ? "Critical" : "High",
+                    Title = isVerifiedRelease
+                        ? $"Java Agent Manifest in Verified Mod: '{mod.FileName}'"
+                        : $"Java Agent Instrumentation Defined in Mod Archive: '{mod.FileName}'",
+                    Severity = hasCheatSig ? "Critical" : (isVerifiedRelease ? "Informational" : "Medium"),
                     Confidence = "Certain",
-                    Explanation = $"JAR manifest specifies 'Premain-Class' or 'Agent-Class'. Java Agents can manipulate class bytecode dynamically at runtime.",
+                    Explanation = isVerifiedRelease
+                        ? $"Hash-verified official Modrinth/CurseForge release specifies 'Premain-Class' or 'Agent-Class' (common in profilers and early-riser optimization mods)."
+                        : $"JAR manifest specifies 'Premain-Class' or 'Agent-Class'. Java Agents can manipulate class bytecode dynamically at runtime.",
                     ObservedValue = string.Join("; ", mod.Metadata.SuspiciousNotes),
                     ExpectedValue = "Standard mod entrypoints (e.g. ModInitializer, @Mod).",
                     FilePath = mod.FilePath,

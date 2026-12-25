@@ -492,7 +492,8 @@ public static class CheatingLikelihoodCalculator
             "EXEC-PREFETCH-SPOOFED-JAR";
 
     private static bool IsExecutionOrMacroCheatSignal(FindingRecord f) =>
-        f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) ||
+        (f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("EXEC-ANTIFORENSIC-TOOL-RUN", StringComparison.OrdinalIgnoreCase)) ||
         f.RuleId.StartsWith("HIST-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MEM-", StringComparison.OrdinalIgnoreCase) ||
@@ -513,7 +514,8 @@ public static class CheatingLikelihoodCalculator
          !f.RuleId.Equals("ANTIFORENSIC-SECONDARY-SERVICE-RESTARTED", StringComparison.OrdinalIgnoreCase)) ||
         f.RuleId.Equals("KERNEL-DSE-DISABLED", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId is "HIST-USN-SCOPED-DELETION" or "HIST-USN-SECURE-WIPE" or "HIST-USN-JOURNAL-RESET" or
-            "HIST-SHIMCACHE-TAMPER" or "HIST-LOGGZ-GAP" or "HIST-CMDLINE-WIPE" or "EXEC-SESSION-SELF-DESTRUCT" ||
+            "HIST-SHIMCACHE-TAMPER" or "HIST-LOGGZ-GAP" or "HIST-CMDLINE-WIPE" or
+            "EXEC-SESSION-SELF-DESTRUCT" or "EXEC-ANTIFORENSIC-TOOL-RUN" ||
         (f.RuleId.Equals("EXEC-PREFETCH-DELETED-TARGET", StringComparison.OrdinalIgnoreCase) && f.Severity >= Severity.High);
 
     private static bool IsInsideMinecraftDirectory(string? filePath, IReadOnlyList<MinecraftInstallationInfo>? instances)

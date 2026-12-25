@@ -13,7 +13,7 @@ public class ModrinthVerificationProvider
         _httpClient = httpClient ?? NetworkBoundary.CreateConsentBoundedClient(isConsentGranted ?? (() => false));
         if (!_httpClient.DefaultRequestHeaders.Contains("User-Agent"))
         {
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/5.1.1 (security-forensics-tool)");
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/5.2.0 (security-forensics-tool)");
         }
     }
 

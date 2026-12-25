@@ -452,27 +452,38 @@ public static class VssSnapshotInspector
                     isHighSeverity = true;
                     matchedLabel ??= $"Fake mod identity ({meta.ModId})";
                 }
-                if (meta.BytecodeAnalysis.HasAutomationCapabilities || meta.BytecodeAnalysis.CombatMixinTargetHits.Count > 0)
+                bool hasHighConfidenceSingleFeature = meta.BytecodeAnalysis.SingleFeatureRuleHits
+                    .Any(h => !string.Equals(h.RuleId, "MOD-LOOKALIKE-PACKAGE", StringComparison.OrdinalIgnoreCase));
+                bool hasBehavioralCombatFlag = meta.SecurityBehaviorFlags
+                    .Any(f => f.Contains("Behavioral combat/evasion", StringComparison.OrdinalIgnoreCase));
+                if (hasHighConfidenceSingleFeature || hasBehavioralCombatFlag ||
+                    (meta.BytecodeAnalysis.HasAutomationCapabilities && meta.ObfuscationFlags.Count > 0))
                 {
                     var caps = new List<string>();
-                    if (meta.BytecodeAnalysis.HasAutomationCapabilities)
+                    if (hasHighConfidenceSingleFeature)
+                        caps.Add(string.Join(", ", meta.BytecodeAnalysis.SingleFeatureRuleHits
+                            .Where(h => !string.Equals(h.RuleId, "MOD-LOOKALIKE-PACKAGE", StringComparison.OrdinalIgnoreCase))
+                            .Select(h => h.RuleId).Distinct().Take(3)));
+                    if (meta.BytecodeAnalysis.HasAutomationCapabilities && meta.ObfuscationFlags.Count > 0)
                         caps.Add(string.Join(", ", meta.BytecodeAnalysis.DetectedCapabilities.Select(c => c.CapabilityType.ToString()).Distinct().Take(3)));
-                    if (meta.BytecodeAnalysis.CombatMixinTargetHits.Count > 0)
-                        caps.Add($"combat Mixin target(s): {string.Join(", ", meta.BytecodeAnalysis.CombatMixinTargetHits.Take(3))}");
+                    if (hasBehavioralCombatFlag)
+                        caps.Add("behavioral combat/evasion");
                     reasons.Add($"bytecode rules: {string.Join("; ", caps)}");
                     isCheatMatch = true;
                     matchedLabel ??= string.Join("; ", caps);
                 }
 
+                // Bare JVM API symbols (webhooks in screenshot mods, process APIs in libraries) are NOT standalone cheat proof
+                // unless accompanied by obfuscation, a hollow shell, or cheat signatures.
                 var highRiskFlags = meta.SecurityBehaviorFlags
                     .Where(f =>
                         f.Contains("Behavioral combat/evasion", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("JVM Attach", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("Instrumentation", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("Runtime.exec", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("webhook", StringComparison.OrdinalIgnoreCase) ||
-                        f.Contains("Shell downloader", StringComparison.OrdinalIgnoreCase))
+                        (meta.ObfuscationFlags.Count > 0 &&
+                         (f.Contains("JVM Attach", StringComparison.OrdinalIgnoreCase) ||
+                          f.Contains("Encrypted/encoded", StringComparison.OrdinalIgnoreCase) ||
+                          f.Contains("Instrumentation", StringComparison.OrdinalIgnoreCase) ||
+                          f.Contains("Runtime.exec", StringComparison.OrdinalIgnoreCase) ||
+                          f.Contains("Shell downloader", StringComparison.OrdinalIgnoreCase))))
                     .Take(3)
                     .ToList();
 

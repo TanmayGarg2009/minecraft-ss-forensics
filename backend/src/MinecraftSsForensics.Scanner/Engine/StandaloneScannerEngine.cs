@@ -134,7 +134,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "5.1.1",
+            ScannerVersion = "5.2.0",
             ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
@@ -2407,21 +2407,24 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             hr.Path.Contains("WEVTUTIL", StringComparison.OrdinalIgnoreCase) ||
                             hr.Path.Contains("CIPHER", StringComparison.OrdinalIgnoreCase) ||
                             hr.Path.Contains("SDELETE", StringComparison.OrdinalIgnoreCase));
+                        bool isAmbiguousWinAdminTool = matchedAntiForensicTool &&
+                            (hr.Path.Contains("WEVTUTIL", StringComparison.OrdinalIgnoreCase) ||
+                             hr.Path.Contains("FSUTIL", StringComparison.OrdinalIgnoreCase));
 
                         report.Findings.Add(new FindingRecord
                         {
                             RuleId = matchedCheatTool ? "EXEC-PREFETCH-CHEAT" : "EXEC-ANTIFORENSIC-TOOL-RUN",
                             DetectionName = matchedCheatTool
                                 ? $"Windows Prefetch Records Cheat Execution/Module: {Path.GetFileName(hr.Path)}"
-                                : $"Windows Prefetch Records Evasion/Macro/Mount Utility: {Path.GetFileName(hr.Path)}",
+                                : $"Windows Prefetch Records Evasion/Mount/Admin Utility: {Path.GetFileName(hr.Path)}",
                             FindingTitle = matchedCheatTool
                                 ? $"Prefetch Execution / Loaded Module Match: {Path.GetFileName(hr.Path)}"
-                                : $"Prefetch Evasion / Mount / Macro Tool: {Path.GetFileName(hr.Path)}",
+                                : $"Prefetch Admin / Mount / Macro Tool: {Path.GetFileName(hr.Path)}",
                             Category = FindingCategory.ExecutionArtifacts,
                             EvidenceCategory = EvidenceCategory.Historical,
                             Classification = matchedCheatTool ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.NeedsReview,
-                            Severity = matchedCheatTool ? Severity.Critical : (isWiper ? Severity.High : Severity.Medium),
-                            EvidenceStrength = EvidenceStrength.Strong,
+                            Severity = matchedCheatTool ? Severity.Critical : (isAmbiguousWinAdminTool ? Severity.Medium : (isWiper ? Severity.High : Severity.Medium)),
+                            EvidenceStrength = isAmbiguousWinAdminTool ? EvidenceStrength.Weak : EvidenceStrength.Strong,
                             Confidence = ConfidenceLevel.Certain,
                             DetectionMethod = DetectionMethod.HistoricalArtifact,
                             SoftwareState = SoftwareEvidenceState.SoftwareExecuted,
@@ -2429,9 +2432,10 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                             FilePath = hr.Path,
                             ObservedTimestamp = obsTs,
                             IsInScanWindow = false,
-                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty),
+                            Interpretation = hr.Description + (obsTs.HasValue ? $" (Last run: {ForensicTimeFormatter.FormatIstDateTime(obsTs.Value)})" : string.Empty) +
+                                (isAmbiguousWinAdminTool ? " Note: Prefetch does not record command-line flags; Windows Update, Defender, and software installers routinely invoke this built-in Windows tool." : string.Empty),
                             AlternativeLegitimateExplanations = matchedAntiForensicTool
-                                ? "Manual administrative maintenance, disk cleanup, or non-Minecraft utility execution."
+                                ? "Windows Update, software installers, administrative troubleshooting, or disk cleanup (Prefetch does not show command-line arguments)."
                                 : "Historical execution prior to server session.",
                             WhatIsProven = "Windows Prefetch binary metadata recorded execution of the executable and/or referenced modules.",
                             WhatIsNotProven = "Prefetch execution proves Windows launch history; match-time use depends on timestamp alignment."
@@ -3732,40 +3736,57 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
         Hashing.FileHashResult hashResult,
         bool isPolicyProhibited = false)
     {
+        bool isVerifiedCatalogRelease = verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
+                                        meta.MatchedCheatSignatures.Count == 0 &&
+                                        !isPolicyProhibited;
+
         if (meta.EmbeddedExecutables.Count > 0)
         {
             bool isCheatNativeOrMatched = meta.MatchedCheatSignatures.Count > 0 ||
                 meta.EmbeddedExecutables.Any(e =>
                     Cheats.CheatDetectionDatabase.MatchFileName(Path.GetFileName(e)) != null ||
                     e.Contains("imgui", StringComparison.OrdinalIgnoreCase));
+            bool downgradeVerified = isVerifiedCatalogRelease && !isCheatNativeOrMatched;
             report.Findings.Add(new FindingRecord
             {
                 RuleId = "MOD-EMBEDDED-EXECUTABLE",
-                DetectionName = $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
-                FindingTitle = $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
+                DetectionName = downgradeVerified
+                    ? $"Embedded Native Helper in Verified Mod JAR: {modItem.Name}"
+                    : $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
+                FindingTitle = downgradeVerified
+                    ? $"Verified Mod Native Helper: {modItem.Name}"
+                    : $"Executable Payload Embedded in Mod JAR: {modItem.Name}",
                 Category = FindingCategory.ModIntegrity,
                 EvidenceCategory = EvidenceCategory.Disk,
-                Classification = meta.MatchedCheatSignatures.Count > 0 ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator,
-                Severity = isCheatNativeOrMatched ? Severity.Critical : Severity.High,
-                EvidenceStrength = EvidenceStrength.Strong,
+                Classification = downgradeVerified
+                    ? FindingClassification.Informational
+                    : (meta.MatchedCheatSignatures.Count > 0 ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator),
+                Severity = downgradeVerified
+                    ? Severity.Informational
+                    : (isCheatNativeOrMatched ? Severity.Critical : Severity.High),
+                EvidenceStrength = downgradeVerified ? EvidenceStrength.Weak : EvidenceStrength.Strong,
                 Confidence = ConfidenceLevel.Certain,
                 DetectionMethod = DetectionMethod.BytecodeStructure,
-                EvidenceState = EvidenceState.STRONG_INDICATOR,
-                SoftwareState = SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
+                EvidenceState = downgradeVerified ? EvidenceState.INCONCLUSIVE : EvidenceState.STRONG_INDICATOR,
+                EvidenceTier = downgradeVerified ? EvidenceTier.ContextualReview : EvidenceTier.VerifiedProof,
+                EvidenceTierExplicitlySet = downgradeVerified,
+                SoftwareState = downgradeVerified ? SoftwareEvidenceState.SoftwarePresent : SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
                 EvidenceSource = "SafeArchiveInspector",
                 MinecraftInstanceId = instanceId,
                 MinecraftInstanceName = instanceName,
                 FilePath = jarPath,
                 FileSha256 = hashResult.Sha256,
                 FileSizeBytes = hashResult.FileSizeBytes,
-                Interpretation = $"Mod archive '{modItem.FileName}' embeds Windows executable/script files: {string.Join(", ", meta.EmbeddedExecutables.Take(8))}.",
+                Interpretation = downgradeVerified
+                    ? $"Hash-verified official Modrinth/CurseForge release '{modItem.FileName}' bundles native/helper file(s): {string.Join(", ", meta.EmbeddedExecutables.Take(8))} (e.g., profiler/audio/graphics helpers). Noted for transparency only."
+                    : $"Mod archive '{modItem.FileName}' embeds Windows executable/script files: {string.Join(", ", meta.EmbeddedExecutables.Take(8))}.",
                 TechnicalExplanation = $"Found {meta.EmbeddedExecutables.Count} embedded native/script executable entries (including MZ header or executable extensions) inside JAR.",
                 WhyItMatters = "Minecraft mods rarely embed raw Windows executables/scripts unless wrapping native JNI helpers or droppers.",
-                AlternativeLegitimateExplanations = "Some cross-platform mods bundle signed OS-specific native .dll helpers under natives/.",
+                AlternativeLegitimateExplanations = "Some cross-platform mods (e.g. spark profiler, voice chat, LWJGL wrappers) bundle OS-specific native .dll helpers under natives/.",
                 WhatIsProven = "The listed executable entries physically exist inside the JAR archive.",
                 WhatIsNotProven = "Does not independently prove the embedded executable was extracted or executed without process/disk evidence.",
                 Limitations = "Static archive inspection only.",
-                RecommendedReview = "Inspect embedded entries and verify whether they belong to an official signed release."
+                RecommendedReview = downgradeVerified ? "No action required — exact hash matches official release." : "Inspect embedded entries and verify whether they belong to an official signed release."
             });
         }
 
@@ -3775,16 +3796,24 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             report.Findings.Add(new FindingRecord
             {
                 RuleId = "MOD-DISGUISED-OR-POLYGLOT-ARCHIVE",
-                DetectionName = $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
-                FindingTitle = $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
+                DetectionName = isVerifiedCatalogRelease
+                    ? $"Packaging / Nested Container Note (Verified Mod): {modItem.Name}"
+                    : $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
+                FindingTitle = isVerifiedCatalogRelease
+                    ? $"Verified Mod Packaging Note: {modItem.Name}"
+                    : $"Concealed Archive / Polyglot ZIP Anomaly: {modItem.Name}",
                 Category = FindingCategory.ModIntegrity,
                 EvidenceCategory = EvidenceCategory.ModIntegrity,
-                Classification = hasMatchedCheat ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview,
-                Severity = hasMatchedCheat ? Severity.Critical : Severity.Medium,
-                EvidenceStrength = hasMatchedCheat ? EvidenceStrength.Strong : EvidenceStrength.Moderate,
+                Classification = isVerifiedCatalogRelease
+                    ? FindingClassification.Informational
+                    : (hasMatchedCheat ? FindingClassification.StrongIndicator : FindingClassification.NeedsReview),
+                Severity = isVerifiedCatalogRelease
+                    ? Severity.Informational
+                    : (hasMatchedCheat ? Severity.Critical : Severity.Medium),
+                EvidenceStrength = isVerifiedCatalogRelease ? EvidenceStrength.Weak : (hasMatchedCheat ? EvidenceStrength.Strong : EvidenceStrength.Moderate),
                 Confidence = ConfidenceLevel.High,
                 DetectionMethod = DetectionMethod.Heuristic,
-                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                EvidenceState = isVerifiedCatalogRelease ? EvidenceState.INCONCLUSIVE : EvidenceState.STRONG_INDICATOR,
                 SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
                 EvidenceSource = "SafeArchiveInspector",
                 MinecraftInstanceId = instanceId,
@@ -3792,14 +3821,16 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 FilePath = jarPath,
                 FileSha256 = hashResult.Sha256,
                 FileSizeBytes = hashResult.FileSizeBytes,
-                Interpretation = $"Archive '{modItem.FileName}' contains disguised binary entries ({meta.DisguisedMagicEntries.Count}) or unindexed PK headers (+{meta.HiddenZipHeaderDelta}).",
+                Interpretation = isVerifiedCatalogRelease
+                    ? $"Hash-verified official release '{modItem.FileName}' contains multi-release/nested binary entries ({meta.DisguisedMagicEntries.Count}, PK delta +{meta.HiddenZipHeaderDelta}). Noted for transparency only."
+                    : $"Archive '{modItem.FileName}' contains disguised binary entries ({meta.DisguisedMagicEntries.Count}) or unindexed PK headers (+{meta.HiddenZipHeaderDelta}).",
                 TechnicalExplanation = $"Disguised magic entries: [{string.Join(", ", meta.DisguisedMagicEntries.Take(8))}]; Central-Directory vs Local-PK delta: {meta.HiddenZipHeaderDelta}.",
                 WhyItMatters = "Resource assets renamed from .zip/.class/.exe or polyglot ZIP headers can conceal payloads from extension-based filters.",
                 AlternativeLegitimateExplanations = "Bundled game asset fonts, custom resource containers, or multi-release packaging.",
                 WhatIsProven = "Disguised magic bytes or extra unindexed PK headers were observed inside the file stream.",
                 WhatIsNotProven = "Does not establish malicious behavior or runtime loading without decompilation.",
                 Limitations = "Magic-byte probe inspects first 4 bytes of suspiciously named resources.",
-                RecommendedReview = "Extract and inspect the disguised entries."
+                RecommendedReview = isVerifiedCatalogRelease ? "No action required — exact hash matches official release." : "Extract and inspect the disguised entries."
             });
         }
 
@@ -3808,16 +3839,20 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
             report.Findings.Add(new FindingRecord
             {
                 RuleId = "MOD-UNDECLARED-NESTED-JAR",
-                DetectionName = $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
-                FindingTitle = $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
+                DetectionName = isVerifiedCatalogRelease
+                    ? $"Bundled Nested JAR(s) in Verified Mod: {modItem.Name}"
+                    : $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
+                FindingTitle = isVerifiedCatalogRelease
+                    ? $"Verified Mod Bundled JAR(s): {modItem.Name}"
+                    : $"Undeclared Nested JAR(s) Inside Mod: {modItem.Name}",
                 Category = FindingCategory.ModIntegrity,
                 EvidenceCategory = EvidenceCategory.ModIntegrity,
-                Classification = FindingClassification.NeedsReview,
-                Severity = Severity.Medium,
-                EvidenceStrength = EvidenceStrength.Moderate,
+                Classification = isVerifiedCatalogRelease ? FindingClassification.Informational : FindingClassification.NeedsReview,
+                Severity = isVerifiedCatalogRelease ? Severity.Informational : Severity.Medium,
+                EvidenceStrength = isVerifiedCatalogRelease ? EvidenceStrength.Weak : EvidenceStrength.Moderate,
                 Confidence = ConfidenceLevel.High,
                 DetectionMethod = DetectionMethod.BytecodeStructure,
-                EvidenceState = EvidenceState.STRONG_INDICATOR,
+                EvidenceState = isVerifiedCatalogRelease ? EvidenceState.INCONCLUSIVE : EvidenceState.STRONG_INDICATOR,
                 SoftwareState = SoftwareEvidenceState.SoftwareInstalled,
                 EvidenceSource = "SafeArchiveInspector",
                 MinecraftInstanceId = instanceId,
@@ -3825,23 +3860,22 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 FilePath = jarPath,
                 FileSha256 = hashResult.Sha256,
                 FileSizeBytes = hashResult.FileSizeBytes,
-                Interpretation = $"Archive contains nested JAR(s) not declared in fabric.mod.json/jarjar metadata: {string.Join(", ", meta.UndeclaredNestedJars.Take(8))}.",
+                Interpretation = isVerifiedCatalogRelease
+                    ? $"Hash-verified official release '{modItem.FileName}' bundles nested JAR(s) outside fabric.mod.json/jarjar metadata: {string.Join(", ", meta.UndeclaredNestedJars.Take(8))}."
+                    : $"Archive contains nested JAR(s) not declared in fabric.mod.json/jarjar metadata: {string.Join(", ", meta.UndeclaredNestedJars.Take(8))}.",
                 TechnicalExplanation = $"Nested archives inspected recursively up to depth 4; {meta.UndeclaredNestedJars.Count} nested archive(s) lacked formal JiJ declarations.",
                 WhyItMatters = "Undeclared nested JARs may be loaded dynamically via URLClassLoader at runtime to evade static scanners.",
                 AlternativeLegitimateExplanations = "Custom plugin library shading or non-Fabric library bundling.",
                 WhatIsProven = "Nested JAR files exist inside the archive outside standard Fabric/NeoForge JiJ declarations.",
                 WhatIsNotProven = "Does not prove dynamic loading occurred or that nested classes are malicious.",
                 Limitations = "Inspection stopped at depth 4 to maintain resource safety.",
-                RecommendedReview = "Verify nested JAR purpose and check security flags for classloader invocation."
+                RecommendedReview = isVerifiedCatalogRelease ? "No action required — exact hash matches official release." : "Verify nested JAR purpose and check security flags for classloader invocation."
             });
         }
 
         if (meta.SecurityBehaviorFlags.Count > 0)
         {
-            bool isHighTrustVerifiedMod = verResult.State == ModVerificationState.VERIFIED_EXACT_RELEASE &&
-                                          (verResult.DownloadCount ?? 0) >= 5000 &&
-                                          meta.MatchedCheatSignatures.Count == 0 &&
-                                          !isPolicyProhibited;
+            bool isHighTrustVerifiedMod = isVerifiedCatalogRelease && (verResult.DownloadCount ?? 0) >= 5000;
 
             bool hasSevereMalwareFlag = meta.SecurityBehaviorFlags.Any(f =>
                 f.Contains("Webhook", StringComparison.OrdinalIgnoreCase) ||
@@ -3867,7 +3901,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 isPolicyProhibited ||
                 (hasRemoteDownload && hasDynamicLoad);
 
-            if ((isHighTrustVerifiedMod && !hasSevereMalwareFlag) || (!hasSevereMalwareFlag && !hasSuspiciousContext))
+            if (isHighTrustVerifiedMod || (!hasSevereMalwareFlag && !hasSuspiciousContext))
             {
                 // Benign updater / mixin / script / reflection symbols in unobfuscated utility mods or verified popular Modrinth releases
             }
@@ -5339,9 +5373,10 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
             var reviewHits = instFindings.Where(f =>
                 f.Severity >= Severity.Medium &&
-                f.RuleId is "MOD-EMBEDDED-EXECUTABLE" or "MOD-RESOURCEPACK-XRAY" or "MOD-ACTIVE-XRAY-RESOURCEPACK" or
+                (f.RuleId is "MOD-EMBEDDED-EXECUTABLE" or "MOD-RESOURCEPACK-XRAY" or "MOD-ACTIVE-XRAY-RESOURCEPACK" or
                     "MOD-BEHAVIORAL-COMBAT-CLIENT" or "PROC-SUSP-TEMP-MODULE" or "PROC-UNBACKED-THREAD" or
-                    "PROC-PEB-UNLINKED-DLL" or "EXEC-PREFETCH-DELETED-TARGET").ToList();
+                    "PROC-PEB-UNLINKED-DLL" ||
+                 (f.RuleId == "EXEC-PREFETCH-DELETED-TARGET" && f.Severity >= Severity.High))).ToList();
 
             string extNote = externalHistoricalHits.Count > 0
                 ? $" ({externalHistoricalHits.Count} external/previous-OS lead(s) found outside this instance — see History tab.)"
@@ -5541,6 +5576,9 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
             foreach (string missingPath in missingPaths)
             {
+                if (CheatDetectionDatabase.IsBenignInstallerTempPath(missingPath))
+                    continue;
+
                 string fileName = CrossPlatformFileName(missingPath);
                 bool isModJar = missingPath.Contains(@"\mods\", StringComparison.OrdinalIgnoreCase) &&
                                 missingPath.EndsWith(".jar", StringComparison.OrdinalIgnoreCase);

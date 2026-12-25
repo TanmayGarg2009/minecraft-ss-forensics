@@ -898,13 +898,13 @@ public class ModPolicyRegistry
         policy.Rules.Add(new ModPolicyRule
         {
             RuleId = "RULE-ALL-WALKSY",
-            ModName = "Walksy Crystal Optimizer",
-            Policy = GameplayPolicy.PROHIBITED,
+            ModName = "Crystal Optimizer (Modrinth Optional Policy Mod)",
+            Policy = GameplayPolicy.NEEDS_REVIEW,
             Behavior = BehaviorCategory.AutomatedCombatActions,
-            PolicyReason = "Crystal placement tick-throttling removal is prohibited in Crystal PvP rulesets.",
-            ProjectIds = new() { "walksy-crystal-optimizer", "walksycrystaloptimizer" },
+            PolicyReason = "Legitimate Modrinth optimization mod — NOT a hacked client. Some strict Crystal PvP tierlists restrict it; verify against your server's rules.",
+            ProjectIds = new() { "walksy-crystal-optimizer", "walksycrystaloptimizer", "marlows-crystal-optimizer" },
             ModIds = new() { "walksyoptimizer", "walksycrystaloptimizer", "marlowcrystal", "kindscrystal" },
-            Aliases = new() { "walksyoptimizer", "walksycrystaloptimizer", "walksy-crystal-optimizer", "walksy crystal optimizer", "crystaloptimizer" }
+            Aliases = new() { "walksyoptimizer", "walksycrystaloptimizer", "walksy-crystal-optimizer", "walksy crystal optimizer", "marlows crystal optimizer", "crystaloptimizer" }
         });
 
         return policy;

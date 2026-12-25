@@ -1264,6 +1264,16 @@ public class FileDiscoveryScanner
         bool isZip = !isPe && BinaryMagicDetector.HasZipArchiveHeader(file.FullName);
         if (!isPe && !isZip) return;
 
+        // Skip Inno Setup / NSIS / Squirrel temporary installer stubs (e.g., StremioSetup-*.tmp, _isetup\_setup64.tmp)
+        // unless they match a known cheat filename.
+        if (CheatDetectionDatabase.MatchFileName(file.FullName) == null &&
+            (CheatDetectionDatabase.IsBenignInstallerTempPath(file.FullName) ||
+             (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) &&
+              CheatDetectionDatabase.IsTempInstallerOrUpdater(file.FullName))))
+        {
+            return;
+        }
+
         // Avoid flagging ordinary JSON/TXT config backups unless actually executable or ZIP
         string sha256 = string.Empty;
         try
