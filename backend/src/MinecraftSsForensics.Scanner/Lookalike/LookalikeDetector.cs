@@ -58,11 +58,11 @@ public class LookalikeDetector
                 list.Add(item);
             }
 
-            // 2. Check for Lookalike / Disguised Popular Mod Names
-            string filenameLower = mod.FileName.ToLowerInvariant();
+            // 2. Check for Lookalike / Disguised Popular Mod Names (stem-bounded so addon/compat mods never false-flag)
+            string filenameLower = Path.GetFileNameWithoutExtension(mod.FileName).ToLowerInvariant();
             foreach (var (popularKey, popularName) in PopularModNames)
             {
-                if (filenameLower.Contains(popularKey, StringComparison.OrdinalIgnoreCase))
+                if (ClaimsPopularModName(filenameLower, popularKey))
                 {
                     // Filename claims popular mod name
                     if (!string.IsNullOrEmpty(modId) &&
@@ -173,5 +173,50 @@ public class LookalikeDetector
         }
 
         return findings;
+    }
+
+    private static readonly string[] AddonSuffixTokens =
+    {
+        "extra", "extras", "compat", "addon", "addons", "fix", "fixes", "patch", "patches",
+        "api", "integration", "bridge", "plus", "reborn", "unofficial", "lite", "extended",
+        "commands", "essentials", "tweaks", "options", "dynamic", "lights", "shadowy", "parity"
+    };
+
+    /// <summary>
+    /// Returns true only when the mod filename stem actually claims to BE the popular mod
+    /// (e.g. "Sodium-1.20.4-fabric", "sodium_mc1.21", "iris-1.7.0"), rather than merely containing
+    /// its name as a substring or being an addon/compat mod (e.g. "sodium-extra", "essential-commands").
+    /// </summary>
+    public static bool ClaimsPopularModName(string fileNameWithoutExt, string popularKey)
+    {
+        if (string.IsNullOrWhiteSpace(fileNameWithoutExt) || string.IsNullOrWhiteSpace(popularKey))
+            return false;
+
+        string stem = fileNameWithoutExt.ToLowerInvariant();
+        string key = popularKey.ToLowerInvariant();
+        if (stem.Equals(key, StringComparison.Ordinal))
+            return true;
+
+        if (!stem.StartsWith(key, StringComparison.Ordinal))
+            return false;
+
+        if (stem.Length <= key.Length)
+            return true;
+
+        char next = stem[key.Length];
+        if (next is not ('-' or '_' or '+' or '.' or ' ') && !char.IsAsciiDigit(next))
+            return false;
+
+        // Exclude obvious addon/compatibility sub-mods (e.g., sodium-extra-0.5.4, iris-compat-1.2)
+        if (next is '-' or '_' or '+' or '.' or ' ')
+        {
+            string rest = stem[(key.Length + 1)..];
+            int sep = rest.IndexOfAny(new[] { '-', '_', '+', '.', ' ' });
+            string nextToken = sep >= 0 ? rest[..sep] : rest;
+            if (AddonSuffixTokens.Contains(nextToken, StringComparer.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return true;
     }
 }

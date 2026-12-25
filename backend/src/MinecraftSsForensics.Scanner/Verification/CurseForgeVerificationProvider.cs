@@ -18,7 +18,7 @@ public class CurseForgeVerificationProvider
 
         if (!_httpClient.DefaultRequestHeaders.Contains("User-Agent"))
         {
-            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/5.2.0");
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", "MinecraftSsForensics/5.3.0");
         }
 
         if (!string.IsNullOrEmpty(_apiKey) && !_httpClient.DefaultRequestHeaders.Contains("x-api-key"))

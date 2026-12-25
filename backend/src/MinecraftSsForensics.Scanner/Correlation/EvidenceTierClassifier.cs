@@ -80,10 +80,10 @@ public static class EvidenceTierClassifier
         }
 
         // Rotated .log.gz cheat class references are content inside real Minecraft session logs (higher than filename-only)
-        if (rule is "CHEAT-LOGGZ-HISTORY" or "HIST-CRASHDUMP-CHEAT" or "HIST-SRUM-DELETED-EXE")
+        if (rule is "CHEAT-LOGGZ-HISTORY" or "HIST-CRASHDUMP-CHEAT")
         {
             return (EvidenceTier.VerifiedProof,
-                "Verified Proof — direct session log/crash-dump/SRUM content recorded runtime class, module, or resource activity.");
+                "Verified Proof — direct session log or crash-dump content recorded runtime class or module references.");
         }
 
         // 2. Anti-forensic tampering & secure-wipe indicators
@@ -112,7 +112,8 @@ public static class EvidenceTierClassifier
                 "EXEC-BAM-CHEAT" or "EXEC-PCA-LOG-CHEAT" or "EXEC-AMCACHE-CHEAT" or
                 "EXEC-PREFETCH-DELETED-TARGET" or "EXEC-PREFETCH-SPOOFED-JAR" or
                 "RECOVERED-MFT-METADATA-ONLY" or "BROWSER-CHEAT-DOWNLOAD" or
-                "HIST-ACTIVITY-TIMELINE" or "HIST-SEARCHINDEX-HIT" or "HIST-WER-FAULT-MODULE")
+                "HIST-ACTIVITY-TIMELINE" or "HIST-SEARCHINDEX-HIT" or "HIST-WER-FAULT-MODULE" or
+                "HIST-SRUM-DELETED-EXE")
         {
             return (EvidenceTier.UnverifiedHistoricalLead,
                 "Unverified Historical Lead (filename/metadata only) — no surviving file content or hash exists; cannot rule out a renamed benign file without corroboration.");

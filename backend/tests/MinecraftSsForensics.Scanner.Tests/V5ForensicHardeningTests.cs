@@ -849,6 +849,86 @@ public class V5ForensicHardeningTests
         Assert.True(wevtScore.ScorePercent < 30, $"Expected isolated WEVTUTIL Medium <30%, got {wevtScore.ScorePercent}%");
     }
 
+    [Fact]
+    public void UniversalStrangerCleanPc_SystemicGuards_KeepFalsePositivesNegligible_WithoutLosingRealCheats()
+    {
+        // 1. Class/package boundaries & Fabric Loom template refmap (zero mid-word or template collisions)
+        Assert.Null(CheatDetectionDatabase.MatchClassOrPackage("com/example/tntmod/DoomsdayBlock.class"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("bot/Doomsday.class"));
+        Assert.NotNull(CheatDetectionDatabase.MatchClassOrPackage("com/doomsday/DoomsdayClient.class"));
+        Assert.Null(CheatDetectionDatabase.MatchCombatBytecodeKeyword("client-refmap.json"));
+        Assert.NotNull(CheatDetectionDatabase.MatchCombatBytecodeKeyword("prestige-refmap.json"));
+        Assert.NotNull(CheatDetectionDatabase.MatchCombatBytecodeKeyword("phantom-refmap.json"));
+
+        // 2. Structural Windows installer temp paths (Squirrel, MSI, NSIS, Inno — no hardcoded app names)
+        Assert.True(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Stranger\AppData\Local\SquirrelTemp\temp.dll"));
+        Assert.True(CheatDetectionDatabase.IsBenignInstallerTempPath(@"C:\Users\Stranger\AppData\Local\Temp\msiA1B2.tmp\custom.dll"));
+
+        // 3. Lookalike detector does NOT flag addon/compat mods on offline/CurseForge scans,
+        //    yet still catches fake popular mod disguises.
+        Assert.False(Lookalike.LookalikeDetector.ClaimsPopularModName("sodium-extra-0.5.4+mc1.21", "sodium"));
+        Assert.False(Lookalike.LookalikeDetector.ClaimsPopularModName("iris-compat-1.2.0", "iris"));
+        Assert.False(Lookalike.LookalikeDetector.ClaimsPopularModName("essential-commands-0.36.0", "essential"));
+        Assert.True(Lookalike.LookalikeDetector.ClaimsPopularModName("Sodium-1.21-fabric", "sodium"));
+        Assert.True(Lookalike.LookalikeDetector.ClaimsPopularModName("iris_1.7.0", "iris"));
+
+        // 4. SRUM deleted EXE is NEVER VerifiedProof / ConfirmedCheat (path + counters only, no content/hash)
+        var srumFinding = new FindingRecord
+        {
+            RuleId = "HIST-SRUM-DELETED-EXE",
+            FindingTitle = "SRUM Telemetry for Deleted Staging EXE: RandomVideoEditorSetup.exe",
+            Severity = Severity.Medium,
+            Classification = FindingClassification.NeedsReview
+        };
+        var (srumTier, _) = EvidenceTierClassifier.ClassifyDefault(srumFinding);
+        Assert.Equal(EvidenceTier.UnverifiedHistoricalLead, srumTier);
+        Assert.Equal(FindingCategoryMapper.SuspiciousNeedsReview, FindingCategoryMapper.Classify(srumFinding));
+
+        // 5. Noisy random stranger clean PC (dual-boot Secure Boot off + Logitech mouse + Windows Update
+        //    WEVTUTIL + normal temp deletion + unverified audio DLL mod) stays LOW (<30%), never High/Very High.
+        var now = new DateTimeOffset(2026, 12, 25, 9, 0, 0, TimeSpan.Zero);
+        var cleanStrangerReport = new StandaloneReport
+        {
+            ScanStartedAt = now,
+            MinecraftInstallations = new List<MinecraftInstallationInfo>
+            {
+                new() { InstanceId = "i1", Name = "Fabric 1.21", RootPath = @"C:\Users\Stranger\AppData\Roaming\.minecraft", ModsPath = @"C:\Users\Stranger\AppData\Roaming\.minecraft\mods" }
+            },
+            Findings = new List<FindingRecord>
+            {
+                new() { RuleId = "KERNEL-SECUREBOOT-DISABLED", FindingTitle = "UEFI Secure Boot Disabled", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new() { RuleId = "MACRO-PERIPHERAL-CONFIG", FindingTitle = "Logitech G HUB profile present", Severity = Severity.Low, Classification = FindingClassification.NeedsReview },
+                new() { RuleId = "EXEC-ANTIFORENSIC-TOOL-RUN", FindingTitle = "WEVTUTIL.EXE-12345678.pf", Severity = Severity.Medium, Classification = FindingClassification.NeedsReview, ObservedTimestamp = now.AddHours(-3) },
+                new() { RuleId = "HIST-USN-SCOPED-DELETION", FindingTitle = "Recent Deletion/Truncation in Minecraft/Temp/Downloads", Severity = Severity.Medium, Classification = FindingClassification.Suspicious, ObservedTimestamp = now.AddMinutes(-20) },
+                new() { RuleId = "MOD-EMBEDDED-EXECUTABLE", FindingTitle = "Executable Payload Embedded in Mod JAR: CustomAudioMod", FilePath = @"C:\Users\Stranger\AppData\Roaming\.minecraft\mods\custom-audio.jar", Severity = Severity.High, Classification = FindingClassification.StrongIndicator, EvidenceTier = EvidenceTier.VerifiedProof, EvidenceTierExplicitlySet = true }
+            }
+        };
+        var strangerScore = CheatingLikelihoodCalculator.Evaluate(cleanStrangerReport, hasUnavailableRequiredTelemetry: false);
+        Assert.True(strangerScore.ScorePercent < 30, $"Expected noisy stranger clean PC <30%, got {strangerScore.ScorePercent}% ({strangerScore.Summary})");
+
+        // 6. Real cheat JAR with confirmed embedded cheat native (Critical) STILL scores >= 91%.
+        var cheatReport = new StandaloneReport
+        {
+            ScanStartedAt = now,
+            MinecraftInstallations = cleanStrangerReport.MinecraftInstallations,
+            Findings = new List<FindingRecord>
+            {
+                new()
+                {
+                    RuleId = "MOD-EMBEDDED-EXECUTABLE",
+                    FindingTitle = "Executable Payload Embedded in Mod JAR: FakeMod",
+                    FilePath = @"C:\Users\Stranger\AppData\Roaming\.minecraft\mods\fake.jar",
+                    Severity = Severity.Critical,
+                    Classification = FindingClassification.ConfirmedCheatArtifact,
+                    EvidenceTier = EvidenceTier.VerifiedProof,
+                    EvidenceTierExplicitlySet = true
+                }
+            }
+        };
+        var cheatScore = CheatingLikelihoodCalculator.Evaluate(cheatReport, hasUnavailableRequiredTelemetry: false);
+        Assert.True(cheatScore.ScorePercent >= 91, $"Expected confirmed cheat native >=91%, got {cheatScore.ScorePercent}%");
+    }
+
     // ---- Helpers ----
 
     private static void WriteGz(string path, string text)

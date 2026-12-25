@@ -241,10 +241,13 @@ public class HistoricalEvidenceScanner
                     catch { }
 
                     string nameUpper = pf.Name.ToUpperInvariant();
-                    bool isJavaOrMinecraft = nameUpper.Contains("JAVA") || nameUpper.Contains("MINECRAFT") ||
+                    bool isInstallerPf = nameUpper.Contains("SETUP") || nameUpper.Contains("INSTALL") ||
+                        nameUpper.Contains("UPDATER") || nameUpper.Contains("UNINS");
+                    bool isJavaOrMinecraft = !isInstallerPf && (
+                        nameUpper.Contains("JAVA") || nameUpper.Contains("MINECRAFT") ||
                         nameUpper.Contains("SKLAUNCHER") || nameUpper.Contains("MODRINTH") ||
                         nameUpper.Contains("PRISM") || nameUpper.Contains("FEATHER") ||
-                        nameUpper.Contains("LUNAR") || nameUpper.Contains("BADLION");
+                        nameUpper.Contains("LUNAR") || nameUpper.Contains("BADLION"));
 
                     bool isWiperOrMacroTool =
                         nameUpper.StartsWith("FSUTIL") || nameUpper.StartsWith("VSSADMIN") ||
@@ -268,8 +271,15 @@ public class HistoricalEvidenceScanner
 
                         if (parsed.Success)
                         {
-                            // For general recent executables, only keep ones referencing JVM/Minecraft/cheats/temp DLLs
-                            bool loadedJvmOrMc = false;
+                            // For general recent executables, only flag executables that actually loaded JVM.DLL
+                            // (not browsers/file pickers/archivers merely opening files in .minecraft\) or referenced
+                            // a known cheat module. Also skip validly CA-signed non-cheat apps still present on disk.
+                            bool loadedJvmDll = false;
+                            bool referencedMcPath = false;
+                            string? selfExePath = null;
+                            string pfStem = nameUpper;
+                            int pfDash = pfStem.LastIndexOf('-');
+                            if (pfDash > 0) pfStem = pfStem[..pfDash];
                             string? suspiciousLoadedHit = null;
                             var deletedGameArtifacts = new List<string>();
                             if (parsed.LoadedFilesAndModules.Count > 0)
@@ -277,12 +287,22 @@ public class HistoricalEvidenceScanner
                                 foreach (string loaded in parsed.LoadedFilesAndModules)
                                 {
                                     string resolvedLoaded = ResolveDevicePath(loaded);
-                                    if (resolvedLoaded.EndsWith(@"\JVM.DLL", StringComparison.OrdinalIgnoreCase) ||
-                                        resolvedLoaded.EndsWith(@"\JAVAW.EXE", StringComparison.OrdinalIgnoreCase) ||
-                                        resolvedLoaded.Contains(@"\.MINECRAFT\", StringComparison.OrdinalIgnoreCase) ||
-                                        resolvedLoaded.Contains(@"\.SKLAUNCHER\", StringComparison.OrdinalIgnoreCase))
+                                    if (selfExePath == null &&
+                                        resolvedLoaded.EndsWith(".EXE", StringComparison.OrdinalIgnoreCase) &&
+                                        string.Equals(Path.GetFileName(resolvedLoaded), pfStem, StringComparison.OrdinalIgnoreCase))
                                     {
-                                        loadedJvmOrMc = true;
+                                        selfExePath = resolvedLoaded;
+                                    }
+
+                                    if (resolvedLoaded.EndsWith(@"\JVM.DLL", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        loadedJvmDll = true;
+                                    }
+                                    else if (resolvedLoaded.EndsWith(@"\JAVAW.EXE", StringComparison.OrdinalIgnoreCase) ||
+                                             resolvedLoaded.Contains(@"\.MINECRAFT\", StringComparison.OrdinalIgnoreCase) ||
+                                             resolvedLoaded.Contains(@"\.SKLAUNCHER\", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        referencedMcPath = true;
                                     }
 
                                     // Check JAVAW/JAVA Prefetch references for mods\*.jar or AppData\Local\Temp\*.dll missing on disk
@@ -329,6 +349,13 @@ public class HistoricalEvidenceScanner
                                     }
                                 }
                             }
+
+                            bool selfExeIsSignedLegit = !string.IsNullOrWhiteSpace(selfExePath) &&
+                                MinecraftSsForensics.Scanner.Process.AuthenticodeTrustValidator.IsValidCaSignedNonBlockedBinary(selfExePath);
+                            bool isMissingExeTouchingMc = referencedMcPath &&
+                                (string.IsNullOrWhiteSpace(selfExePath) || !File.Exists(selfExePath)) &&
+                                !isInstallerPf;
+                            bool loadedJvmOrMc = (loadedJvmDll || isMissingExeTouchingMc) && !selfExeIsSignedLegit;
 
                             if (isRecentNonNoise && !loadedJvmOrMc && suspiciousLoadedHit == null)
                                 continue;

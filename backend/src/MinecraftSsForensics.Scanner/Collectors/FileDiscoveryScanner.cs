@@ -1264,12 +1264,13 @@ public class FileDiscoveryScanner
         bool isZip = !isPe && BinaryMagicDetector.HasZipArchiveHeader(file.FullName);
         if (!isPe && !isZip) return;
 
-        // Skip Inno Setup / NSIS / Squirrel temporary installer stubs (e.g., StremioSetup-*.tmp, _isetup\_setup64.tmp)
-        // unless they match a known cheat filename.
+        // Skip Inno Setup / NSIS / Squirrel / MSI temporary installer stubs and any validly CA-signed
+        // non-cheat binary (e.g., vendor updaters or plugins renamed to .tmp/.bin/.dat)
         if (CheatDetectionDatabase.MatchFileName(file.FullName) == null &&
             (CheatDetectionDatabase.IsBenignInstallerTempPath(file.FullName) ||
              (file.Extension.Equals(".tmp", StringComparison.OrdinalIgnoreCase) &&
-              CheatDetectionDatabase.IsTempInstallerOrUpdater(file.FullName))))
+              CheatDetectionDatabase.IsTempInstallerOrUpdater(file.FullName)) ||
+             AuthenticodeTrustValidator.IsValidCaSignedNonBlockedBinary(file.FullName)))
         {
             return;
         }

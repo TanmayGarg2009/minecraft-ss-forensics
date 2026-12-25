@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Automated build, test, and single-file publishing script for Minecraft SS Forensics v5.2.0.
+    Automated build, test, and single-file publishing script for Minecraft SS Forensics v5.3.0.
 .DESCRIPTION
     1. Verifies .NET 8.0 SDK availability.
     2. Restores all NuGet package dependencies.
@@ -13,7 +13,7 @@
 [CmdletBinding()]
 param(
     [string]$OutputDirectory = "release/win-x64",
-    [string]$Version = "5.2.0",
+    [string]$Version = "5.3.0",
     [switch]$SkipTests,
     [switch]$CrossPlatform
 )

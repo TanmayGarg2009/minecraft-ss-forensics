@@ -93,7 +93,7 @@ public sealed class ToolKbEntry
 
 public sealed class KnowledgeBaseBundle
 {
-    [JsonPropertyName("bundleVersion")] public string BundleVersion { get; set; } = "5.2.0";
+    [JsonPropertyName("bundleVersion")] public string BundleVersion { get; set; } = "5.3.0";
     [JsonPropertyName("generatedAt")] public string GeneratedAt { get; set; } = string.Empty;
     [JsonPropertyName("bypasses")] public BypassKnowledgeBaseDocument Bypasses { get; set; } = new();
     [JsonPropertyName("cheats")] public CheatsKnowledgeBaseDocument Cheats { get; set; } = new();

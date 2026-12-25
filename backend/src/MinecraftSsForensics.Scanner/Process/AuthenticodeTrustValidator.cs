@@ -116,8 +116,31 @@ public static class AuthenticodeTrustValidator
     }
 
     /// <summary>
+    /// Returns true when the file exists, has a cryptographically valid CA-chained Authenticode signature
+    /// (not expired, revoked, tampered, or self-signed), is NOT on the known BYOVD vulnerable-driver blocklist,
+    /// and does NOT match any known cheat filename signature. Works universally for any legitimate software vendor.
+    /// </summary>
+    public static bool IsValidCaSignedNonBlockedBinary(string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return false;
+
+        string lower = filePath.ToLowerInvariant();
+        if (CheatDetectionDatabase.KnownReviewDrivers.Any(d => d.IsByovd && lower.Contains(d.Token, StringComparison.Ordinal)))
+            return false;
+
+        if (CheatDetectionDatabase.MatchFileName(filePath) != null)
+            return false;
+
+        var res = VerifyFileTrust(filePath);
+        return res.IsSigned && res.IsTrusted &&
+               res.TrustStatus is AuthenticodeTrustStatus.Trusted or AuthenticodeTrustStatus.RevocationOffline;
+    }
+
+    /// <summary>
     /// Returns true ONLY when the file exists, has a valid trusted Authenticode signature from an
-    /// approved publisher, and is NOT on the known vulnerable BYOVD driver blocklist.
+    /// approved high-trust OS/hardware publisher, and is NOT on the known vulnerable BYOVD driver blocklist.
+    /// Used for stealth-exception paths (e.g., PEB-unlinked GPU DriverStore DLLs).
     /// </summary>
     public static bool IsTrustedSignedNonBlockedBinary(string? filePath)
     {
@@ -133,8 +156,8 @@ public static class AuthenticodeTrustValidator
     }
 
     /// <summary>
-    /// Systemically downgrades non-BYOVD, non-explicit-cheat findings on validly Authenticode-signed
-    /// binaries from trusted publishers to Informational.
+    /// Systemically downgrades non-BYOVD, non-explicit-cheat findings on validly CA-signed Authenticode
+    /// binaries from any trusted CA (excluding unsigned, tampered, revoked, expired, self-signed, or cheat-matched files).
     /// </summary>
     public static bool TryDowngradeTrustedSignedBinaryFinding(FindingRecord finding)
     {
@@ -144,32 +167,29 @@ public static class AuthenticodeTrustValidator
             finding.RuleId is "CHEAT-BYTECODE-CLASS" or "PROC-ACTIVE-EMBEDDED-DLL-INJECTION" or "HIST-DEFENDER-EVENT-DETECTION")
             return false;
         if (finding.RuleId.StartsWith("KERNEL-BYOVD", StringComparison.OrdinalIgnoreCase) ||
-            finding.RuleId is "PROC-COW-TEXT-PATCH" or "HIST-USN-SECURE-WIPE")
+            finding.RuleId is "PROC-COW-TEXT-PATCH" or "HIST-USN-SECURE-WIPE" or "PROC-PEB-UNLINKED-DLL")
             return false;
 
         string fp = finding.FilePath;
-        if (!(fp.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
-              fp.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
-              fp.EndsWith(".sys", StringComparison.OrdinalIgnoreCase)))
+        bool isBinaryExt = fp.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                           fp.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                           fp.EndsWith(".sys", StringComparison.OrdinalIgnoreCase) ||
+                           fp.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+        if (!isBinaryExt)
             return false;
 
-        if (!File.Exists(fp))
-            return false;
-
-        string lower = fp.ToLowerInvariant();
-        if (CheatDetectionDatabase.KnownReviewDrivers.Any(d => d.IsByovd && lower.Contains(d.Token, StringComparison.Ordinal)))
+        if (!IsValidCaSignedNonBlockedBinary(fp))
             return false;
 
         var trust = VerifyFileTrust(fp);
-        if (!trust.IsSigned || !trust.IsTrusted || !IsTrustedPublisherSubject(trust.SignerSubject))
-            return false;
+        string signer = string.IsNullOrWhiteSpace(trust.SignerSubject) ? "CA-verified publisher" : trust.SignerSubject;
 
         finding.Severity = Severity.Informational;
         finding.Classification = FindingClassification.Informational;
         finding.EvidenceTier = EvidenceTier.ContextualReview;
         finding.EvidenceTierExplicitlySet = true;
-        finding.EvidenceBasis = $"Informational — valid Authenticode signature from trusted publisher ({trust.SignerSubject}).";
-        finding.Interpretation = $"{finding.Interpretation} [Auto-downgraded: validly signed by '{trust.SignerSubject}'.]";
+        finding.EvidenceBasis = $"Informational — valid CA-verified Authenticode signature ({signer}).";
+        finding.Interpretation = $"{finding.Interpretation} [Auto-downgraded: validly Authenticode-signed by '{signer}'.]";
         return true;
     }
 

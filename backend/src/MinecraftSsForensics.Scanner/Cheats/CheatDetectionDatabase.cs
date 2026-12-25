@@ -51,7 +51,7 @@ public static class CheatDetectionDatabase
             Category = "GhostClient",
             Aliases = new() { "Doomsday", "DoomsdayClient" },
             KnownFileNames = new() { "doomsday.jar", "doomsdayclient.jar", "doomsday.exe" },
-            KnownClassNames = new() { "DoomsdayClient", "Doomsday", "bot.Doomsday" },
+            KnownClassNames = new() { "DoomsdayClient", "doomsday.client", "bot.Doomsday" },
             MemoryStrings = new() { "DoomsdayClient", "DoomsdayClient:::bot", "doomsdayclient.com" },
             KnownDomains = new() { "doomsdayclient.com", "doomsday.gg" },
             Description = "Known competitive ghost client featuring automated crystal and combat macros."
@@ -288,7 +288,7 @@ public static class CheatDetectionDatabase
         "fakescoreboard", "autoboneorder", "silenthomesetter", "auctionsniper", "elytraswap",
         "keypearl", "nobounce", "fakepunch", "spearswap", "autototem", "autopot", "autoarmor",
         "phantom-refmap.json", "prestige-refmap.json", "prestige.mixins.json",
-        "client-refmap.json", "cheat-refmap.json", "licensecheckmixin"
+        "cheat-refmap.json", "licensecheckmixin"
     };
 
     /// <summary>
@@ -496,7 +496,9 @@ public static class CheatDetectionDatabase
         if (string.IsNullOrWhiteSpace(pathOrName)) return false;
         string lower = pathOrName.ToLowerInvariant().Replace('/', '\\');
         if (HasMinecraftOrModContext(lower)) return false;
-        if (lower.Contains(@"\_isetup\", StringComparison.Ordinal)) return true;
+        if (lower.Contains(@"\_isetup\", StringComparison.Ordinal) ||
+            lower.Contains(@"\squirreltemp\", StringComparison.Ordinal))
+            return true;
 
         int tempIdx = lower.IndexOf(@"\temp\", StringComparison.Ordinal);
         if (tempIdx >= 0)
@@ -504,7 +506,9 @@ public static class CheatDetectionDatabase
             string afterTemp = lower[(tempIdx + 6)..];
             int slash = afterTemp.IndexOf('\\');
             string subDir = slash >= 0 ? afterTemp[..slash] : afterTemp;
-            if ((subDir.StartsWith("is-", StringComparison.Ordinal) || subDir.StartsWith("ns", StringComparison.Ordinal)) &&
+            if ((subDir.StartsWith("is-", StringComparison.Ordinal) ||
+                 subDir.StartsWith("ns", StringComparison.Ordinal) ||
+                 subDir.StartsWith("msi", StringComparison.Ordinal)) &&
                 subDir.EndsWith(".tmp", StringComparison.Ordinal))
             {
                 return true;
@@ -770,7 +774,8 @@ public static class CheatDetectionDatabase
 
     /// <summary>
     /// Match a package name, class name, or constant-pool string against known cheat client signatures.
-    /// Supports dot-separated, slash-separated, and Unicode-evasive forms.
+    /// Uses dot/slash/token boundaries on class names and memory strings to avoid mid-word collisions
+    /// across unrelated mods (while preserving dot-separated, slash-separated, and Unicode-evasive forms).
     /// </summary>
     public static CheatSignature? MatchClassOrPackage(string classOrPackage)
     {
@@ -780,14 +785,29 @@ public static class CheatDetectionDatabase
 
         foreach (var sig in Signatures)
         {
-            if (sig.KnownPackagePrefixes.Any(p => dotted.StartsWith(p, StringComparison.OrdinalIgnoreCase) || normalized.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            if (sig.KnownPackagePrefixes.Any(p =>
+                dotted.StartsWith(p, StringComparison.OrdinalIgnoreCase) ||
+                normalized.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            {
                 return sig;
+            }
 
-            if (sig.KnownClassNames.Any(c => dotted.Contains(c, StringComparison.OrdinalIgnoreCase) || normalized.Contains(c, StringComparison.OrdinalIgnoreCase)))
+            if (sig.KnownClassNames.Any(c =>
+                ContainsBoundedToken(dotted, c) ||
+                ContainsBoundedToken(normalized, c)))
+            {
                 return sig;
+            }
 
-            if (sig.MemoryStrings.Any(m => m.Length >= 7 && (dotted.Contains(m, StringComparison.OrdinalIgnoreCase) || normalized.Contains(m, StringComparison.OrdinalIgnoreCase))))
+            if (sig.MemoryStrings.Any(m =>
+                m.Length >= 7 &&
+                (m.EndsWith('.') || m.EndsWith('/') || m.EndsWith('\\')
+                    ? dotted.Contains(m.Replace('/', '.').Replace('\\', '.'), StringComparison.OrdinalIgnoreCase) ||
+                      normalized.Contains(m, StringComparison.OrdinalIgnoreCase)
+                    : ContainsBoundedToken(dotted, m) || ContainsBoundedToken(normalized, m))))
+            {
                 return sig;
+            }
         }
         return null;
     }
@@ -873,7 +893,7 @@ public static class CheatDetectionDatabase
         "sukki clicker", "tylow c#", "pluto solutions - injector", "hasherezade process ghosting",
         "xenos64", "extreme injector", "koid.exe", "itami.exe", "whiteout.exe",
         "walksycrystaloptimizermod", "autocrystalplaceclock", "reoffhand_totem", "legittridentfly",
-        "fakescoreboard", "tunnelbasefinder", "rtpbasefinder", "auctionsniper", "autoboneorder",
+        "fakescoreboard", "tunnelbasefinder", "rtpbasefinder", "autoboneorder",
         "silenthomesetter", "legittotem", "autodoublehand", "autoshielddisabler",
         "jdwp.virtualmachine.allmodules", "killaura", "crystalaura", "anchormacro",
         "autohitcrystal", "silentrotations", "grimbypass", "vulcanbypass",

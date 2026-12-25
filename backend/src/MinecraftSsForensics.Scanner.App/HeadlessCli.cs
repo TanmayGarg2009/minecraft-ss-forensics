@@ -34,7 +34,7 @@ public static class HeadlessCli
 
             if (verb is "--version" or "-v")
             {
-                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 5.2.0");
+                stdout.WriteLine("Minecraft SS Forensics Terminal Scanner 5.3.0");
                 return 0;
             }
 
@@ -276,7 +276,7 @@ public static class HeadlessCli
 
     private static void PrintHelp(TextWriter output)
     {
-        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v5.2.0");
+        output.WriteLine("Minecraft SS Forensics - Forensic Scanner v5.3.0");
         output.WriteLine();
         output.WriteLine("Usage:");
         output.WriteLine("  MinecraftSsForensics.exe                             Launch interactive CMD prompt");

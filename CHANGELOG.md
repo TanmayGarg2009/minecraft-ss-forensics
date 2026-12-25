@@ -4,6 +4,15 @@ Notable changes to **Minecraft SS Forensics**. Formats follow [Keep a Changelog]
 
 ---
 
+## [5.3.0] - 2026-12-25
+
+### Systemic Low-False-Positive Architecture (Zero App-Specific Whitelisting)
+- **Universal CA-Verified Authenticode Gate (`AuthenticodeTrustValidator`)**: Added `IsValidCaSignedNonBlockedBinary`, trusting any cryptographically valid CA-chained Authenticode signature (not expired, revoked, tampered, self-signed, BYOVD, or cheat-matched) instead of only 15 hardcoded vendors. Applied to non-injection, non-BYOVD findings (`FILE-DISGUISED-PAYLOAD`, Prefetch JVM loader checks, `PROC-UNSIGNED-NONRUNTIME-DLL`, etc.) while keeping the stricter publisher allowlist for stealth exceptions (e.g., PEB-unlinked GPU DriverStore DLLs).
+- **Structural Prefetch Precision (`HistoricalEvidenceScanner`)**: Skipped setup/installer/updater/uninstaller `.pf` files from Minecraft deleted-mod/temp-DLL tracking, required actual `JVM.DLL` loading (or a missing/deleted exe referencing Minecraft paths) for `EXEC-PREFETCH-JVM-LOADER`, and skipped validly CA-signed executables present on disk so browsers, file pickers, archivers, and IDE tools never false-flag.
+- **SRUM Evidence Honesty (`SrumParser`, `EvidenceTierClassifier`, `FindingCategoryMapper`)**: Reclassified `HIST-SRUM-DELETED-EXE` out of `VerifiedProof` / `ConfirmedCheat` into `UnverifiedHistoricalLead` / `SuspiciousNeedsReview` (SRUM records paths and byte counters only — never content or hashes), and marked any non-cheat deleted `Downloads\` or `Temp\` executable outside the `±2h` Minecraft session window as `Informational`.
+- **Cheat Signature, Refmap & Lookalike Boundaries (`CheatDetectionDatabase`, `LookalikeDetector`)**: Enforced segment/token boundaries in `MatchClassOrPackage`, replaced bare `"Doomsday"` with bounded `"doomsday.client"` / `"bot.Doomsday"`, removed default Fabric Loom template `"client-refmap.json"` from combat bytecode keywords, trimmed generic QoL tokens (`elytraswap`, `keypearl`, `nobounce`, `fakepunch`, `auctionsniper`) from `HighSpecificityMemoryIndicators`, expanded structural temp installer dirs (`\squirreltemp\`, `\temp\msi*.tmp\`), and changed `LookalikeDetector` to stem-bounded matching excluding addon/compat suffixes (`-extra`, `-compat`, `-addon`, `-fix`, `-api`, etc.).
+- **Corroborated Risk Scoring (`CheatingLikelihoodCalculator`, `StandaloneScannerEngine`)**: Required `MOD-EMBEDDED-EXECUTABLE` to match a cheat signature / `imgui` / `jnativehook` before qualifying as `ConfirmedCheatArtifact` / `91%+` floor (unverified audio/helper DLLs remain `StrongIndicator` / `ContextualReview`), downgraded bare unverified `java.lang.instrument` references without obfuscation or combat targets to `Medium / Needs Review`, moved `KERNEL-SECUREBOOT-DISABLED`, `KERNEL-MEASUREDBOOT-ANOMALY`, and `MACRO-PERIPHERAL-CONFIG` out of the execution-cheat bucket, required a `High+` anti-forensic finding or `tamperBucket >= 18` before lifting the `29%` uncorroborated cap, and corrected `MOD-MODRINTH-LOW-DOWNLOADS` text from `"under 2,000"` to `"under 500"`.
+
 ## [5.2.0] - 2026-12-25
 
 ### Major Clean-PC False-Positive Elimination (`rep_de72919ae19e` Audit)

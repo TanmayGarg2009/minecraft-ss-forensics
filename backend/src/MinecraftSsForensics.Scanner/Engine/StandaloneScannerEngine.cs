@@ -134,7 +134,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
 
         var report = new StandaloneReport
         {
-            ScannerVersion = "5.2.0",
+            ScannerVersion = "5.3.0",
             ScannerBuild = $"Standalone-{(OperatingSystem.IsWindows() ? "Win" : OperatingSystem.IsMacOS() ? "macOS" : "Linux")}-{RuntimeInformation.ProcessArchitecture}-Release",
             ScanMode = scanMode.ToUpperInvariant(),
             ScanStartedAt = scanStart,
@@ -3760,16 +3760,16 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 EvidenceCategory = EvidenceCategory.Disk,
                 Classification = downgradeVerified
                     ? FindingClassification.Informational
-                    : (meta.MatchedCheatSignatures.Count > 0 ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator),
+                    : (isCheatNativeOrMatched ? FindingClassification.ConfirmedCheatArtifact : FindingClassification.StrongIndicator),
                 Severity = downgradeVerified
                     ? Severity.Informational
                     : (isCheatNativeOrMatched ? Severity.Critical : Severity.High),
                 EvidenceStrength = downgradeVerified ? EvidenceStrength.Weak : EvidenceStrength.Strong,
                 Confidence = ConfidenceLevel.Certain,
                 DetectionMethod = DetectionMethod.BytecodeStructure,
-                EvidenceState = downgradeVerified ? EvidenceState.INCONCLUSIVE : EvidenceState.STRONG_INDICATOR,
-                EvidenceTier = downgradeVerified ? EvidenceTier.ContextualReview : EvidenceTier.VerifiedProof,
-                EvidenceTierExplicitlySet = downgradeVerified,
+                EvidenceState = downgradeVerified ? EvidenceState.INCONCLUSIVE : (isCheatNativeOrMatched ? EvidenceState.CONFIRMED : EvidenceState.STRONG_INDICATOR),
+                EvidenceTier = isCheatNativeOrMatched ? EvidenceTier.VerifiedProof : EvidenceTier.ContextualReview,
+                EvidenceTierExplicitlySet = true,
                 SoftwareState = downgradeVerified ? SoftwareEvidenceState.SoftwarePresent : SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
                 EvidenceSource = "SafeArchiveInspector",
                 MinecraftInstanceId = instanceId,
@@ -4153,18 +4153,35 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                         ? $"Invisible/zero-width Unicode characters in {meta.BytecodeAnalysis.InvisibleClassCount} class name(s)."
                         : "Java Instrumentation API (retransformClasses / redefineClasses) referenced inside unverified JAR.");
 
+                bool onlyBareInstrumentation = behavioralCombatFlag == null && !hasInvisibleAntiAudit &&
+                    hasInstrumentation &&
+                    meta.BytecodeAnalysis.DeepObfuscatedPathClassCount < 3 &&
+                    meta.BytecodeAnalysis.MatchedObfuscators.Count == 0 &&
+                    meta.BytecodeAnalysis.CombatMixinTargetHits.Count == 0 &&
+                    !meta.BytecodeAnalysis.HasAutomationCapabilities;
+
                 report.Findings.Add(new FindingRecord
                 {
                     RuleId = "MOD-BEHAVIORAL-COMBAT-CLIENT",
-                    DetectionName = $"Unverified Mod Matches Behavioral Cheat Pattern: {modItem.Name}",
-                    FindingTitle = $"Behavioral Pure-Java Cheat Pattern: {modItem.Name}",
+                    DetectionName = onlyBareInstrumentation
+                        ? $"Unverified Mod References Java Instrumentation API: {modItem.Name}"
+                        : $"Unverified Mod Matches Behavioral Cheat Pattern: {modItem.Name}",
+                    FindingTitle = onlyBareInstrumentation
+                        ? $"Java Instrumentation API (Unverified Mod): {modItem.Name}"
+                        : $"Behavioral Pure-Java Cheat Pattern: {modItem.Name}",
                     Category = FindingCategory.ModIntegrity,
                     EvidenceCategory = EvidenceCategory.ModIntegrity,
-                    Classification = traitCount >= 3 ? FindingClassification.StrongIndicator : FindingClassification.Suspicious,
-                    Severity = traitCount >= 3 ? Severity.Critical : Severity.High,
-                    EvidenceStrength = EvidenceStrength.Strong,
+                    Classification = traitCount >= 3
+                        ? FindingClassification.StrongIndicator
+                        : (onlyBareInstrumentation ? FindingClassification.NeedsReview : FindingClassification.Suspicious),
+                    Severity = traitCount >= 3
+                        ? Severity.Critical
+                        : (onlyBareInstrumentation ? Severity.Medium : Severity.High),
+                    EvidenceStrength = onlyBareInstrumentation ? EvidenceStrength.Weak : EvidenceStrength.Strong,
                     Confidence = ConfidenceLevel.High,
                     DetectionMethod = DetectionMethod.BytecodeStructure,
+                    EvidenceTier = onlyBareInstrumentation ? EvidenceTier.ContextualReview : EvidenceTier.VerifiedProof,
+                    EvidenceTierExplicitlySet = onlyBareInstrumentation,
                     EvidenceState = EvidenceState.STRONG_INDICATOR,
                     SoftwareState = SoftwareEvidenceState.SoftwareContainsProhibitedCapabilities,
                     EvidenceSource = "StaticBytecodeAnalyzer",
@@ -4243,7 +4260,7 @@ public class StandaloneScannerEngine : IStandaloneScannerEngine
                 Interpretation = $"SHA-512 matches Modrinth project '{verResult.ProjectName ?? verResult.ProjectId}', which currently has only {verResult.DownloadCount:N0} downloads.",
                 TechnicalExplanation = "An exact Modrinth hash confirms identity with the uploaded Modrinth file, not community safety or server rule compliance.",
                 AlternativeLegitimateExplanations = "Brand-new mod release, personal fork, or private SMP mod.",
-                WhatIsProven = "File matches a published Modrinth version with under 2,000 downloads.",
+                WhatIsProven = "File matches a published Modrinth version with under 500 downloads.",
                 WhatIsNotProven = "Does not prove the upload is a cheat.",
                 RecommendedReview = "Inspect the Modrinth project page directly if unverified."
             });

@@ -6,8 +6,8 @@ BASE_URL="https://github.com/${REPO}/releases/latest/download"
 ARCH="$(uname -m)"
 
 case "$ARCH" in
-  arm64|aarch64) ASSET="MinecraftSsForensics-v5.2.0-osx-arm64" ;;
-  x86_64|amd64)  ASSET="MinecraftSsForensics-v5.2.0-osx-x64" ;;
+  arm64|aarch64) ASSET="MinecraftSsForensics-v5.3.0-osx-arm64" ;;
+  x86_64|amd64)  ASSET="MinecraftSsForensics-v5.3.0-osx-x64" ;;
   *) echo "[ERROR] Unsupported macOS architecture: $ARCH" >&2; exit 1 ;;
 esac
 
@@ -17,7 +17,7 @@ BIN_PATH="$DEST_DIR/MinecraftSsForensics"
 TMP_PATH="$BIN_PATH.download"
 
 echo "========================================================================"
-echo "  Minecraft SS Forensics - Verified macOS Launcher v5.2.0"
+echo "  Minecraft SS Forensics - Verified macOS Launcher v5.3.0"
 echo "========================================================================"
 echo "[1/4] Fetching SHA-256 manifest..."
 MANIFEST="$(curl -fsSL "$BASE_URL/checksums.txt" || curl -fsSL "$BASE_URL/checksums.sha256")"

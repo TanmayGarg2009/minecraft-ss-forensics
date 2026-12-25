@@ -135,9 +135,10 @@ public static class CheatingLikelihoodCalculator
                 bool isRecoveredProof = f.RuleId is "RECOVERED-VSS-CHEAT" or "RECOVERED-MFT-CHEAT" or "HIST-AMCACHE-SHA1-VERIFIED" or "HIST-CI-HASH-MATCH";
                 bool isConfirmedBytecodeOrPayload =
                     f.RuleId is "CHEAT-BYTECODE-CLASS" or "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or
-                        "MOD-EMBEDDED-EXECUTABLE" or "MOD-SINGLE-FEATURE-REACH" or
-                        "MOD-SINGLE-FEATURE-TIMER-SPEED" or "MOD-SINGLE-FEATURE-ESP" or
-                        "MOD-SINGLE-FEATURE-AUTOCLICKER" ||
+                        "MOD-SINGLE-FEATURE-REACH" or "MOD-SINGLE-FEATURE-TIMER-SPEED" or
+                        "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER" ||
+                    (f.RuleId.Equals("MOD-EMBEDDED-EXECUTABLE", StringComparison.OrdinalIgnoreCase) &&
+                     (f.Severity >= Severity.Critical || f.Classification == FindingClassification.ConfirmedCheatArtifact)) ||
                     isRecoveredProof ||
                     (f.RuleId.Equals("MOD-CONCEALED-IN-MODS", StringComparison.OrdinalIgnoreCase) && f.Severity >= Severity.High);
 
@@ -272,7 +273,8 @@ public static class CheatingLikelihoodCalculator
         bool hasCorroboratedDeletedOrRecentCheat = hasVerifiedRecentProof || hasRecentCheatWithin10Days;
         bool hasAnyVerifiedProof = hasDirectMinecraftRuntime || hasActiveCheatProcess || hasConfirmedCheatBytecodeInMc ||
                                    hasHistoricalCheatLogInMc || hasVerifiedProofInMc || hasVerifiedProofHistorical || hasVerifiedRecentProof;
-        bool hasHighConfidenceAntiForensic = tamperBucket >= 12;
+        bool hasHighConfidenceAntiForensic = tamperBucket >= 18 ||
+            findings.Any(f => !IsInformationalNonCheat(f) && IsAntiForensicSignal(f) && f.Severity >= Severity.High);
 
         // Also record exact bucket subtotals if scoreBreakdown is sparse
         if (scoreBreakdown.Count == 0 && rawScore > 0)
@@ -462,8 +464,11 @@ public static class CheatingLikelihoodCalculator
 
     private static bool IsConfirmedCheatArtifactOrDisallowedMod(FindingRecord f)
     {
+        if (f.RuleId.Equals("MOD-EMBEDDED-EXECUTABLE", StringComparison.OrdinalIgnoreCase))
+            return f.Severity >= Severity.Critical || f.Classification == FindingClassification.ConfirmedCheatArtifact;
+
         if (f.RuleId is "MOD-PROHIBITED-POLICY" or "FILE-STAGED-CHEAT-JAR" or "FILE-PE-CHEAT-STRINGS" or
-            "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "MOD-LIBRARY-TAMPER" or "MOD-EMBEDDED-EXECUTABLE" or
+            "RECYCLE-BIN-CHEAT-DELETED-VERIFIED" or "MOD-LIBRARY-TAMPER" or
             "CHEAT-LOGGZ-HISTORY" or "CHEAT-LOG-LATEST-MATCH" or "PERSIST-COM-HIJACK" or "HIST-CRASHDUMP-CHEAT" or "HIST-VHD-CHEAT-MOUNT" or
             "MOD-BEHAVIORAL-COMBAT-CLIENT" or "MOD-SINGLE-FEATURE-REACH" or "MOD-SINGLE-FEATURE-TIMER-SPEED" or
             "MOD-SINGLE-FEATURE-ESP" or "MOD-SINGLE-FEATURE-AUTOCLICKER" or
@@ -494,10 +499,16 @@ public static class CheatingLikelihoodCalculator
     private static bool IsExecutionOrMacroCheatSignal(FindingRecord f) =>
         (f.RuleId.StartsWith("EXEC-", StringComparison.OrdinalIgnoreCase) &&
          !f.RuleId.Equals("EXEC-ANTIFORENSIC-TOOL-RUN", StringComparison.OrdinalIgnoreCase)) ||
-        f.RuleId.StartsWith("HIST-", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) ||
+        (f.RuleId.StartsWith("HIST-", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("HIST-SEARCHINDEX-HIT", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("HIST-WER-FAULT-MODULE", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("HIST-ACTIVITY-TIMELINE", StringComparison.OrdinalIgnoreCase)) ||
+        (f.RuleId.StartsWith("MACRO-", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("MACRO-PERIPHERAL-CONFIG", StringComparison.OrdinalIgnoreCase)) ||
         f.RuleId.StartsWith("MEM-", StringComparison.OrdinalIgnoreCase) ||
-        f.RuleId.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) ||
+        (f.RuleId.StartsWith("KERNEL-", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("KERNEL-SECUREBOOT-DISABLED", StringComparison.OrdinalIgnoreCase) &&
+         !f.RuleId.Equals("KERNEL-MEASUREDBOOT-ANOMALY", StringComparison.OrdinalIgnoreCase)) ||
         f.RuleId.StartsWith("SYSMON-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("MAC-", StringComparison.OrdinalIgnoreCase) ||
         f.RuleId.StartsWith("LINUX-", StringComparison.OrdinalIgnoreCase) ||
